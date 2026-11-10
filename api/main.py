@@ -2,8 +2,8 @@
 
     uvicorn api.main:app --host 127.0.0.1 --port 8000
 
-Run one process (no --workers): the backfill worker lives inside it.
-Interactive docs are served at /docs.
+Runs as several processes (--workers); each has its own backfill workers,
+which share one queue in the database. Interactive docs are served at /docs.
 """
 
 import logging

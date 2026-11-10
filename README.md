@@ -18,7 +18,7 @@ market open now or closed in the last 30 days, with one-minute trade candles
 | `live.py` | Kalshi one-minute candles: hot markets every minute, others as they trade | always |
 | `trades.py` | every Polymarket trade: the feed every 15 s, gaps caught up market by market | always |
 | `aggregate.py` | Polymarket one-minute candles, made from the stored trades | always |
-| `backfill.py` | fills history on both venues (`--venue all`); `--report`, `--verify`, `--refetch` | always; reruns every 15 min once done |
+| `backfill.py` | fills history on both venues (`--venue all`); `--report`, `--verify`, `--refetch` | always (`--forever`): a pass every 15 min once done |
 | `match.py` | one record per market and a vector per question template, for `/similar` | always, every 10 min |
 | `check.py` | the daily data check: re-reads samples, looks for gaps and impossible values, pushes the result through ntfy | always, once a day at 09:00 UTC |
 | `api/` | the HTTP API, 4 processes | always |

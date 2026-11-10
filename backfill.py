@@ -2,6 +2,7 @@
 or as the backfill service; stop and restart freely.
 
     python backfill.py                      # fill every market's history
+    python backfill.py --venue all --forever  # ...on both venues, a pass every 15 min (the service)
     python backfill.py --report             # coverage summary, no downloads
     python backfill.py --verify             # candle volumes vs market volumes
     python backfill.py --verify --repair    # ...and re-download the mismatches
@@ -50,6 +51,7 @@ import settings
 log = logging.getLogger("backfill")
 
 ROUND = 2000                # markets planned at a time
+PASS_SECONDS = 900          # --forever: the wait between passes
 WORKERS = 4
 
 
@@ -444,6 +446,8 @@ def main():
     parser.add_argument("--from", dest="since", help="ISO date or time, UTC unless given")
     parser.add_argument("--to", dest="until", help="ISO date or time, UTC unless given")
     parser.add_argument("--dry-run", action="store_true", help="show the next round; fetch nothing")
+    parser.add_argument("--forever", action="store_true",
+                        help="keep going: a pass every 15 minutes (the backfill service)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO,
@@ -461,7 +465,8 @@ def main():
         elif args.refetch:
             sys.exit("--refetch is Kalshi's; for Polymarket use --verify --repair")
         elif args.venue == "poly":
-            poly_history(pcond, pparams, stop, args.limit, args.dry_run)
+            _passes(lambda: poly_history(pcond, pparams, stop, args.limit, args.dry_run),
+                    args.forever, stop)
         if args.venue == "poly":
             return
     cond, params = selection(args)
@@ -479,15 +484,32 @@ def main():
         until = parse_day(args.until) if args.until else int(time.time())
         refetch(cond, params, fetch.minute(parse_day(args.since)), ceil_minute(until), stop)
     elif args.venue == "all":
-        # Both histories side by side: each venue has its own budget.
-        other = threading.Thread(target=poly_history, args=(*poly_selection(args), stop,
-                                                            args.limit, args.dry_run),
-                                 name="poly-history")
-        other.start()
-        fill_history(cond, params, stop, args.limit, args.dry_run)
-        other.join()
+        def both():
+            # Both histories side by side: each venue has its own budget.
+            other = threading.Thread(target=poly_history, args=(*poly_selection(args), stop,
+                                                                args.limit, args.dry_run),
+                                     name="poly-history")
+            other.start()
+            fill_history(cond, params, stop, args.limit, args.dry_run)
+            other.join()
+        _passes(both, args.forever, stop)
     else:
-        fill_history(cond, params, stop, args.limit, args.dry_run)
+        _passes(lambda: fill_history(cond, params, stop, args.limit, args.dry_run),
+                args.forever, stop)
+
+
+def _passes(one_pass, forever, stop):
+    """One pass over what is left; with --forever, another every
+    PASS_SECONDS, for the markets that closed or were listed since. The
+    service runs this way: a program that is always there, rather than one
+    that exits when done and looks, to the watchdog, like one that died."""
+    while True:
+        one_pass()
+        if not forever or stop.is_set():
+            return
+        log.info("nothing left; next pass in %d min", PASS_SECONDS // 60)
+        if stop.wait(PASS_SECONDS):
+            return
 
 
 if __name__ == "__main__":

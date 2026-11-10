@@ -209,6 +209,11 @@ def write_kalshi_fetch(candles, fetched):
     return len(candles)
 
 
+def _has_table(cur, name):
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+    return cur.fetchone()[0]
+
+
 def prune(days):
     """Drop everything that closed more than `days` ago, candles included.
 
@@ -249,6 +254,16 @@ def prune(days):
          False),
         ("api requests", "DELETE FROM api_requests WHERE at < now() - interval '30 days'", False),
     ]
+    # The search records (match.py) of markets that went: only looked for when
+    # markets did, as each is a pass over every record.
+    records = [
+        ("kalshi markets", "kalshi records",
+         "DELETE FROM propositions p WHERE p.venue = 'kalshi' AND NOT EXISTS"
+         " (SELECT 1 FROM kalshi_markets m WHERE m.ticker = p.market_id)"),
+        ("poly markets", "poly records",
+         "DELETE FROM propositions p WHERE p.venue = 'poly' AND NOT EXISTS"
+         " (SELECT 1 FROM poly_markets m WHERE m.condition_id = p.market_id)"),
+    ]
     counts = {}
     with connection() as conn:
         with conn.cursor() as cur:
@@ -257,6 +272,11 @@ def prune(days):
                 cur.execute(sql, (cutoff,) if dated else None)
                 if cur.rowcount:
                     counts[label] = cur.rowcount
+            for went, label, sql in records:
+                if counts.get(went) and _has_table(cur, "propositions"):
+                    cur.execute(sql)
+                    if cur.rowcount:
+                        counts[label] = cur.rowcount
             # Titles no market carries any more -- only worth looking for
             # when markets went.
             if counts.get("kalshi markets"):

@@ -1,8 +1,10 @@
 """Browse the database in a web browser.
 
     python viewer.py          ->  http://127.0.0.1:8080
+    python viewer.py --host ADDRESS --port 8080     (the server: its Tailscale address)
 
-Binds to localhost only. Read-only: anything that isn't a SELECT is refused.
+The query box is read-only. The manage page can delete markets; set
+VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
 """
 
 import argparse
@@ -13,7 +15,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from flask import (Flask, Response, jsonify, redirect, render_template_string,
@@ -27,6 +29,7 @@ import fetch as candle_fetch
 import poly
 import ratelimit
 import settings
+import store
 
 app = Flask(__name__)
 
@@ -67,6 +70,25 @@ def require_login():
         time.sleep(5 if slow else 1)
     return Response("Login required.", 401,
                     {"WWW-Authenticate": 'Basic realm="prediction_markets", charset="UTF-8"'})
+
+@app.before_request
+def same_site_only():
+    """Anything that changes data must come from the viewer's own pages. The
+    browser sends the saved login with every request, whichever site made it,
+    so without this any page open in the same browser could post a delete.
+    Browsers say where a request came from (Sec-Fetch-Site, Origin); a request
+    with neither is not from a browser page (curl, the tests)."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    site = request.headers.get("Sec-Fetch-Site")
+    if site:
+        ok = site in ("same-origin", "none")
+    else:
+        origin = request.headers.get("Origin") or request.headers.get("Referer")
+        ours = {request.host, request.headers.get("X-Forwarded-Host")}
+        ok = not origin or urlsplit(origin).netloc in ours
+    return None if ok else Response("Refused: this request came from another site.", 403)
+
 
 # Polymarket keys on condition_id where Kalshi keys on ticker.
 POLY = {"poly_events", "poly_markets", "poly_candles"}
@@ -787,6 +809,9 @@ def table_groups():
     return groups
 
 
+QUERY_SECONDS = 30          # the query box gives up after this
+
+
 def run(sql):
     """Run one read-only statement."""
     stripped = sql.strip().rstrip(";")
@@ -796,7 +821,13 @@ def run(sql):
         raise ValueError("one statement at a time")
     if "limit" not in stripped.lower():
         stripped += " LIMIT 500"
-    return db.query(stripped)
+    # Read-only for the database too, not only by the look of the text: a
+    # WITH can carry a DELETE. And stopped after QUERY_SECONDS.
+    with db.cursor() as cur:
+        cur.execute("SET TRANSACTION READ ONLY")
+        cur.execute(f"SET LOCAL statement_timeout = {QUERY_SECONDS * 1000}")
+        cur.execute(stripped)
+        return cur.fetchall()
 
 
 STATS_PAGE = """
@@ -1595,12 +1626,15 @@ def manage_delete():
     removed = 0
     with connection() as conn:
         with conn.cursor() as cur:
+            cur.execute(store.UNLIMITED_DECOMPRESSION)
             if kalshi:
                 cur.execute("DELETE FROM kalshi_candles WHERE ticker = ANY(%s)", (kalshi,))
                 cur.execute("DELETE FROM kalshi_markets WHERE ticker = ANY(%s)", (kalshi,))
                 removed += cur.rowcount
             if poly:
                 cur.execute("DELETE FROM poly_candles WHERE condition_id = ANY(%s)", (poly,))
+                cur.execute("DELETE FROM poly_trades WHERE condition_id = ANY(%s)", (poly,))
+                cur.execute("DELETE FROM poly_dirty WHERE condition_id = ANY(%s)", (poly,))
                 cur.execute("DELETE FROM poly_markets WHERE condition_id = ANY(%s)", (poly,))
                 removed += cur.rowcount
     return redirect(f"/manage?msg={quote(f'deleted {removed} markets and their candles')}")
@@ -1609,15 +1643,25 @@ def manage_delete():
 @app.route("/manage/purge", methods=["POST"])
 def manage_purge():
     """Drop everything that closed before the cutoff."""
-    days = int(request.form.get("days", 30))
+    try:
+        days = int(request.form.get("days", 30))
+    except ValueError:
+        days = 0
+    if days < 1:
+        # 0 or less would put the cutoff at or after now: every market.
+        return redirect("/manage?msg=" + quote("nothing deleted: days must be 1 or more"))
     venue = request.form.get("venue", "both")
     candles_only = request.form.get("candles_only") == "1"
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
 
     counts = {"kalshi candles": 0, "kalshi markets": 0,
               "poly candles": 0, "poly markets": 0}
+    # Polymarket's end_date is nominal -- markets trade on past it -- so there
+    # a market must also be marked closed, as in store.prune.
+    old_poly = "(SELECT condition_id FROM poly_markets WHERE closed IS TRUE AND end_date < %s)"
     with connection() as conn:
         with conn.cursor() as cur:
+            cur.execute(store.UNLIMITED_DECOMPRESSION)
             if venue in ("both", "kalshi"):
                 cur.execute("DELETE FROM kalshi_candles WHERE ticker IN"
                             " (SELECT ticker FROM kalshi_markets WHERE close_time < %s)", (cutoff,))
@@ -1626,12 +1670,14 @@ def manage_purge():
                     cur.execute("DELETE FROM kalshi_markets WHERE close_time < %s", (cutoff,))
                     counts["kalshi markets"] = cur.rowcount
             if venue in ("both", "poly"):
-                cur.execute("DELETE FROM poly_candles WHERE condition_id IN"
-                            " (SELECT condition_id FROM poly_markets WHERE end_date < %s)",
+                cur.execute(f"DELETE FROM poly_candles WHERE condition_id IN {old_poly}",
                             (cutoff,))
                 counts["poly candles"] = cur.rowcount
                 if not candles_only:
-                    cur.execute("DELETE FROM poly_markets WHERE end_date < %s", (cutoff,))
+                    cur.execute(f"DELETE FROM poly_trades WHERE condition_id IN {old_poly}",
+                                (cutoff,))
+                    cur.execute("DELETE FROM poly_markets WHERE closed IS TRUE AND end_date < %s",
+                                (cutoff,))
                     counts["poly markets"] = cur.rowcount
 
     summary = ", ".join(f"{v:,} {k}" for k, v in counts.items() if v)
@@ -3363,4 +3409,11 @@ if __name__ == "__main__":
                      name="refresh").start()
 
     print(f"http://127.0.0.1:{args.port}")
-    app.run(host=args.host, port=args.port, threaded=True)
+    try:
+        from waitress import serve
+    except ImportError:
+        # Flask's own server: fine on a laptop, not meant for a public address.
+        app.run(host=args.host, port=args.port, threaded=True)
+    else:
+        serve(app, host=args.host, port=args.port, threads=16, channel_timeout=300,
+              ident="prediction_markets")

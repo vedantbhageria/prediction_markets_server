@@ -4,6 +4,10 @@ pyarrow
 requests[socks]
 
 redis
+waitress
+
+# match.py: the text model behind similar markets
+fastembed
 
 # API
 fastapi

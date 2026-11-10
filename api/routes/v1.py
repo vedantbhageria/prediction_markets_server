@@ -17,6 +17,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, Path, Query, Request
 
+import db
 import poly
 import ratelimit
 import settings
@@ -497,14 +498,20 @@ def series(series: str = Path(description="a series ticker, e.g. KXBTCD")):
     return json_response({**clean(row), **counts, "events": latest})
 
 
-# Counting 2.9 million markets takes seconds, so the counts are kept ready:
-# refreshed every CATEGORIES_EVERY seconds by keep_categories_fresh().
+# Counting three million markets takes seconds, so the counts are kept ready,
+# in Redis: one API process at a time counts them (whichever takes the lock),
+# every CATEGORIES_EVERY seconds, and every process answers from that copy.
 CATEGORIES_EVERY = 600
+CATEGORIES_SECONDS = 180        # the count's own time limit, not a request's
+CATEGORIES_KEY = settings.REDIS_PREFIX + "api:categories"
+CATEGORY_COLUMNS = ["category", "series_count", "event_count", "market_count",
+                    "open_market_count"]
 _categories = {"at": 0.0, "rows": None}
 
 
-def refresh_categories():
-    with read() as cur:
+def count_categories():
+    with db.cursor() as cur:
+        cur.execute(f"SET LOCAL statement_timeout = {CATEGORIES_SECONDS * 1000}")
         # Markets counted per event first, then per category: a third of the
         # time of joining every market to its event.
         cur.execute("""
@@ -516,26 +523,66 @@ def refresh_categories():
                          count(*) FILTER (WHERE close_time > now()) AS open
                   FROM kalshi_markets GROUP BY event_ticker) c USING (event_ticker)
             GROUP BY e.category ORDER BY market_count DESC""")
-        _categories.update(at=time.time(), rows=[clean(r) for r in cur.fetchall()])
+        return [clean(r) for r in cur.fetchall()]
+
+
+def refresh_categories(force=False):
+    """Count again if no other process is, and share the result. Without
+    Redis each process keeps its own. `force`: count whoever holds the lock
+    (a process just started must not answer from a copy of unknown age)."""
+    try:
+        r = ratelimit.client()
+        took = r.set(CATEGORIES_KEY + ":lock", "1", nx=True, ex=CATEGORIES_EVERY - 30)
+        if not took and not force:
+            return
+    except Exception:
+        r = None
+    rows = count_categories()
+    _categories.update(at=time.time(), rows=rows)
+    if r is not None:
+        try:
+            r.set(CATEGORIES_KEY, json.dumps(rows))
+        except Exception:
+            pass
+
+
+def _stored_categories():
+    """The shared copy, re-read from Redis at most every 30 seconds."""
+    if time.time() - _categories["at"] > 30:
+        try:
+            raw = ratelimit.client().get(CATEGORIES_KEY)
+            if raw:
+                _categories.update(at=time.time(), rows=json.loads(raw))
+        except Exception:
+            pass
+    return _categories["rows"]
 
 
 def keep_categories_fresh(stop):
     """Run in a thread for the life of the API."""
+    first = True
     while not stop.is_set():
         try:
-            refresh_categories()
+            refresh_categories(force=first)
+            first = False
         except Exception as exc:
             log.warning("could not count categories: %s: %s", type(exc).__name__, exc)
-        stop.wait(CATEGORIES_EVERY)
+            try:        # let another process, or the next round, try sooner
+                ratelimit.client().delete(CATEGORIES_KEY + ":lock")
+            except Exception:
+                pass
+            stop.wait(60)
+            continue
+        stop.wait(CATEGORIES_EVERY / 4)
 
 
 @router.get("/categories", tags=["markets"], summary="Every category, with counts")
 def categories(format: Format = FORMAT):
-    if _categories["rows"] is None:         # only before the first refresh finishes
-        refresh_categories()
-    return table(_categories["rows"], ["category", "series_count", "event_count",
-                                       "market_count", "open_market_count"], format,
-                 key="categories")
+    rows = _stored_categories()
+    if rows is None:            # only until the first count after a start finishes
+        raise ApiError(503, "not_ready", "the category counts are being made; try again"
+                       " in a minute", {"Retry-After": "30"})
+    return table(rows, CATEGORY_COLUMNS, format, key="categories")
 
 
 # ---------------------------------------------------------------------------

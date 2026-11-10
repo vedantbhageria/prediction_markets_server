@@ -117,8 +117,11 @@ def freshness():
     out["kalshi_live_s"] = round(behind)
     feed = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
     out["poly_feed_s"] = round(float(feed[0]["s"])) if feed else None
+    # Minutes of markets discovery has not listed cannot be made yet (and go
+    # after two days if it never lists them): not waiting on the aggregator.
     dirty = db.query("SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(minute)) AS s"
-                     " FROM poly_dirty")[0]
+                     " FROM poly_dirty d WHERE EXISTS (SELECT 1 FROM poly_markets m"
+                     " WHERE m.condition_id = d.condition_id)")[0]
     out["candles_waiting"], out["oldest_waiting_s"] = dirty["n"], round(float(dirty["s"] or 0))
     return out
 
@@ -414,7 +417,8 @@ def check_api(ctx):
 def check_disk(ctx):
     total, used, free = shutil.disk_usage("/")
     a, b = yesterday()
-    sizes = [(x["t"], x["db"]) for x in monitor.read(a - 86400) if "db" in x]
+    # Over a week: one busy day (a history load) must not set the forecast.
+    sizes = [(x["t"], x["db"]) for x in monitor.read(a - 6 * 86400) if "db" in x]
     growth = None
     if len(sizes) > 1 and sizes[-1][0] > sizes[0][0]:
         growth = (sizes[-1][1] - sizes[0][1]) / ((sizes[-1][0] - sizes[0][0]) / 86400)

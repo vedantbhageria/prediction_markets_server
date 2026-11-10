@@ -98,7 +98,7 @@ class Client:
                     raise
                 time.sleep(2 ** attempt)
                 continue
-            if r.status_code in (429, 503) and attempt < self.retries:
+            if r.status_code in (429, 502, 503, 504) and attempt < self.retries:
                 time.sleep(float(r.headers.get("Retry-After", 2 ** attempt)))
                 continue
             if r.status_code >= 400:

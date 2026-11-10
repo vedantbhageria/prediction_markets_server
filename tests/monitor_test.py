@@ -148,7 +148,7 @@ def test_page():
     page = viewer.app.test_client().get("/status?window=1h&refresh=off")
     text = page.get_data(as_text=True)
     check(page.status_code == 200, f"5 /api-usage renders ({page.status_code})")
-    check("Kalshi request budget" in text and "stroke-dasharray" in text and "#f6d5d4" in text,
+    check("Request budget" in text and "stroke-dasharray" in text and "#f6d5d4" in text,
           "5 the budget chart has its limit line and the outage shading")
     check("markets left" in text and "% <span" in text and "about" in text,
           "5 backfill progress with a pace")
