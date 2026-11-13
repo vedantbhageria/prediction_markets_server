@@ -88,7 +88,8 @@ def main():
           len(lad) == 1 and abs(lad[0]["cost"] - 0.96) < 1e-9, lad)
     deadlines = [{"id": d, "group_id": f"EV-{d}", "series": "SER", "kind": "deadline", "subject": None,
                   "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
-                  "template": "Will X happen by ⟨date⟩?", "close_time": None, "bid": b, "ask": b + 0.02}
+                  "template": "Will X happen by ⟨date⟩?", "bid": b, "ask": b + 0.02,
+                  "close_time": __import__("datetime").datetime.fromisoformat(w + "T23:59:00+00:00")}
                  for d, w, b in (("MAR", "2027-03-31", 0.30), ("JUN", "2027-06-30", 0.25))]
     chains = list(S.ladder_order(deadlines).values())
     check("deadlines in separate events of one series make one ladder, later date first",
@@ -99,6 +100,30 @@ def main():
     check("a ladder whose price could not be read is skipped",
           S.ladder("kalshi", None, q("kalshi", "A70", 0.66, 0.68)) == []
           and S.ladder("kalshi", q("kalshi", "A65", 0.60, 0.62), None) == [])
+    win = {"kind": "outcome", "entity": "Barcelona", "title": "Barcelona vs Villarreal Winner?"}
+    draw = {"kind": "outcome", "entity": "FC Barcelona vs. Villarreal CF",
+            "title": "Will FC Barcelona vs. Villarreal CF end in a draw?"}
+    real = S.R.relate
+    S.R.relate = lambda a, b: ("same_outcome", "same named outcome, same timing")
+    check("a win is never paired with a draw", S.related(win, draw) is None)
+    check("one name inside another's words is not the same outcome",
+          S.related(dict(win, title="Who wins?"), dict(draw, title="Who wins?")) is None)
+    check("the same name is", S.related(dict(win, title="Who wins?"),
+                                        dict(win, title="Will Barcelona win?")) is not None)
+    S.R.relate = real
+    from datetime import datetime, timezone
+    vague = [{"id": d, "group_id": f"E{d}", "series": "IPH", "kind": "deadline", "subject": None,
+              "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
+              "template": "Will Apple release iPhone 18 before ⟨date⟩?",
+              "close_time": datetime(*c, tzinfo=timezone.utc), "bid": b, "ask": b + 0.02}
+             for d, w, c, b in (("JAN", "2027", (2027, 1, 1), 0.02), ("APR", "2027-04", (2027, 4, 1), 0.81))]
+    chain = list(S.ladder_order(vague).values())[0]
+    check("deadlines are ordered by when they close, not a year read from the wording",
+          [r["id"] for r in chain] == ["APR", "JAN"], [r["id"] for r in chain])
+    check("...so a sensible pair of prices is not a finding", S.best_violation(chain, lambda r: r)[0] < 0)
+    teams = [dict(rows[0], id="NIG", template="Niger wins by more than ⟨n⟩ goals?", low=1.5),
+             dict(rows[0], id="MAR", template="Morocco wins by more than ⟨n⟩ goals?", low=2.5)]
+    check("two teams' goal margins are not one ladder", S.ladder_order(teams) == {})
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 

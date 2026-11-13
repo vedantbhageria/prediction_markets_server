@@ -53,6 +53,7 @@ just far apart) go to data/state/scan.json for the viewer's /scan page.
 import argparse
 import json
 import logging
+import re
 import signal
 import threading
 import time
@@ -291,15 +292,37 @@ def _keys(r):
     return [("kind", r["kind"])]
 
 
+DRAW = re.compile(r"\b(draw|draws|tie|tied|ties)\b", re.I)
+
+
+def _abbreviates(a, b):
+    """One name is the other cut short, word for word ("Los Angeles R",
+    "Los Angeles Rams"); two words at least."""
+    wa, wb = re.findall(r"[a-z0-9]+", a.lower()), re.findall(r"[a-z0-9]+", b.lower())
+    short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    return (len(short) >= 2 and long_[:len(short) - 1] == short[:-1]
+            and long_[len(short) - 1].startswith(short[-1]))
+
+
 def related(k, p):
     """The relation between a Kalshi and a Polymarket record if it is one a
-    trade can lean on, else None."""
+    trade can lean on, else None. Stricter than the title-matching panel: a
+    wrong pair here reads as free money.
+
+      - a draw is an outcome of its own: "Barcelona wins" is never "Barcelona
+        vs Villarreal ends in a draw", however much of the wording they share;
+      - a named outcome must be the same name (or one cut short of the
+        other), not merely one name inside the other's words."""
     label, why = R.relate(k, p)
-    if label in ("identical", "complement"):
-        return label, why
-    if label == "same_outcome" and "same timing" in why:
-        return label, why
-    return None
+    if label not in STRONG or (label == "same_outcome" and "same timing" not in why):
+        return None
+    if bool(DRAW.search(k.get("title") or "")) != bool(DRAW.search(p.get("title") or "")):
+        return None
+    if k.get("entity") or p.get("entity"):
+        a, b = k.get("entity") or "", p.get("entity") or ""
+        if R.norm(a) != R.norm(b) and not _abbreviates(a, b):
+            return None
+    return label, why
 
 
 def find_pairs(stop):
@@ -420,16 +443,22 @@ def ladder_order(rows):
             if r["low"] is None:
                 continue
             up = r["comparator"] in UP
-            key = ("t", r["group_id"], R.norm(r["subject"]), r["when"], r["unit"], up)
+            # The template too: "Niger wins by more than 1.5 goals" and
+            # "Morocco wins by more than 2.5 goals" share a subject but are not
+            # one ladder.
+            key = ("t", r["group_id"], R.norm(r["subject"]), r["when"], r["unit"], up, r["template"])
+            r["_rank"] = r["low"]
             rank = r["low"] if up else -r["low"]
         else:
-            span = R.span(r["when"])
-            if span is None:
-                continue
             # Deadlines: Kalshi often lists each date as its own event in one
-            # series ("by March", "by June"), so the series is the ladder.
+            # series ("by March", "by June"), so the series is the ladder. Ordered
+            # by when each market closes (its deadline), not by the date read
+            # from the wording, which is sometimes only a year ("before 2027").
+            if not r.get("close_time"):
+                continue
             key = ("d", r.get("series") or r["group_id"], r["template"])
-            rank = -span[1].toordinal()
+            r["_rank"] = r["close_time"]
+            rank = -r["close_time"].timestamp()
         groups.setdefault(key, []).append((rank, r))
     return {k: [r for _, r in sorted(v, key=lambda x: x[0])] for k, v in groups.items() if len(v) > 1}
 
@@ -440,7 +469,7 @@ def best_violation(chain, price):
     the same level are not compared with each other."""
     best, cheapest, tier, tier_rank = None, None, [], None
     for r in chain:
-        rank = (r["low"] if r["kind"] == "threshold" else r["when"])
+        rank = r.get("_rank", r.get("low"))
         if rank != tier_rank:
             for t in tier:
                 q = price(t)
@@ -574,7 +603,9 @@ def run_round(stop):
              "quotes": {v: sum(1 for k in quotes if k[0] == v) for v in ("kalshi", "poly")},
              "findings": {kind: sum(1 for f in findings if f["kind"] == kind)
                           for kind in ("cross", "set_sell", "set_buy", "ladder")},
-             "after_fees": sum(1 for f in findings if f["edge_net"] > 0), "gaps": gaps}
+             # Not counting "adds to under 100%": it holds only if the list is complete.
+             "after_fees": sum(1 for f in findings if f["edge_net"] > 0 and f["kind"] != "set_buy"),
+             "gaps": gaps}
     old = _load_state()
     state["pairs_at"] = old.get("pairs_at")
     _write_state(state)

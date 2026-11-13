@@ -3558,6 +3558,13 @@ SCAN_PAGE = """<!doctype html>
   <summary>Profitable only before fees <small>{{ gross|length }}</small></summary>
   <div class="in">{% if gross %}{{ table(gross) }}{% else %}<span class="neg">nothing right now</span>{% endif %}</div>
 </details>
+<details class="fold" id="lists">
+  <summary>Adds to under 100% <small>{{ lists|length }} &middot; only real if the list of outcomes is complete, which it usually is not</small></summary>
+  <div class="in"><p class="neg" style="margin-top:0">Buying YES on every outcome listed pays $1 only if one of them must
+    happen. Venues often list only some candidates or bidders (&ldquo;which company buys Pinterest&rdquo;), and then
+    nothing pays if another wins. Check the rules say one of these will happen before reading anything into these.</p>
+    {% if lists %}{{ table(lists) }}{% else %}<span class="neg">nothing right now</span>{% endif %}</div>
+</details>
 <details class="fold" id="gaps">
   <summary>Biggest gaps between the venues <small>same question, middle prices apart; not locked in</small></summary>
   <div class="in wrapt">{% if state.gaps %}
@@ -3673,8 +3680,9 @@ def scan_page():
                                                                     KINDS=SCAN_KINDS, WHY=SCAN_WHY))
     import check as daily
     return render_template_string(
-        SCAN_PAGE, state=state, live=[f for f in rows if f["edge_net"] > 0],
-        gross=[f for f in rows if f["edge_net"] <= 0], ended=ended, table=table, c=c, cents=cents,
+        SCAN_PAGE, state=state, live=[f for f in rows if f["edge_net"] > 0 and f["kind"] != "set_buy"],
+        gross=[f for f in rows if f["edge_net"] <= 0 and f["kind"] != "set_buy"],
+        lists=[f for f in rows if f["kind"] == "set_buy"], ended=ended, table=table, c=c, cents=cents,
         KINDS=SCAN_KINDS, installed=daily.installed("scan"))
 
 
