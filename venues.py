@@ -285,13 +285,6 @@ def _chunks(items, size):
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
-def _f(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 # ---------------------------------------------------------------------------
 # Kalshi
 # ---------------------------------------------------------------------------

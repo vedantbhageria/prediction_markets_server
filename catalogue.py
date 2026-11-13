@@ -23,6 +23,7 @@ it.
 """
 
 import queue
+import random
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -53,6 +54,18 @@ POLY_WATCH = ["closed", "volume", "liquidity", "end_date", "question"]
 
 # Most stored markets re-read per pass after leaving a venue's open list.
 STALE_MAX = 5000
+
+
+def _this_pass(stale):
+    """The markets to re-read this pass. When there are more than STALE_MAX,
+    half are the first in line and half are drawn from the rest -- so markets
+    at the head that never settle cannot keep the others from ever being
+    read."""
+    stale = list(stale)
+    if len(stale) <= STALE_MAX:
+        return stale
+    head = STALE_MAX // 2
+    return stale[:head] + random.sample(stale[head:], STALE_MAX - head)
 
 # Polymarket has no category, only 8-9 tags per event; these put an event in
 # Kalshi's category of the same name, so one vocabulary covers both venues.
@@ -100,21 +113,6 @@ def poly_category(tags):
         if have & names:
             return category
     return None
-
-
-def recategorise_poly():
-    """Give every stored Polymarket event the category its tags map to (they
-    were stored without one until 3 Nov 2026). Returns how many changed."""
-    rows = [(r["event_id"], poly_category(r["tags"]))
-            for r in db.query("SELECT event_id, tags, category FROM poly_events")
-            if poly_category(r["tags"]) != r["category"]]
-    for i in range(0, len(rows), 5000):
-        with db.cursor(dict_rows=False) as cur:
-            execute_values(cur, """UPDATE poly_events e SET category = v.c
-                                   FROM (VALUES %s) AS v(id, c) WHERE e.event_id = v.id""",
-                           rows[i:i + 5000], page_size=5000)
-    return len(rows)
-
 
 
 def num(value):
@@ -325,7 +323,8 @@ def sync_kalshi(stop=None, categories=None, scan=None, progress=None, checkpoint
             "SELECT DISTINCT ticker FROM kalshi_observations WHERE scan_id = %s", (scan,)))
     stale = [r["ticker"] for r in db.query(
         "SELECT ticker FROM kalshi_markets WHERE COALESCE(result, '') = ''"
-        " ORDER BY close_time DESC") if r["ticker"] not in seen][:STALE_MAX]
+        " ORDER BY close_time DESC") if r["ticker"] not in seen]
+    stale = _this_pass(stale)
     asked = time.time()
     rows = [_market_row(m) for m in venues.kalshi_markets(stale, timeout=30, attempts=5)]
     answered = time.time()
@@ -480,7 +479,7 @@ def sync_poly(stop=None, scan=None):
         " WHERE closed IS NOT TRUE ORDER BY end_date NULLS LAST")
         if r["condition_id"] not in seen}
     rows = [_poly_row(m, stale[m["conditionId"]])
-            for m in venues.poly_markets(list(stale)[:STALE_MAX])
+            for m in venues.poly_markets(_this_pass(stale))
             if m.get("conditionId") in stale]
     answered = time.time()
     with connection() as conn:

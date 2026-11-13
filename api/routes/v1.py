@@ -126,8 +126,14 @@ def _poly_markets(status, event, q, tickers, tag, closes_after, closes_before, m
         where.append("m.event_id = ANY(%s)")
         params.append(_names(event))
     if q:
-        where.append("(m.question ILIKE %s OR m.slug ILIKE %s OR m.condition_id ILIKE %s)")
-        params += [f"%{q}%", f"%{q}%", f"{q}%"]
+        # Words in the question (the slug is the question again, and has no
+        # text index), or the start of a condition id.
+        if q.lower().startswith("0x"):
+            where.append("m.condition_id LIKE %s")
+            params.append(q.lower().replace("%", "").replace("_", "") + "%")
+        else:
+            where.append("m.question ILIKE %s")
+            params.append(f"%{q}%")
     if tickers:
         where.append("m.condition_id = ANY(%s)")
         params.append(split_list(tickers, "tickers", config.MAX_ROWS))
