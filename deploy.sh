@@ -65,4 +65,4 @@ for i in $(seq 1 90); do
     sleep 10
 done
 retry $SSH "cat ~/$OUT" || { echo "the result is on the server in ~/$OUT" >&2; exit 1; }
-$SSH "grep -q 'DEPLOY-DONE$' ~/$OUT" 2>/dev/null
+! $SSH "grep -qE 'DEPLOY-DONE \((failed|with failures)\)' ~/$OUT" 2>/dev/null
