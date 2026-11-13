@@ -1,0 +1,143 @@
+"""The scanner's arithmetic, the viewer's series panel and scanner page, and
+the answers to messages from the phone.
+
+    .venv/bin/python tests/scan_test.py
+
+The arithmetic runs on made-up prices; the pages read the real database
+(read-only) through the viewer's test client, with the login off.
+"""
+
+import os
+import sys
+import time
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import scan as S                # noqa: E402
+
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS " if ok else "FAIL ") + name + (f"  ({detail})" if detail and not ok else ""))
+    if not ok:
+        failures.append(name)
+
+
+def q(venue, id_, bid, ask, bid_size=None, ask_size=None, fees=None):
+    return {"venue": venue, "id": id_, "bid": bid, "ask": ask, "bid_size": bid_size,
+            "ask_size": ask_size, "open": True, "closes": None, "fees": fees}
+
+
+def main():
+    t0 = time.time()
+    # ---- one leg
+    k = q("kalshi", "K1", 0.40, 0.42, 100, 50)
+    check("YES is bought at the ask", S.leg(k, "yes")["price"] == 0.42 and S.leg(k, "yes")["size"] == 50)
+    check("NO is bought at 1 - the YES bid", S.leg(k, "no")["price"] == 0.60 and S.leg(k, "no")["size"] == 100)
+    check("no bid, no NO to buy", S.leg(q("kalshi", "K", None, 0.5), "no") is None)
+    check("a closed market cannot be bought", S.leg(dict(k, open=False), "yes") is None)
+    check("Kalshi's fee is 0.07 x p x (1 - p)", abs(S.fee(k, 0.5) - 0.0175) < 1e-9)
+    check("Polymarket's fee follows the market's schedule",
+          abs(S.fee(q("poly", "P", 0, 0, fees={"rate": 0.04, "exponent": 1}), 0.5) - 0.01) < 1e-9
+          and S.fee(q("poly", "P", 0, 0), 0.5) == 0)
+
+    # ---- the same question on both venues
+    p = q("poly", "0xP", 0.50, 0.52)
+    found = S.cross(k, p, "identical")
+    check("YES cheap on Kalshi, bid high on Polymarket: YES here, NO there",
+          len(found) == 1 and found[0]["key"].endswith(":yn") and abs(found[0]["edge"] - 0.08) < 1e-9, found)
+    check("...edge after fees is smaller", found[0]["edge_net"] < found[0]["edge"])
+    check("prices that agree find nothing", S.cross(k, q("poly", "0xP", 0.40, 0.42), "identical") == [])
+    comp = S.cross(q("kalshi", "K", 0.40, 0.42), q("poly", "0xP", 0.50, 0.52), "complement")
+    check("opposite questions: YES on both when the asks add to under $1",
+          len(comp) == 1 and comp[0]["key"].endswith(":yy") and abs(comp[0]["edge"] - 0.06) < 1e-9, comp)
+    check("the middle-price gap", abs(S.gap(k, p, "identical") - 0.10) < 1e-9
+          and abs(S.gap(k, p, "complement") - 0.08) < 1e-9)
+
+    # ---- outcomes where only one can win
+    over = [q("kalshi", f"O{i}", b, b + 0.02) for i, b in enumerate((0.50, 0.40, 0.20))]
+    s = S.sets("kalshi", "EV", over)
+    sell = [x for x in s if x["kind"] == "set_sell"]
+    check("YES bids adding to 110%: NO on all three pays at least 2",
+          len(sell) == 1 and sell[0]["payout"] == 2 and abs(sell[0]["edge"] - 0.10) < 1e-9, s)
+    under = [q("kalshi", f"U{i}", a - 0.02, a) for i, a in enumerate((0.30, 0.30, 0.30))]
+    buy = [x for x in S.sets("kalshi", "EV2", under) if x["kind"] == "set_buy"]
+    check("YES asks adding to 90%: YES on all three, flagged as needing a complete list",
+          len(buy) == 1 and abs(buy[0]["edge"] - 0.10) < 1e-9 and "complete" in buy[0]["note"], buy)
+    check("a set that adds up finds nothing",
+          S.sets("kalshi", "OK", [q("kalshi", "A", 0.49, 0.51), q("kalshi", "B", 0.49, 0.51)]) == [])
+
+    # ---- ladders
+    rows = [{"id": "A65", "group_id": "E", "series": "S", "kind": "threshold", "subject": "bitcoin",
+             "comparator": "greater", "low": 65000.0, "unit": "usd", "when_at": "2026-12-31",
+             "when_kind": "on", "template": "t", "close_time": None, "bid": 0.60, "ask": 0.62},
+            {"id": "A70", "group_id": "E", "series": "S", "kind": "threshold", "subject": "bitcoin",
+             "comparator": "greater", "low": 70000.0, "unit": "usd", "when_at": "2026-12-31",
+             "when_kind": "on", "template": "t", "close_time": None, "bid": 0.66, "ask": 0.68}]
+    chains = list(S.ladder_order(rows).values())
+    check("one ladder, likelier (lower level) first", len(chains) == 1 and [r["id"] for r in chains[0]] == ["A65", "A70"])
+    worst = S.best_violation(chains[0], lambda r: r)
+    check("above 70k bid over above 65k ask is out of order",
+          worst and worst[1]["id"] == "A65" and worst[2]["id"] == "A70" and abs(worst[0] - 0.04) < 1e-9, worst)
+    lad = S.ladder("kalshi", q("kalshi", "A65", 0.60, 0.62), q("kalshi", "A70", 0.66, 0.68))
+    check("...YES on 65k and NO on 70k costs 96 cents for at least $1",
+          len(lad) == 1 and abs(lad[0]["cost"] - 0.96) < 1e-9, lad)
+    deadlines = [{"id": d, "group_id": f"EV-{d}", "series": "SER", "kind": "deadline", "subject": None,
+                  "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
+                  "template": "Will X happen by ⟨date⟩?", "close_time": None, "bid": b, "ask": b + 0.02}
+                 for d, w, b in (("MAR", "2027-03-31", 0.30), ("JUN", "2027-06-30", 0.25))]
+    chains = list(S.ladder_order(deadlines).values())
+    check("deadlines in separate events of one series make one ladder, later date first",
+          len(chains) == 1 and [r["id"] for r in chains[0]] == ["JUN", "MAR"], chains)
+    worst = S.best_violation(chains[0], lambda r: r)
+    check("...by March priced above by June is out of order",
+          worst and worst[1]["id"] == "JUN" and worst[2]["id"] == "MAR", worst)
+    check("Kalshi's year-less dates take the closing year",
+          S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
+
+    # ---- messages from the phone
+    import check as daily
+    check("help lists the commands", "note TEXT" in daily.answer("help")[1])
+    check("an unknown word says so", daily.answer("blah")[0] == "Not a command")
+    check("note with nothing to add is refused", daily.answer("note")[0] == "Nothing added")
+    title, body = daily.answer("status")
+    check("status answers with programs and venues",
+          title == "Status" and "Kalshi data" in body and "Disk" in body, body)
+    check("check answers", daily.answer("check")[0] == "Daily check")
+
+    # ---- the viewer
+    import db
+    import viewer
+    viewer.LOGIN_USER = None
+    c = viewer.app.test_client()
+    k = db.query("SELECT ticker FROM kalshi_markets WHERE close_time > now() ORDER BY volume DESC NULLS LAST LIMIT 1")
+    if k:
+        d = c.get("/series?table=kalshi_candles&ticker=" + k[0]["ticker"]).get_json()
+        check("the series panel lists the market's series, itself included",
+              d["kind"] == "series" and any(r["id"] == k[0]["ticker"] for r in d["rows"]), d.get("error"))
+        check("...each with expiry and a link",
+              all("close" in r and r["href"].startswith("/table/kalshi_candles") for r in d["rows"]))
+        page = c.get("/table/kalshi_candles?ticker=" + k[0]["ticker"]).get_data(as_text=True)
+        check("a market page has the series button and panel", "panel('series')" in page and 'id="series"' in page)
+    p = db.query("SELECT condition_id FROM poly_markets WHERE closed IS NOT TRUE AND event_id IS NOT NULL"
+                 " ORDER BY volume DESC NULLS LAST LIMIT 1")
+    if p:
+        d = c.get("/series?table=poly_candles&ticker=" + p[0]["condition_id"]).get_json()
+        check("a Polymarket market's panel lists its event", d.get("kind") == "event" and d["rows"], d.get("error"))
+    check("a missing market says so", c.get("/series?table=kalshi_candles&ticker=NOPE").get_json().get("error"))
+    r = c.get("/scan")
+    check("the scanner page opens", r.status_code == 200 and "Scanner" in r.get_data(as_text=True))
+    check("the top bar links to it", 'href="/scan"' in r.get_data(as_text=True))
+
+    print(f"\n{len(failures)} failed, {time.time() - t0:.0f}s")
+    if failures:
+        sys.exit(1)
+    print("PASSED: every check")
+
+
+if __name__ == "__main__":
+    main()

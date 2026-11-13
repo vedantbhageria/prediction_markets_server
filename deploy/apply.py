@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT))
 PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.py",
             "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
             "match": "match.py", "check": "check.py", "api": "api/main.py",
-            "viewer": "viewer.py"}
+            "viewer": "viewer.py", "scan": "scan.py"}
 NEEDS_VENUES = {"discover", "activity", "live", "trades", "backfill"}
 LAYOUT = {"schema.sql", "timescale.sql", "vector.sql"}
 STATE = ROOT / "data" / "state" / "deployed.json"
@@ -221,6 +221,9 @@ def main():
         if name not in plan:
             state[name] = head
             print(f"  {name:<10} unchanged, left running")
+        elif sh("systemctl", "show", unit(name), "-p", "LoadState", "--value") == "not-found":
+            print(f"  {name:<10} new program, not installed as a service yet: run"
+                  "  sudo bash deploy/install-services.sh --force  on the server")
         elif name in held:
             state[name] = running[name]
             print(f"  {name:<10} HELD (needs: {', '.join(plan[name]) or 'asked for'})")

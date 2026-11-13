@@ -48,7 +48,18 @@ short title and a line or two of plain words:
                  notice, or left out a field the code needs
 
 Each is pushed once when it starts, reminded once a day while it lasts, and a
-quiet (silent) note is sent when it clears. The same one-off notice is pushed
+quiet (silent) note is sent when it clears.
+
+Messages the other way: publish to the same topic from the ntfy app (the
+text box under the topic) and the server answers within about 30 seconds:
+
+    status        what is running, how far behind each venue is, open problems
+    check         the newest daily check
+    note TEXT     adds TEXT to the viewer's log page
+    help          this list
+
+Anyone with the topic name can do these too, so keep it private; none of
+them changes how the server runs. The same one-off notice is pushed
 at most once a day. Set VIEWER_URL in .env to make a push open the viewer's
 status page when tapped.
 """
@@ -98,7 +109,8 @@ LOCAL_TZ = ZoneInfo(os.environ.get("PGTIMEZONE", "Asia/Kolkata"))
 LOGS = os.path.expanduser("~/logs")
 PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.py",
             "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
-            "match": "match.py", "viewer": "viewer.py", "api": "uvicorn api.main"}
+            "match": "match.py", "viewer": "viewer.py", "api": "uvicorn api.main",
+            "scan": "scan.py"}
 SAMPLE = 12                     # markets re-read per venue
 OK, WARN, FAIL = "ok", "warn", "fail"
 ORDER = {FAIL: 0, WARN: 1, OK: 2}
@@ -152,9 +164,22 @@ def check_freshness(ctx):
                    f" {out['poly_feed_s']} s, {out['candles_waiting']:,} minutes waiting for their candle"), out
 
 
+def installed(name):
+    """Is this program installed as a service? (A new program is not, until
+    install-services.sh has run: it is not missing before then.) True where
+    there is no systemd to ask."""
+    try:
+        out = subprocess.run(["systemctl", "show", f"prediction-markets-{name}", "-p", "LoadState",
+                              "--value"], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return out != "not-found"
+
+
 def not_running():
     return [name for name, pattern in PROGRAMS.items()
-            if subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode != 0]
+            if subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode != 0
+            and installed(name)]
 
 
 def check_programs(ctx):
@@ -517,9 +542,11 @@ def message(results):
     return title, "\n".join(f"\u2022 {LABELS.get(n, n)}: {_short(v)}" for n, _, v, _ in fails), 4
 
 
-def _headers(title, priority):
+def _headers(title, priority, tag=None):
+    # "robot" marks everything the server sends, so it never reads its own
+    # messages back as commands.
     out = {"Title": title, "Priority": str(priority),
-           "Tags": "warning" if priority >= 4 else "white_check_mark"}
+           "Tags": (tag or ("warning" if priority >= 4 else "white_check_mark")) + ",robot"}
     if VIEWER_URL:
         out["Click"] = VIEWER_URL + "/status"
     return out
@@ -694,12 +721,12 @@ def watch_round(state, problems, events, now):
     return out
 
 
-def _push_once(title, body, priority):
+def _push_once(title, body, priority, tag=None):
     if not NTFY_TOPIC:
         return True                     # nowhere to push: nothing to keep
     try:
         r = requests.post(f"{NTFY_URL}/{NTFY_TOPIC}", data=body.encode("utf-8"), timeout=30,
-                          headers=_headers(title, priority))
+                          headers=_headers(title, priority, tag))
         return r.status_code < 300
     except requests.RequestException:
         return False
@@ -725,6 +752,91 @@ def watch(stop):
             pending = [m for m in pending if not _push_once(*m)][-20:]
         except Exception as exc:
             log.warning("watch round failed: %s: %s", type(exc).__name__, exc)
+
+
+LISTEN_STATE = paths.state("ntfy_listen.json")
+LISTEN_SECONDS = 30
+HELP = ("status: what is running and how far behind\ncheck: the newest daily check\n"
+        "note TEXT: add TEXT to the log page\nhelp: this list")
+
+
+def status_text():
+    f = freshness()
+    missing = not_running()
+    total, _, free = shutil.disk_usage("/")
+    active = (_load(WATCH_STATE).get("active") or {})
+    problems = [v.get("what") or k for k, v in active.items() if (v or {}).get("pushed")]
+    lines = [("All programs running" if not missing else "Not running: " + ", ".join(missing)),
+             f"Kalshi data {_span(f['kalshi_live_s'])} behind",
+             (f"Polymarket data {_span(f['poly_feed_s'])} behind" if f["poly_feed_s"] is not None
+              else "Polymarket feed: no record"),
+             f"Disk {free / 1024 ** 3:.0f} GB free ({100 * free / total:.0f}%)"]
+    lines.append("Open problems: " + "; ".join(problems) if problems else "No open problems")
+    return "\n".join(lines)
+
+
+def check_text():
+    rows = latest()
+    if not rows:
+        return "No daily check has run yet."
+    bad = [r for r in rows if r["status"] != OK]
+    head = f"Daily check of {rows[0]['run_at']:%d %b %H:%M} UTC: "
+    if not bad:
+        return head + f"all {len(rows)} passed."
+    return head + f"{len(bad)} not OK\n" + "\n".join(
+        f"\u2022 {LABELS.get(r['name'], r['name'])} ({r['status']}): {_short(r['value'], 90)}" for r in bad)
+
+
+def answer(text):
+    """(title, body) answering one message from the phone."""
+    words = text.strip().split(None, 1)
+    cmd = words[0].lower().strip("/!") if words else ""
+    rest = words[1].strip() if len(words) > 1 else ""
+    if cmd in ("status", "s"):
+        return "Status", status_text()
+    if cmd in ("check", "c"):
+        return "Daily check", check_text()
+    if cmd in ("note", "log"):
+        if not rest:
+            return "Nothing added", "Send: note what you want written down"
+        import logbook
+        logbook.add("note", rest[:200], rest if len(rest) > 200 else None, author="phone")
+        return "Added to the log", _short(rest, 120)
+    if cmd in ("help", "?", "hi", "hello"):
+        return "Commands", HELP
+    return "Not a command", "Send help for the list."
+
+
+def listen(stop):
+    """Read what has been published to the topic since the last look and
+    answer each message that did not come from the server itself."""
+    if not NTFY_TOPIC:
+        return
+    since = _load(LISTEN_STATE).get("since") or str(int(time.time()))
+    while not stop.wait(LISTEN_SECONDS):
+        try:
+            r = requests.get(f"{NTFY_URL}/{NTFY_TOPIC}/json", params={"poll": "1", "since": since},
+                             timeout=25)
+            if r.status_code >= 300:
+                continue
+            answered = 0
+            for line in r.text.splitlines():
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                since = m.get("id") or since
+                if m.get("event") != "message" or "robot" in (m.get("tags") or []):
+                    continue
+                if answered >= 5:               # a burst gets five answers, no more
+                    continue
+                title, body = answer(m.get("message") or "")
+                log.info("ntfy: %r -> %s", (m.get("message") or "")[:60], title)
+                _push_once(title, body, 3, tag="speech_balloon")
+                answered += 1
+            LISTEN_STATE.write_text(json.dumps({"since": since}))
+        except Exception as exc:
+            log.warning("ntfy listen failed: %s: %s", type(exc).__name__, exc)
 
 
 def latest():
@@ -763,6 +875,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     threading.Thread(target=watch, args=(stop,), name="watch", daemon=True).start()
+    threading.Thread(target=listen, args=(stop,), name="listen", daemon=True).start()
     while not stop.is_set():
         at = next_run()
         log.info("next check at %s UTC", time.strftime("%Y-%m-%d %H:%M", time.gmtime(at)))

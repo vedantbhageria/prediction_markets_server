@@ -357,14 +357,15 @@ SET_SQL = {
                  AND (raw->>'negRisk')::boolean""",
 }
 LADDER_SQL = {
-    "kalshi": """SELECT p.market_id AS id, p.group_id, p.kind, p.subject, p.comparator, p.low,
-                        p.unit, p.when_at, p.when_kind, p.template, m.close_time,
+    "kalshi": """SELECT p.market_id AS id, p.group_id, e.series_ticker AS series, p.kind, p.subject,
+                        p.comparator, p.low, p.unit, p.when_at, p.when_kind, p.template, m.close_time,
                         (m.raw->>'yes_bid_dollars')::float AS bid, (m.raw->>'yes_ask_dollars')::float AS ask
                  FROM propositions p JOIN kalshi_markets m ON m.ticker = p.market_id
+                 JOIN kalshi_events e ON e.event_ticker = m.event_ticker
                  WHERE p.venue = 'kalshi' AND NOT p.placeholder AND m.close_time > now()
                    AND ((p.kind = 'threshold' AND p.comparator IN ('greater', 'greater_or_equal',
                          'less', 'less_or_equal')) OR (p.kind = 'deadline' AND p.when_kind = 'by'))""",
-    "poly": """SELECT p.market_id AS id, p.group_id, p.kind, p.subject, p.comparator, p.low,
+    "poly": """SELECT p.market_id AS id, p.group_id, NULL AS series, p.kind, p.subject, p.comparator, p.low,
                       p.unit, p.when_at, p.when_kind, p.template, m.end_date AS close_time,
                       (m.raw->>'bestBid')::float AS bid, (m.raw->>'bestAsk')::float AS ask
                FROM propositions p JOIN poly_markets m ON m.condition_id = p.market_id
@@ -396,7 +397,8 @@ def set_groups():
 def ladder_order(rows):
     """The ladders in these records: {group key: [records, likeliest first]}.
     A threshold's likelier end is the lower level for "above", the higher for
-    "below"; a deadline's is the later date."""
+    "below"; a deadline's is the later date. Thresholds ladder within one
+    event (one date); deadlines across a whole Kalshi series."""
     groups = {}
     for r in rows:
         r = record(r)
@@ -410,7 +412,9 @@ def ladder_order(rows):
             span = R.span(r["when"])
             if span is None:
                 continue
-            key = ("d", r["group_id"], r["template"])
+            # Deadlines: Kalshi often lists each date as its own event in one
+            # series ("by March", "by June"), so the series is the ladder.
+            key = ("d", r.get("series") or r["group_id"], r["template"])
             rank = -span[1].toordinal()
         groups.setdefault(key, []).append((rank, r))
     return {k: [r for _, r in sorted(v, key=lambda x: x[0])] for k, v in groups.items() if len(v) > 1}

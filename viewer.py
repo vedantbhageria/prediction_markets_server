@@ -331,7 +331,8 @@ POLY = {"poly_events", "poly_markets", "poly_candles"}
 # The bar at the top of every page: where you are, and everywhere else.
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
-             ("charts", "Charts", "/visualise"), ("coverage", "Coverage", "/stats"),
+             ("charts", "Charts", "/visualise"), ("scanner", "Scanner", "/scan"),
+             ("coverage", "Coverage", "/stats"),
              ("status", "Status", "/status"), ("manage", "Manage", "/manage"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
 
@@ -782,6 +783,24 @@ PAGE = """
  .matching .mnote { font-size: 10.5px; line-height: 1.35; color: var(--faint); margin: 2px 0 6px; }
  .wrow.wlim { margin-top: 8px; }
  .cols.no-matching .matching { display: none; }
+ .cols.no-series .series { display: none; }
+ .series { width: 320px; flex: none; border-left: 1px solid var(--line); padding-left: 12px; }
+ .series > b { display: block; font-size: 12px; text-transform: uppercase; color: var(--muted); }
+ .series .anchor { font-size: 11px; color: var(--faint); margin-bottom: 6px; }
+ .series .fl { display: grid; grid-template-columns: 46px 1fr; gap: 4px; align-items: baseline;
+               font-size: 11px; color: var(--muted); margin: 3px 0; }
+ .series .fl span a { display: inline-block; padding: 1px 6px; margin: 0 3px 3px 0; border-radius: 3px;
+                      background: var(--soft); color: var(--ink); text-decoration: none; cursor: pointer; }
+ .series .fl span a.on { background: var(--link); color: #fff; }
+ .series input.sq { width: 100%; margin: 6px 0 4px; padding: 3px 6px; font-size: 12px; }
+ .series .scroll { max-height: 62vh; overflow-y: auto; border-top: 1px solid var(--line2); margin-top: 4px; }
+ .series .sr { display: block; padding: 5px 2px; border-bottom: 1px solid var(--line2);
+               text-decoration: none; font-size: 12px; color: var(--ink); }
+ .series .sr:hover { background: var(--soft); }
+ .series .sr.me { background: var(--accent-soft); }
+ .series .sr b { float: right; margin-left: 6px; }
+ .series .sr small { display: block; color: var(--faint); font-size: 10.5px; }
+ .series .meta { font-size: 11px; color: var(--muted); }
  .nearby { width: 300px; flex: none; border-left: 1px solid var(--line); padding-left: 12px;
            max-height: 78vh; overflow-y: auto; }
  .nearby b { display: block; font-size: 12px; text-transform: uppercase;
@@ -808,8 +827,9 @@ PAGE = """
     unusable, so the panels grow with the page instead. */
  @media (max-width: 900px) {
    .cols { flex-direction: column; }
-   .side, .nearby { width: auto; max-width: none; max-height: none;
+   .side, .nearby, .series, .matching { width: auto; max-width: none; max-height: none;
                     overflow-y: visible; border: 0; padding: 0; }
+   .series .scroll { max-height: 60vh; }
    .nearby { border-top: 1px solid var(--line); padding-top: 10px; }
  }
 </style>
@@ -829,6 +849,8 @@ PAGE = """
     %}<button type="button" disabled title="open a market (click a ticker) to filter by odds and expiry">odds / expiry</button>{% endif %}
     {% if matching %}<button type="button" onclick="panel('matching')">title matching</button>{% else
     %}<button type="button" disabled title="open a market (click a ticker) to see markets asking the same thing">title matching</button>{% endif %}
+    {% if matching %}<button type="button" onclick="panel('series')">series</button>{% else
+    %}<button type="button" disabled title="open a market (click a ticker) to see the other markets in its series">series</button>{% endif %}
   </span>
 </div>
 <p class="help">Pick a table above, then narrow it with the filters on the left or the search box. Click a
@@ -1039,6 +1061,9 @@ PAGE = """
       venue). The weights then only re-order those 300.</div>
     <div class="mctl"><a id="wdef">defaults</a><a id="wnoname">names off</a></div>
     <div class="meta" id="mcount"></div>
+    <div class="mnote" id="mtie" style="display:none">Every market shown scores the same: they differ only
+      in what the weights you turned down measure (often just the name, in a &ldquo;who will win&rdquo;
+      question). Turn a weight back up to tell them apart. Hover a score to see its parts.</div>
     <div id="mrows"><span class="meta">loading&hellip;</span></div>
     <script>
     (function () {
@@ -1062,11 +1087,18 @@ PAGE = """
         if (!rows) return;
         if (!rows.length) { box.innerHTML = '<span class="meta">nothing close enough</span>'; return; }
         var order = rows.slice().sort(function (a, b) { return score(a) - score(b) || (a.ticker < b.ticker ? -1 : 1); });
-        box.innerHTML = order.slice(0, 25).map(function (r) {
+        var top = order.slice(0, 25), tie = top.length > 1 && top.every(function (r) { return score(r) === score(top[0]); });
+        document.getElementById('mtie').style.display = tie ? 'block' : 'none';
+        box.innerHTML = top.map(function (r) {
           var same = r.name === 0;
+          var parts = 'wording ' + (w.wording * r.text).toFixed(3) + ' + dates ' +
+            (w.dates * Math.min(r.days || 0, 730) / 365).toFixed(3) + ' + strike ' +
+            (w.strike * Math.min(r.level_cost || 0, 1)).toFixed(3) + ' + above/below ' +
+            (w.side * (r.opposite ? 1 : 0)).toFixed(3) + ' + name ' + (w.name * (r.name || 0)).toFixed(3);
           return '<a class="m" href="' + r.href + '" title="' + esc(r.title) + '"><span class="venue ' +
             (r.venue === 'kalshi' ? 'v-k">K' : 'v-p">P') + '</span>' + esc(r.title.slice(0, 70)) +
-            (r.title.length > 70 ? '…' : '') + '</a><span class="meta"><b>' + score(r).toFixed(3) + '</b> ' +
+            (r.title.length > 70 ? '…' : '') + '</a><span class="meta"><b title="' + parts + ' (lower is closer)">' +
+            score(r).toFixed(3) + '</b> ' +
             (r.relation ? r.relation + ' ' : '') +
             (r.entity ? '<span class="chip' + (same ? ' same' : '') + '">' + esc(r.entity.slice(0, 28)) + '</span> ' : '') +
             (r.when ? '&middot; ' + esc(r.when) : '') + '</span>';
@@ -1120,6 +1152,81 @@ PAGE = """
       }
       setW(DEF);
       load();                              // the page does not wait for it
+    })();
+    </script>
+  </div>
+{% endif %}
+{% if matching %}
+  <div class="series" id="series">
+    <b id="stitle">series</b>
+    <div class="anchor" id="shead">loading&hellip;</div>
+    <div class="help mnote">Every market in this market's series (Kalshi) or event (Polymarket):
+      the same question at other dates, levels or contenders. Narrow it by expiry and odds around
+      this market's own; nothing is fetched again when you change them.</div>
+    <div class="fl"><span>Show</span><span id="s-st"><a data-v="open" class="on">open</a><a data-v="all">all</a></span></div>
+    <div class="fl"><span>Expiry</span><span id="s-ex"><a data-v="" class="on">any</a><a data-v="1">&plusmn;1d</a><a data-v="7">&plusmn;7d</a><a data-v="30">&plusmn;30d</a><a data-v="after">later</a><a data-v="before">earlier</a></span></div>
+    <div class="fl"><span>Odds</span><span id="s-od"><a data-v="" class="on">any</a><a data-v="5">&plusmn;5pt</a><a data-v="10">&plusmn;10pt</a><a data-v="20">&plusmn;20pt</a></span></div>
+    <div class="fl"><span>Sort</span><span id="s-so"><a data-v="close" class="on">expiry</a><a data-v="odds">odds</a><a data-v="volume">volume</a></span></div>
+    <input class="sq" id="s-q" placeholder="filter by name&hellip;" autocomplete="off">
+    <div class="meta" id="scount"></div>
+    <div class="scroll" id="srows"></div>
+    <script>
+    (function () {
+      var rows = null, me = null, f = {st: 'open', ex: '', od: '', so: 'close', q: ''};
+      var box = document.getElementById('srows');
+      function esc(t) { return (t || '').replace(/[&<>"]/g, function (c) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+      function pct(v) { return v == null ? '' : (v * 100 < 1 && v > 0 ? (v * 100).toFixed(2) : Math.round(v * 100)) + '%'; }
+      function day(ms) { var d = new Date(ms); return d.toISOString().slice(0, 10) + ' ' + d.toISOString().slice(11, 16); }
+      function draw() {
+        if (!rows) return;
+        var mt = me && me.close, ml = me && me.last;
+        var q = f.q.toLowerCase(), DAY = 86400000;
+        var list = rows.filter(function (r) {
+          if (f.st === 'open' && !r.open) return false;
+          if (q && (r.title + ' ' + (r.sub || '') + ' ' + r.id).toLowerCase().indexOf(q) < 0) return false;
+          if (f.ex && mt && r.close) {
+            if (f.ex === 'after' && r.close <= mt) return false;
+            if (f.ex === 'before' && r.close >= mt) return false;
+            if (+f.ex && Math.abs(r.close - mt) > +f.ex * DAY) return false;
+          }
+          if (f.od) { if (ml == null || r.last == null || Math.abs(r.last - ml) * 100 > +f.od) return false; }
+          return true;
+        });
+        list.sort(f.so === 'odds' && ml != null
+          ? function (a, b) { return (a.last == null) - (b.last == null) || Math.abs((a.last || 0) - ml) - Math.abs((b.last || 0) - ml); }
+          : f.so === 'volume' ? function (a, b) { return (b.volume || 0) - (a.volume || 0); }
+          : function (a, b) { return (a.close || 0) - (b.close || 0); });
+        document.getElementById('scount').textContent = list.length.toLocaleString() + ' of ' +
+          rows.length.toLocaleString() + ' shown' + (me.capped ? ' (the ' + rows.length.toLocaleString() +
+          ' nearest in expiry of ' + me.total.toLocaleString() + ')' : '');
+        box.innerHTML = list.length ? list.slice(0, 400).map(function (r) {
+          var name = r.sub ? r.sub : r.title;
+          return '<a class="sr' + (r.id === me.id ? ' me' : '') + '" href="' + r.href + '" title="' + esc(r.title) +
+            '"><b>' + pct(r.last) + '</b>' + esc(name.slice(0, 80)) + '<small>' + (r.close ? day(r.close) : '') +
+            (r.open ? '' : ' &middot; closed') + ' &middot; vol ' + Math.round(r.volume || 0).toLocaleString() +
+            (r.sub && r.event_title ? ' &middot; ' + esc(r.event_title.slice(0, 50)) : '') + '</small></a>';
+        }).join('') : '<span class="meta">nothing matches these filters</span>';
+      }
+      function pick(id, key) {
+        document.getElementById(id).addEventListener('click', function (e) {
+          var a = e.target.closest('a'); if (!a) return;
+          [].forEach.call(this.children, function (c) { c.classList.toggle('on', c === a); });
+          f[key] = a.getAttribute('data-v'); draw();
+        });
+      }
+      pick('s-st', 'st'); pick('s-ex', 'ex'); pick('s-od', 'od'); pick('s-so', 'so');
+      document.getElementById('s-q').addEventListener('input', function (e) { f.q = e.target.value.trim(); draw(); });
+      fetch('/series?table={{ table_name }}&ticker={{ selection|urlencode }}')
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.error) { document.getElementById('shead').textContent = d.error; rows = []; return; }
+          me = d; rows = d.rows;
+          document.getElementById('stitle').textContent = d.kind;
+          document.getElementById('shead').innerHTML = esc(d.label) + '<br>this market: ' +
+            (d.close ? day(d.close) : 'no expiry') + (d.last != null ? ' &middot; ' + pct(d.last) : '');
+          draw();
+        }).catch(function () { document.getElementById('shead').textContent = 'could not load'; });
     })();
     </script>
   </div>
@@ -1252,11 +1359,12 @@ function marks() {
   if (b[0]) b[0].classList.toggle('off', cols.classList.contains('no-filters'));
   if (b[1]) b[1].classList.toggle('off', cols.classList.contains('no-nearby'));
   if (b[2]) b[2].classList.toggle('off', cols.classList.contains('no-matching'));
+  if (b[3]) b[3].classList.toggle('off', cols.classList.contains('no-series'));
 }
 (function () {
   var cols = document.getElementById('cols');
   if (!cols) return;
-  ['no-filters', 'no-nearby', 'no-matching'].forEach(function (c) {
+  ['no-filters', 'no-nearby', 'no-matching', 'no-series'].forEach(function (c) {
     var was = localStorage.getItem(c);
     // On a phone the filter list would fill the screen above the table:
     // hidden there until asked for (the "filters" button).
@@ -1290,7 +1398,7 @@ _COUNTS = {"at": 0.0, "rows": None}
 # still to do (tracking, scans, observations, Polymarket's feed and the minutes
 # waiting for their candle), the search's records and vectors, the daily
 # check, and leftovers of retired features.
-HIDDEN_TABLES = ("logbook", "schema_applied", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
+HIDDEN_TABLES = ("logbook", "schema_applied", "scan_pairs", "scan_findings", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
                  "poly_tracking", "poly_feed", "poly_dirty", "propositions", "templates",
                  "template_vectors", "checks", "kalshi_perp_markets", "kalshi_perp_candles")
 
@@ -3381,6 +3489,158 @@ def log_delete():
     return redirect("/log?msg=" + quote("removed"))
 
 
+SCAN_PAGE = """<!doctype html>
+{{ THEME|safe }}
+<title>scanner</title>
+<style>
+ .strip { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); margin: 0 0 12px; }
+ .strip b { color: var(--ink); }
+ .warnbox { background: var(--warn-soft); color: var(--warn); border-radius: 6px; padding: 8px 12px; margin: 8px 0; font-size: 13px; }
+ table.sc { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+ table.sc th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); padding: 5px 6px; white-space: nowrap; }
+ table.sc td { border-bottom: 1px solid var(--line2); padding: 6px; vertical-align: top; }
+ table.sc td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+ .kind { display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 8px; background: var(--soft); color: var(--muted); white-space: nowrap; }
+ .k-cross { background: var(--accent-soft); color: var(--accent); }
+ .k-set_sell, .k-set_buy { background: var(--ok-soft); color: var(--ok); }
+ .k-ladder { background: var(--warn-soft); color: var(--warn); }
+ .legs div { margin: 1px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 560px; }
+ .legs .side { font-weight: 700; }
+ .legs a { text-decoration: none; }
+ .pos { color: var(--ok); font-weight: 700; }
+ .neg { color: var(--faint); }
+ .note { font-size: 11px; color: var(--warn); }
+ .venue { display: inline-block; width: 14px; height: 14px; line-height: 14px; text-align: center; border-radius: 2px;
+          font-size: 9px; font-weight: 700; color: #fff; margin-right: 4px; vertical-align: 1px; }
+ .v-k { background: var(--accent); } .v-p { background: #99542a; }
+ .wrapt { overflow-x: auto; }
+</style>
+{{ topbar('scanner') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Scanner</h1><span class="sub">prices that cannot all be right &mdash; read-only, nothing is traded</span></div>
+<div class="strip">
+  {% if state.round_at %}<span>prices checked <b>{{ state.round_ago }}</b> ago</span>{% else %}<span>the scanner has not run yet</span>{% endif %}
+  <span><b>{{ '{:,}'.format(state.pairs or 0) }}</b> markets matched across the venues{% if state.pairs_ago %}, searched {{ state.pairs_ago }} ago{% endif %}</span>
+  <span><b>{{ '{:,}'.format(state.sets_checked or 0) }}</b> outcome sets and <b>{{ '{:,}'.format(state.ladders_checked or 0) }}</b> ladders checked</span>
+  <span>every 5 minutes</span>
+</div>
+{% for p in state.problems or [] %}<div class="warnbox">{{ p }}: the findings below are from the last check that could read it.</div>{% endfor %}
+{% if not installed %}<div class="warnbox">The scanner is not running as a service yet. On the server:
+  <code>sudo bash deploy/install-services.sh --force</code></div>{% endif %}
+<div class="help">
+  <p><b>What this finds.</b> Sets of trades that pay a known amount whatever happens, bought for less:</p>
+  <p><span class="kind k-cross">same question</span> the same question on both venues, YES on one and NO on the
+    other (or YES on both, for opposite questions). Pays $1.<br>
+  <span class="kind k-set_sell">adds to over 100%</span> outcomes where only one can win, whose YES bids add to more than
+    100%: buy NO on every one. Pays at least one less than the number bought.<br>
+  <span class="kind k-set_buy">adds to under 100%</span> the YES asks add to less than 100%: buy YES on every one.
+    Pays $1 <i>only if one of them must happen</i> &mdash; check the list is complete.<br>
+  <span class="kind k-ladder">ladder</span> the same question at two levels or deadlines where one implies the other
+    (&ldquo;above 70k&rdquo; implies &ldquo;above 65k&rdquo;; &ldquo;by March&rdquo; implies &ldquo;by June&rdquo;) priced
+    the wrong way round: YES on the likelier, NO on the other. Pays at least $1.</p>
+  <p><b>Numbers</b> are per contract, at the best price on offer when checked. <b>Size</b> is how many contracts are
+    on offer at that price, where the venue says (Kalshi does; Polymarket's listing does not). <b>After fees</b>
+    takes off an estimate of each venue's taker fee. Prices move in seconds; venues can settle the
+    &ldquo;same&rdquo; question differently, so read both rules before trusting a cross-venue pair.</p>
+</div>
+
+<details class="fold" id="live" open>
+  <summary>Profitable after fees <small>{{ live|length }}</small></summary>
+  <div class="in">{% if live %}{{ table(live) }}{% else %}<span class="neg">nothing right now</span>{% endif %}</div>
+</details>
+<details class="fold" id="gross">
+  <summary>Profitable only before fees <small>{{ gross|length }}</small></summary>
+  <div class="in">{% if gross %}{{ table(gross) }}{% else %}<span class="neg">nothing right now</span>{% endif %}</div>
+</details>
+<details class="fold" id="gaps">
+  <summary>Biggest gaps between the venues <small>same question, middle prices apart; not locked in</small></summary>
+  <div class="in wrapt">{% if state.gaps %}
+    <table class="sc"><tr><th>Kalshi</th><th class="n">bid / ask</th><th>Polymarket</th><th class="n">bid / ask</th><th class="n">gap</th></tr>
+    {% for g in state.gaps %}<tr>
+      <td><a href="/table/kalshi_candles?ticker={{ g.kalshi|urlencode }}">{{ g.k_title[:70] }}</a></td>
+      <td class="n">{{ c(g.k_bid) }} / {{ c(g.k_ask) }}</td>
+      <td><a href="/table/poly_candles?ticker={{ g.poly|urlencode }}">{{ g.p_title[:70] }}</a>{% if g.relation == 'complement' %} <span class="kind">opposite</span>{% endif %}</td>
+      <td class="n">{{ c(g.p_bid) }} / {{ c(g.p_ask) }}</td>
+      <td class="n"><b>{{ '%.1f'|format(g.gap * 100) }}pt</b></td></tr>{% endfor %}
+    </table>{% else %}<span class="neg">none yet</span>{% endif %}</div>
+</details>
+<details class="fold" id="ended">
+  <summary>Gone in the last 24 hours <small>{{ ended|length }} &middot; how long each lasted</small></summary>
+  <div class="in wrapt">{% if ended %}
+    <table class="sc"><tr><th>kind</th><th>market</th><th class="n">best after fees</th><th class="n">lasted</th><th class="n">gone</th></tr>
+    {% for f in ended %}<tr><td><span class="kind k-{{ f.kind }}">{{ KINDS[f.kind] }}</span></td><td>{{ (f.title or '')[:90] }}</td>
+      <td class="n">{{ cents(f.best_edge_net) }}</td><td class="n">{{ f.lasted }}</td><td class="n">{{ f.gone }} ago</td></tr>{% endfor %}
+    </table>{% else %}<span class="neg">nothing</span>{% endif %}</div>
+</details>
+</main>
+"""
+SCAN_TABLE = """<div class="wrapt"><table class="sc">
+<tr><th>kind</th><th>what to buy</th><th class="n">cost</th><th class="n">pays</th><th class="n">edge</th>
+<th class="n">after fees</th><th class="n">size</th><th class="n">pays out</th><th class="n">seen for</th></tr>
+{% for f in rows %}<tr>
+  <td><span class="kind k-{{ f.kind }}">{{ KINDS[f.kind] }}</span>{% if f.relation == 'complement' %}<br><span class="kind">opposite</span>{% endif %}</td>
+  <td class="legs">{% for x in f.legs %}<div><span class="venue {{ 'v-k' if x.venue == 'kalshi' else 'v-p' }}">{{ 'K' if x.venue == 'kalshi' else 'P' }}</span><span class="side">{{ x.side|upper }}</span>
+      @ {{ c(x.price) }} &middot; <a href="/table/{{ 'kalshi' if x.venue == 'kalshi' else 'poly' }}_candles?ticker={{ x.id|urlencode }}" title="{{ x.title }}">{{ (x.title or x.id)[:80] }}</a></div>{% endfor %}
+      {% if f.note %}<div class="note">{{ f.note }}</div>{% endif %}</td>
+  <td class="n">${{ '%.3f'|format(f.cost) }}</td><td class="n">${{ '%g'|format(f.payout) }}</td>
+  <td class="n">{{ cents(f.edge) }}</td><td class="n {{ 'pos' if f.edge_net > 0 else 'neg' }}">{{ cents(f.edge_net) }}</td>
+  <td class="n">{{ '{:,.0f}'.format(f.size) if f.size is not none else '&ndash;'|safe }}</td>
+  <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>{% endfor %}
+</table></div>"""
+SCAN_KINDS = {"cross": "same question", "set_sell": "adds to over 100%",
+              "set_buy": "adds to under 100%", "ladder": "ladder"}
+
+
+def _scan_state():
+    try:
+        return json.loads(paths.state("scan.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+@app.route("/scan")
+def scan_page():
+    state = _scan_state()
+    now = datetime.now(timezone.utc)
+
+    def ago(iso):
+        try:
+            return _human_delta(now - datetime.fromisoformat(iso))
+        except (TypeError, ValueError):
+            return None
+    state["round_ago"], state["pairs_ago"] = ago(state.get("round_at")), ago(state.get("pairs_at"))
+    try:
+        rows = db.query("SELECT * FROM scan_findings WHERE ended_at IS NULL ORDER BY edge_net DESC LIMIT 500")
+        ended = db.query("SELECT * FROM scan_findings WHERE ended_at > now() - interval '1 day'"
+                         " ORDER BY ended_at DESC LIMIT 200")
+    except Exception:
+        rows, ended = [], []
+    for f in rows:
+        for k in ("cost", "payout", "edge", "edge_net", "size", "best_edge_net"):
+            f[k] = float(f[k]) if f[k] is not None else None
+        f["seen"] = _human_delta(now - f["first_seen"])
+        f["pays_out"] = f["closes_at"].strftime("%d %b %Y") if f["closes_at"] else "\\u2013"
+    for f in ended:
+        f["best_edge_net"] = float(f["best_edge_net"]) if f["best_edge_net"] is not None else None
+        f["lasted"] = _human_delta(f["ended_at"] - f["first_seen"])
+        f["gone"] = _human_delta(now - f["ended_at"])
+
+    def c(v):
+        return "\\u2013" if v is None else f"{v * 100:.1f}\\u00a2"
+
+    def cents(v):
+        return "\\u2013" if v is None else f"{v * 100:+.2f}\\u00a2"
+
+    def table(found):
+        return Markup(app.jinja_env.from_string(SCAN_TABLE).render(rows=found, c=c, cents=cents,
+                                                                    KINDS=SCAN_KINDS))
+    import check as daily
+    return render_template_string(
+        SCAN_PAGE, state=state, live=[f for f in rows if f["edge_net"] > 0],
+        gross=[f for f in rows if f["edge_net"] <= 0], ended=ended, table=table, c=c, cents=cents,
+        KINDS=SCAN_KINDS, installed=daily.installed("scan"))
+
+
 DOCS_PAGE = """
 <!doctype html>
 {{ THEME|safe }}
@@ -3578,6 +3838,81 @@ def nearby_feed():
         "category": data["category"] if data["same_category"] else None,
         "anchor_last": data["anchor_last"],
     })
+
+
+SERIES_ROWS = 1500         # markets sent to the series panel: the nearest in expiry
+
+
+@app.route("/series")
+def series_feed():
+    """The other markets in this market's Kalshi series, or its Polymarket
+    event, with each one's price and expiry: the panel filters them itself."""
+    name = request.args.get("table", "kalshi_candles")
+    ident = request.args.get("ticker", "")
+
+    def ms(t):
+        return int(t.timestamp() * 1000) if t else None
+    if name in POLY:
+        a = db.query("""SELECT p.condition_id AS id, p.event_id, e.title AS label,
+                               COALESCE(p.stated_date::timestamptz, p.end_date) AS close,
+                               (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
+                                 ORDER BY c.ts DESC LIMIT 1) AS last
+                        FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
+                        WHERE p.condition_id = %s""", (ident,))
+        if not a or not a[0]["event_id"]:
+            return jsonify({"error": "this market has no event", "rows": []})
+        a = a[0]
+        total = db.query("SELECT count(*) AS n FROM poly_markets WHERE event_id = %s", (a["event_id"],))[0]["n"]
+        rows = db.query(f"""
+            SELECT p.condition_id AS id, p.question AS title, p.raw->>'groupItemTitle' AS sub,
+                   NULL AS event_title, COALESCE(p.stated_date::timestamptz, p.end_date) AS close,
+                   p.volume, NOT COALESCE(p.closed, false) AS open,
+                   COALESCE((SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
+                             ORDER BY c.ts DESC LIMIT 1), NULLIF(p.raw->>'lastTradePrice', '')::numeric) AS last
+            FROM poly_markets p WHERE p.event_id = %s
+            ORDER BY abs(EXTRACT(EPOCH FROM COALESCE(p.stated_date::timestamptz, p.end_date) - %s)) NULLS LAST
+            LIMIT {SERIES_ROWS}""", (a["event_id"], a["close"]))
+        kind, label, page = "event", a["label"] or a["event_id"], "/table/poly_candles?ticker="
+    else:
+        a = db.query(f"""SELECT m.ticker AS id, e.series_ticker, COALESCE(s.title, e.series_ticker) AS label,
+                                m.close_time AS close, {LAST_PRICE} AS last
+                         FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
+                         LEFT JOIN kalshi_series s USING (series_ticker)
+                         LEFT JOIN kalshi_tracking t USING (ticker) {NEWEST_CANDLE}
+                         WHERE m.ticker = %s""", (ident,))
+        if not a:
+            return jsonify({"error": "no such market", "rows": []})
+        a = a[0]
+        total = db.query("SELECT count(*) AS n FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)"
+                         " WHERE e.series_ticker = %s", (a["series_ticker"],))[0]["n"]
+        rows = db.query(f"""
+            SELECT x.id, x.title, x.sub, x.event_title, x.close, x.volume, x.open,
+                   {LAST_PRICE.replace("m.raw->>'last_price_dollars'", "x.listed")} AS last
+            FROM (SELECT m.ticker AS id, m.title, m.raw->>'yes_sub_title' AS sub, e.title AS event_title,
+                         m.close_time AS close, m.volume, m.close_time > now() AS open,
+                         m.raw->>'last_price_dollars' AS listed
+                  FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
+                  WHERE e.series_ticker = %s
+                  ORDER BY abs(EXTRACT(EPOCH FROM m.close_time - %s)) NULLS LAST
+                  LIMIT {SERIES_ROWS}) x
+            LEFT JOIN kalshi_tracking t ON t.ticker = x.id
+            LEFT JOIN LATERAL (SELECT c.ts, c.close FROM kalshi_candles c
+                               WHERE c.ticker = x.id ORDER BY c.ts DESC LIMIT 1) lc ON true""",
+                        (a["series_ticker"], a["close"]))
+        kind, label, page = "series", f"{a['label']} ({a['series_ticker']})", "/table/kalshi_candles?ticker="
+    out = []
+    for r in rows:
+        sub = (r["sub"] or "").strip()
+        if sub.lower() in ("yes", "no") or sub.lower() in (r["title"] or "").lower():
+            sub = ""
+        out.append({"id": r["id"], "title": r["title"] or r["id"], "sub": sub,
+                    "event_title": r["event_title"], "close": ms(r["close"]),
+                    "volume": float(r["volume"] or 0), "open": bool(r["open"]),
+                    "last": float(r["last"]) if r["last"] is not None else None,
+                    "href": page + quote(r["id"])})
+    return jsonify({"kind": kind, "label": label, "id": a["id"], "close": ms(a["close"]),
+                    "last": float(a["last"]) if a["last"] is not None else None,
+                    "rows": out, "total": total, "capped": total > len(out)})
 
 
 @app.route("/matching")
@@ -4253,6 +4588,8 @@ VISUALISE_PAGE = """
               left: PAD.l, plotW: w - PAD.l - PAD.r};
     }
     function y(v) { return geom.priceTop + (hi - v) / (hi - lo || 1) * geom.priceH; }
+    // Percent with as many decimals as the price needs (0.15%, not 0.1%).
+    function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
     function x(i) { return geom.left + (i + 0.5) * (geom.plotW / bars.length); }
 
     function draw() {
@@ -4267,7 +4604,7 @@ VISUALISE_PAGE = """
         var v = lo + (hi - lo) * g / 4, py = Math.round(y(v)) + 0.5;
         ctx.beginPath(); ctx.moveTo(geom.left, py);
         ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
-        ctx.fillText((v * 100).toFixed(1) + '%', geom.left - 6, py + 3);
+        ctx.fillText(P(v), geom.left - 6, py + 3);
       }
 
       for (var i = 0; i < bars.length; i++) {
@@ -4330,10 +4667,10 @@ VISUALISE_PAGE = """
       ctx.lineTo(Math.round(x(i)) + 0.5, geom.priceTop + geom.priceH);
       ctx.stroke(); ctx.setLineDash([]);
       tip.innerHTML = '<b>' + stamp(b[0]) + '</b>' +
-        'O <span>' + (b[1] * 100).toFixed(1) + '%</span>  ' +
-        'H <span>' + (b[2] * 100).toFixed(1) + '%</span><br>' +
-        'L <span>' + (b[3] * 100).toFixed(1) + '%</span>  ' +
-        'C <span>' + (b[4] * 100).toFixed(1) + '%</span><br>' +
+        'O <span>' + P(b[1]) + '</span>  ' +
+        'H <span>' + P(b[2]) + '</span><br>' +
+        'L <span>' + P(b[3]) + '</span>  ' +
+        'C <span>' + P(b[4]) + '</span><br>' +
         'vol <span>' + fmt(b[5]) + '</span>' +
         (b[5] ? '' : ' <span>(quote only)</span>');
       tip.style.display = 'block';
@@ -4356,6 +4693,13 @@ VISUALISE_PAGE = """
         hi = Math.max.apply(null, bars.map(function (b) { return b[2]; }));
         var pad = (hi - lo) * 0.08 || 0.01;
         lo = Math.max(0, lo - pad); hi = Math.min(1, hi + pad);
+        // At least 2 points of height: Polymarket moves in 0.1-cent steps, so a
+        // long shot trading between 0.1 and 0.2 cents would otherwise fill the
+        // chart with one-step flicker.
+        if (hi - lo < 0.02) {
+          var c = (hi + lo) / 2;
+          lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02);
+        }
         vmax = Math.max.apply(null, bars.map(function (b) { return b[5]; }));
         draw();
         status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' +

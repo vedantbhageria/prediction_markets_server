@@ -12,7 +12,7 @@ set -euo pipefail
 
 USER_NAME=theonealpha
 APP=/home/$USER_NAME/prediction_markets_server
-PROGRAMS="discover activity live trades aggregate backfill match check api viewer"
+PROGRAMS="discover activity live trades aggregate backfill match check api viewer scan"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "run it with sudo: sudo bash deploy/install-services.sh" >&2

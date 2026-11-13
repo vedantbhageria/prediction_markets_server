@@ -23,6 +23,7 @@ market open now or closed in the last 30 days, with one-minute trade candles
 | `check.py` | the daily data check: re-reads samples, looks for gaps and impossible values, pushes the result through ntfy | always, once a day at 09:00 UTC |
 | `api/` | the HTTP API, 4 processes | always |
 | `viewer.py` | the browser viewer, `/status` charts | always |
+| `scan.py` | the scanner: price gaps between the venues and prices that do not add up (`/scan`); reports only, never trades | always, every 5 min |
 
 They run as systemd services, so they start on boot and restart if they crash:
 
