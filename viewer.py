@@ -853,7 +853,7 @@ function marks() {
     var was = localStorage.getItem(c);
     // On a phone the filter list would fill the screen above the table:
     // hidden there until asked for (the "filters" button).
-    if (was || (was === null && c === 'no-filters' && window.innerWidth < 900)) cols.classList.add(c);
+    if (was || (was === null && c === 'no-filters' && matchMedia('(max-width: 900px)').matches)) cols.classList.add(c);
   });
   marks();
 })();
