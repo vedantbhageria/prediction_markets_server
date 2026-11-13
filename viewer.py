@@ -9,8 +9,11 @@ VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
 
 import argparse
 import json
+import hmac
 import math
+import pickle
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -54,9 +57,31 @@ _failures_lock = threading.Lock()
 FAILURE_WINDOW, FAILURE_LIMIT = 300, 10
 
 
+SHARE_FILE = paths.state("progress.token")
+
+
+def share_token(new=False):
+    """The secret in the progress page's address (/progress/<token>): whoever
+    has the link can read that one page without the login. Made on first use;
+    `new` replaces it, which ends the old link."""
+    if not new:
+        try:
+            token = SHARE_FILE.read_text(encoding="utf-8").strip()
+            if len(token) >= 20:
+                return token
+        except OSError:
+            pass
+    token = secrets.token_urlsafe(24)
+    SHARE_FILE.write_text(token, encoding="utf-8")
+    return token
+
+
 @app.before_request
 def require_login():
     if not (LOGIN_USER and LOGIN_HASH):
+        return None
+    if request.method == "GET" and request.path.startswith("/progress/") and hmac.compare_digest(
+            request.path[len("/progress/"):], share_token()):
         return None
     auth = request.authorization
     if auth and auth.username == LOGIN_USER and check_password_hash(LOGIN_HASH, auth.password or ""):
@@ -883,7 +908,7 @@ _COUNTS = {"at": 0.0, "rows": None}
 # still to do (tracking, scans, observations, Polymarket's feed and the minutes
 # waiting for their candle), the search's records and vectors, the daily
 # check, and leftovers of retired features.
-HIDDEN_TABLES = ("logbook", "kalshi_observations", "kalshi_scans", "kalshi_titles", "kalshi_tracking",
+HIDDEN_TABLES = ("logbook", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
                  "poly_tracking", "poly_feed", "poly_dirty", "propositions", "templates",
                  "template_vectors", "checks", "kalshi_perp_markets", "kalshi_perp_candles")
 
@@ -1368,6 +1393,32 @@ HOME_PAGE = """
  .card h3 { margin: 0 0 4px; font-size: 15px; }
  .card p { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
  .card p.help { background: none; border: 0; padding: 0; margin: 4px 0 6px; }
+ .now { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px;
+        margin-bottom: 22px; }
+ .now a { border: 1px solid var(--line); border-left-width: 4px; border-radius: 6px;
+          padding: 10px 14px; text-decoration: none; color: inherit; display: block; }
+ .now a:hover { background: var(--soft2); }
+ .now b { display: block; font-size: 20px; }
+ .now span { font-size: 12px; color: var(--muted); }
+ .now small { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+              color: var(--faint); }
+ .now .good { border-left-color: #3a9a5b; } .now .warn { border-left-color: #d9a400; }
+ .now .bad { border-left-color: #d9534f; } .now .bad b { color: var(--bad); }
+ h2.sec { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+          margin: 0 0 8px; }
+ h2.sec a { text-transform: none; letter-spacing: 0; font-weight: normal; margin-left: 8px; }
+ .latest { margin-bottom: 24px; }
+ .latest a { display: grid; grid-template-columns: 62px 74px 1fr; gap: 10px; padding: 5px 0;
+             border-bottom: 1px solid var(--line2); text-decoration: none; color: inherit;
+             align-items: baseline; }
+ .latest a:hover { background: var(--soft2); }
+ .latest .t { color: var(--faint); font-size: 12px; }
+ .kind { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 8px;
+         text-align: center; background: var(--soft); color: var(--muted); }
+ .kind.design { background: var(--accent-soft); color: var(--accent); }
+ .kind.code, .kind.commit { background: var(--ok-soft); color: var(--ok); }
+ .kind.ops { background: var(--warn-soft); color: var(--warn); }
+ .kind.incident { background: var(--bad-soft); color: var(--bad); }
  .card h3:last-child { margin-bottom: 0; }
  .card .rows { font-size: 12px; color: var(--muted); }
  .card .rows b { color: var(--ink); }
@@ -1388,6 +1439,25 @@ HOME_PAGE = """
 <main class="pm-main narrow">
 <div class="pm-head"><h1>Overview</h1><span class="sub">Kalshi and Polymarket, same database, side by side</span></div>
 
+<h2 class="sec">Right now</h2>
+<div class="now">
+  {% for t in now %}
+  <a class="{{ t.level }}" href="{{ t.href }}"><small>{{ t.label }}</small><b>{{ t.value }}</b><span>{{ t.note }}</span></a>
+  {% endfor %}
+</div>
+<p class="help">Each tile opens the part of the status page behind it. Green is fine, amber is worth
+  a look, red needs attention.</p>
+
+{% if latest %}
+<h2 class="sec">Latest changes <a href="/log">the whole log &rarr;</a></h2>
+<div class="latest">
+  {% for e in latest %}
+  <a href="/log"><span class="t">{{ e.day }}</span><span class="kind {{ e.kind }}">{{ e.kind }}</span><span>{{ e.title }}</span></a>
+  {% endfor %}
+</div>
+{% endif %}
+
+<h2 class="sec">Browse</h2>
 <div class="grid">
   <a class="card k" href="/table/kalshi_markets?dim=category">
     <h3>Kalshi markets</h3>
@@ -2351,7 +2421,7 @@ def _database():
             SELECT relname, pg_total_relation_size(c.oid) FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'public' AND c.relname IN ('kalshi_markets', 'kalshi_tracking',
-                  'kalshi_events', 'kalshi_titles', 'api_requests', 'kalshi_candle_counts',
+                  'kalshi_events', 'api_requests', 'kalshi_candle_counts',
                   'poly_markets', 'poly_tracking', 'poly_events', 'poly_candle_counts',
                   'propositions', 'templates')
             UNION ALL
@@ -2558,10 +2628,42 @@ def _cached(key, ttl, compute):
     return value
 
 
+CACHE_FILE = paths.state("viewer_cache.pkl")
+KEPT = (("stats",), ("manage summary",), ("plottable",))
+
+
+def _load_kept():
+    """The slow numbers as the last run of the viewer left them, so the first
+    pages after a start show those instead of counting for a minute or more."""
+    try:
+        with open(CACHE_FILE, "rb") as f:
+            saved = pickle.load(f)
+    except Exception:
+        return
+    with _cache_lock:
+        for key in KEPT:
+            if key in saved and key not in _cache:
+                _cache[key] = (time.monotonic(), saved[key])
+
+
+def _save_kept():
+    with _cache_lock:
+        saved = {key: _cache[key][1] for key in KEPT if key in _cache}
+    try:
+        tmp = CACHE_FILE.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump(saved, f)
+        os.replace(tmp, CACHE_FILE)
+    except Exception as exc:
+        print(f"could not keep the slow numbers: {type(exc).__name__}: {exc}", flush=True)
+
+
 def keep_fresh(stop):
     """The slow numbers, worked out every 10 minutes in the background so no
     page waits for them: each market's candle count, the stats page, the
-    manage page's totals and the visualise picker."""
+    manage page's totals and the visualise picker. Kept in a file too, for
+    the next start."""
+    _load_kept()
     while not stop.is_set():
         try:
             with connection() as conn:
@@ -2572,6 +2674,7 @@ def keep_fresh(stop):
                 value = compute()
                 with _cache_lock:
                     _cache[key] = (time.monotonic(), value)
+            _save_kept()
         except Exception as exc:
             print(f"background refresh failed: {type(exc).__name__}: {exc}", flush=True)
         stop.wait(600)
@@ -2632,6 +2735,17 @@ LOG_PAGE = """
   <a href="/log" class="{{ '' if kind else 'on' }}">everything<b>{{ total }}</b></a>
   {% for k, n in counts %}<a href="/log?kind={{ k }}" class="{{ 'on' if k == kind else '' }}">{{ k }}<b>{{ n }}</b></a>{% endfor %}
 </div>
+<details class="fold" id="share"><summary>Share progress with someone who has no login</summary><div class="in">
+  <p style="margin:0 0 8px">This link opens a read-only page with the headline numbers and the whole log, and
+    nothing else: <a id="sharelink" href="{{ share }}">{{ share }}</a></p>
+  <form method="post" action="/log/share" onsubmit="return confirm('Make a new link? The old one stops working.')">
+    <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('sharelink').href); this.textContent='copied'">copy the link</button>
+    <button type="submit">make a new link</button>
+  </form>
+  <p class="help">Anyone who has the link can read that page without a password, so send it only to
+    people who should see it. Making a new link ends the old one.</p>
+  <script>var a = document.getElementById('sharelink'); a.textContent = a.href;</script>
+</div></details>
 <details class="fold" id="add"><summary>Add an entry</summary><div class="in">
   <form class="add" method="post" action="/log/add">
     <select name="kind">{% for k in kinds %}<option value="{{ k }}">{{ k }}</option>{% endfor %}</select>
@@ -2665,35 +2779,143 @@ LOG_PAGE = """
 """
 
 
-@app.route("/log")
-def log_page():
-    """The logbook: written entries and the repository's commits, newest first."""
-    kind = request.args.get("kind") or None
-    rows = []
-    for e in logbook.entries():
-        rows.append(dict(e, hash=None))
-    for c in logbook.commits():
-        rows.append({"entry_id": None, "at": c["at"], "kind": "commit", "title": c["title"],
-                     "body": c["body"], "author": c["author"], "hash": c["hash"]})
-    counts = {}
-    for e in rows:
-        counts[e["kind"]] = counts.get(e["kind"], 0) + 1
-    order = [k for k in logbook.KINDS + ("commit",) if k in counts]
-    shown = sorted((e for e in rows if not kind or e["kind"] == kind),
-                   key=lambda e: e["at"], reverse=True)
+def _log_rows(kind=None):
+    """Written entries and commits together, newest first."""
+    rows = [dict(e, hash=None) for e in logbook.entries()]
+    rows += [{"entry_id": None, "at": c["at"], "kind": "commit", "title": c["title"],
+              "body": c["body"], "author": c["author"], "hash": c["hash"]} for c in logbook.commits()]
+    return sorted((e for e in rows if not kind or e["kind"] == kind),
+                  key=lambda e: e["at"], reverse=True)
+
+
+def _log_days(rows):
+    """[(day, [rows with their time])] for rows newest first."""
     days = []
-    for e in shown:
+    for e in rows:
         local = e["at"].astimezone(USAGE_TZ)
         day = f"{local:%A %d %B %Y}"
         if not days or days[-1][0] != day:
             days.append((day, []))
         days[-1][1].append(dict(e, time=f"{local:%H:%M}"))
-    since = min((e["at"] for e in rows), default=None)
+    return days
+
+
+def _log_counts(rows):
+    counts = {}
+    for e in rows:
+        counts[e["kind"]] = counts.get(e["kind"], 0) + 1
+    return [(k, counts[k]) for k in logbook.KINDS + ("commit",) if k in counts]
+
+
+@app.route("/log")
+def log_page():
+    """The logbook: written entries and the repository's commits, newest first."""
+    kind = request.args.get("kind") or None
+    everything = _log_rows()
+    since = min((e["at"] for e in everything), default=None)
     return render_template_string(
-        LOG_PAGE, days=days, kind=kind, kinds=logbook.KINDS, total=len(rows),
-        counts=[(k, counts[k]) for k in order], msg=request.args.get("msg"),
+        LOG_PAGE, days=_log_days([e for e in everything if not kind or e["kind"] == kind]),
+        kind=kind, kinds=logbook.KINDS, total=len(everything), counts=_log_counts(everything),
+        msg=request.args.get("msg"), share="/progress/" + share_token(),
         since=f"{since.astimezone(USAGE_TZ):%d %b %Y}" if since else None,
         author=request.authorization.username if request.authorization else "")
+
+
+@app.route("/log/share", methods=["POST"])
+def log_share_new():
+    share_token(new=True)
+    return redirect("/log?msg=" + quote("new share link made; the old one no longer works"))
+
+
+PROGRESS_PAGE = """
+<!doctype html>
+{{ THEME|safe }}
+<title>prediction_markets: progress</title>
+<style>
+ .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px;
+          margin-bottom: 22px; }
+ .tile { border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; }
+ .tile b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+ .tile span { color: var(--muted); font-size: 12px; }
+ h2.sec { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+          margin: 22px 0 8px; }
+ h2.day { font-size: 13px; color: var(--muted); font-weight: 600; margin: 20px 0 6px;
+          padding-bottom: 4px; border-bottom: 1px solid var(--line2); }
+ .entry { display: grid; grid-template-columns: 52px 76px 1fr; gap: 10px; padding: 7px 0;
+          align-items: baseline; border-bottom: 1px solid var(--line2); }
+ .entry .t { color: var(--faint); font-size: 12px; }
+ .entry .title { font-weight: 600; }
+ .entry .who { color: var(--faint); font-size: 12px; font-weight: normal; margin-left: 6px; }
+ .entry .body { white-space: pre-wrap; color: var(--muted); font-size: 13px; margin-top: 3px; }
+ .entry details summary { cursor: pointer; color: var(--faint); font-size: 12px; margin-top: 2px; }
+ .kind { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 8px;
+         text-align: center; background: var(--soft); color: var(--muted); }
+ .kind.design { background: var(--accent-soft); color: var(--accent); }
+ .kind.code, .kind.commit { background: var(--ok-soft); color: var(--ok); }
+ .kind.ops { background: var(--warn-soft); color: var(--warn); }
+ .kind.incident { background: var(--bad-soft); color: var(--bad); }
+ .weeks { display: grid; grid-template-columns: 110px 1fr 70px; gap: 4px 10px; font-size: 13px;
+          align-items: center; }
+ .weeks .bar { background: var(--accent-soft); border-radius: 4px; height: 12px; overflow: hidden; }
+ .weeks .bar i { display: block; height: 100%; background: var(--accent); }
+ .weeks span:last-child { text-align: right; color: var(--muted); }
+ @media (max-width: 700px) { .entry { grid-template-columns: 44px 1fr; } .entry .kind { justify-self: start; }
+                             .entry .what { grid-column: 2; } }
+</style>
+<div class="pm-top"><span class="pm-brand">prediction_markets</span><span class="pm-nav"></span>
+  <span class="pm-tools"><button type="button" onclick="pmTheme()" title="light or dark">&#9680;</button></span></div>
+<main class="pm-main narrow">
+<div class="pm-head"><h1>Progress</h1>
+  <span class="sub">Kalshi and Polymarket market data, collected around the clock &middot; as of {{ now }}</span></div>
+<div class="tiles">
+  {% for label, value in numbers %}<div class="tile"><b>{{ value }}</b><span>{{ label }}</span></div>{% endfor %}
+</div>
+<h2 class="sec">Work per week</h2>
+<div class="weeks">
+  {% for w in weeks %}<span>{{ w.label }}</span><div class="bar"><i style="width:{{ w.pct }}%"></i></div><span>{{ w.n }} changes</span>{% endfor %}
+</div>
+<h2 class="sec">What was done</h2>
+{% for day, rows in days %}
+  <h2 class="day">{{ day }}</h2>
+  {% for e in rows %}
+  <div class="entry">
+    <span class="t">{{ e.time }}</span>
+    <span class="kind {{ e.kind }}">{{ 'code' if e.kind == 'commit' else e.kind }}</span>
+    <div class="what"><span class="title">{{ e.title }}</span>{% if e.author and e.kind != 'commit' %}<span class="who">{{ e.author }}</span>{% endif %}
+      {% if e.body and e.kind == 'commit' %}<details><summary>details</summary><div class="body">{{ e.body }}</div></details>
+      {% elif e.body %}<div class="body">{{ e.body }}</div>{% endif %}
+    </div>
+  </div>
+  {% endfor %}
+{% endfor %}
+</main>
+"""
+
+
+@app.route("/progress/<token>")
+def progress(token):
+    """The log for someone without the login: read-only, no way on to the rest
+    of the viewer. Reached only with the secret in the address (share_token)."""
+    if not hmac.compare_digest(token, share_token()):
+        return Response("Not found.", 404)
+    rows = _log_rows()
+    counts = dict(table_list())
+    numbers = [("Kalshi markets", _count(counts.get("kalshi_markets", 0))),
+               ("Kalshi candles", _count(counts.get("kalshi_candles", 0))),
+               ("Polymarket markets", _count(counts.get("poly_markets", 0))),
+               ("Polymarket trades", _count(counts.get("poly_trades", 0))),
+               ("changes logged", f"{len(rows):,}")]
+    weeks = {}
+    for e in rows:
+        local = e["at"].astimezone(USAGE_TZ)
+        monday = (local - timedelta(days=local.weekday())).date()
+        weeks[monday] = weeks.get(monday, 0) + 1
+    top = max(weeks.values(), default=1)
+    return render_template_string(
+        PROGRESS_PAGE, days=_log_days(rows), numbers=numbers,
+        now=f"{datetime.now(USAGE_TZ):%d %b %Y, %H:%M}",
+        weeks=[{"label": f"week of {d:%d %b}", "n": n, "pct": round(100 * n / top)}
+               for d, n in sorted(weeks.items(), reverse=True)])
 
 
 @app.route("/log/add", methods=["POST"])
@@ -2715,9 +2937,25 @@ def log_delete():
     return redirect("/log?msg=" + quote("removed"))
 
 
+DOCS_PAGE = """
+<!doctype html>
+{{ THEME|safe }}
+<title>docs</title>
+<style> iframe { display: block; border: 0; width: 100%; height: calc(100vh - 48px); } </style>
+{{ topbar('docs') }}
+<iframe src="/docs/raw" title="how it all works"></iframe>
+"""
+
+
 @app.route("/docs")
 def docs():
-    """The architecture and API document (docs/architecture.html), as it is."""
+    """The architecture and API document under the same bar as every page."""
+    return render_template_string(DOCS_PAGE)
+
+
+@app.route("/docs/raw")
+def docs_raw():
+    """The document itself (docs/architecture.html), as it is."""
     return Response((paths.ROOT / "docs" / "architecture.html").read_text(encoding="utf-8"),
                     mimetype="text/html")
 
@@ -2770,7 +3008,57 @@ def index():
     for name in ("kalshi_markets", "kalshi_series", "kalshi_events", "kalshi_candles", "poly_markets",
                  "poly_events", "poly_candles"):
         counts.setdefault(name, 0)
-    return render_template_string(HOME_PAGE, counts=counts)
+    now, latest = _cached(("home",), 20, _home)
+    return render_template_string(HOME_PAGE, counts=counts, now=now, latest=latest)
+
+
+def _home():
+    """The overview's tiles (each venue, the daily check, the database) and
+    the newest lines of the log. Only quick reads: Redis and one-row queries."""
+    c = _collection()
+    live = c["live"]
+    k_partly = c["down"] and live and live["behind"] < 900
+    tiles = [{"label": "Kalshi", "href": "/status#klive",
+              "value": "partly down" if k_partly else "down" if c["down"] else "collecting" if live else "no reading",
+              "note": f"live candles {live['behind']:,} s behind" if live else "live.py has not reported",
+              "level": ("warn" if k_partly else "bad" if c["down"] or not live
+                        else "good" if live["behind"] < 240 else "warn" if live["behind"] < 900 else "bad")}]
+    behind = p_down = None
+    try:
+        feed = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
+        behind = round(float(feed[0]["s"])) if feed else None
+        p_down = ratelimit.client().get(f"{settings.REDIS_PREFIX}down:data-api.polymarket.com")
+    except Exception:
+        pass
+    p_partly = p_down and behind is not None and behind < 600
+    tiles.append({"label": "Polymarket", "href": "/status#poly",
+                  "value": ("partly down" if p_partly else "down" if p_down
+                            else "collecting" if behind is not None else "no reading"),
+                  "note": f"trade feed {behind:,} s behind" if behind is not None else "trades.py has not reported",
+                  "level": ("warn" if p_partly else "bad" if p_down or behind is None
+                            else "good" if behind < 600 else "warn" if behind < 1800 else "bad")})
+    checks = _checks()
+    if checks:
+        fails = sum(1 for r in checks if r["status"] == "fail")
+        warns = sum(1 for r in checks if r["status"] == "warn")
+        tiles.append({"label": "Daily check", "href": "/status#check",
+                      "value": (f"{fails} failed" if fails else f"{warns} to look at" if warns
+                                else f"all {len(checks)} ok"),
+                      "note": f"last run {_when(checks[0]['run_at'])}",
+                      "level": "bad" if fails else "warn" if warns else "good"})
+    try:
+        size = db.query("SELECT pg_size_pretty(pg_database_size(current_database())) AS s")[0]["s"]
+        tiles.append({"label": "Database", "href": "/status#database", "value": size,
+                      "note": "on disk", "level": ""})
+    except Exception:
+        pass
+    try:
+        rows = _log_rows()[:6]
+    except Exception:
+        rows = []
+    latest = [{"day": f"{e['at'].astimezone(USAGE_TZ):%d %b}", "kind": e["kind"], "title": e["title"]}
+              for e in rows]
+    return tiles, latest
 
 
 # Columns you can slice a table by. First entry is the default.
@@ -3313,7 +3601,16 @@ VISUALISE_PAGE = """
  header .links a { font-size: 13px; margin-right: 12px; }
  form.pick { margin-bottom: 12px; display: flex; gap: 8px; align-items: center;
              flex-wrap: wrap; }
- form.pick input[name=ticker] { width: 340px; padding: 5px 8px; font-size: 13px; }
+ form.pick input[name=ticker] { width: min(420px, 78vw); padding: 5px 8px; font-size: 13px; }
+ .find { position: relative; display: inline-block; }
+ .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
+         max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--line);
+         border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.18); margin-top: 3px; }
+ .sugg a { display: block; padding: 6px 10px; text-decoration: none; color: var(--ink); font-size: 13px;
+           border-bottom: 1px solid var(--line2); }
+ .sugg a:hover { background: var(--soft); }
+ .sugg small { display: block; color: var(--faint); font-size: 11px; margin-left: 20px; }
+ .sugg .none { display: block; padding: 8px 10px; color: var(--faint); font-size: 13px; }
  form.pick select, form.pick button { padding: 5px 8px; font-size: 13px; }
  .hint { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
  .wrap { position: relative; border: 1px solid var(--line); border-radius: 4px;
@@ -3340,16 +3637,16 @@ VISUALISE_PAGE = """
 {{ topbar('charts') }}
 <main class="pm-main">
 <div class="pm-head"><h1>Charts</h1><span class="sub">candles for any market that has them</span></div>
-<p class="help">Type a Kalshi ticker or a Polymarket condition id (the box suggests the markets with the
-  most candles) and pick a bar size; &ldquo;auto&rdquo; chooses one that gives about 400 bars. Hover
+<p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id: matches
+  appear under the box, the ones with candles first. Then pick a bar size; &ldquo;auto&rdquo; chooses one that gives about 400 bars. Hover
   the chart for a bar's numbers.</p>
 
 <form class="pick" method="get" action="/visualise">
-  <input name="ticker" list="tickers" value="{{ ticker or '' }}"
-         placeholder="ticker or condition id" autocomplete="off">
-  <datalist id="tickers">
-    {% for a in available %}<option value="{{ a.id }}">{{ a.title or '' }}</option>{% endfor %}
-  </datalist>
+  <span class="find">
+    <input name="ticker" id="find" value="{{ typed or '' }}"
+           placeholder="title, ticker or condition id" autocomplete="off">
+    <span class="sugg" id="sugg"></span>
+  </span>
   <select name="interval">
     {% for v, label in intervals %}
       <option value="{{ v }}" {{ 'selected' if v == interval else '' }}>{{ label }}</option>
@@ -3358,7 +3655,60 @@ VISUALISE_PAGE = """
   <button type="submit">plot</button>
 </form>
 
+<script>
+// Suggestions as you type: markets whose title has the words, or whose ticker
+// or condition id starts with them; the ones with candles first.
+(function () {
+  var box = document.getElementById('find'), list = document.getElementById('sugg');
+  var timer = null, ctrl = null, interval = document.querySelector('form.pick select[name=interval]');
+  function esc(t) { return (t || '').replace(/[&<>"]/g, function (c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function hide() { list.style.display = 'none'; }
+  function ask() {
+    var q = box.value.trim();
+    if (q.length < 2) { hide(); return; }
+    if (ctrl) ctrl.abort();
+    ctrl = new AbortController();
+    fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal})
+      .then(function (r) { return r.json(); })
+      .then(function (rows) {
+        if (!rows.length) { list.innerHTML = '<span class="none">nothing matches</span>'; }
+        else list.innerHTML = rows.map(function (m) {
+          var href = m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) + '&interval=' + encodeURIComponent(interval.value)
+                         : m.page;
+          return '<a href="' + href + '"><span class="venue ' + (m.venue === 'poly' ? 'v-p">P' : 'v-k">K') +
+            '</span>' + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) +
+            ' &middot; ' + (m.n ? m.n.toLocaleString() + ' candles' : 'no candles yet') + '</small></a>';
+        }).join('');
+        list.style.display = 'block';
+      }).catch(function () {});
+  }
+  box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
+  box.addEventListener('focus', function () { if (list.innerHTML && box.value.trim().length >= 2) list.style.display = 'block'; });
+  box.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide(); });
+  document.addEventListener('click', function (e) { if (!e.target.closest('.find')) hide(); });
+})();
+</script>
+
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
+
+{% if matches %}
+<div class="avail" style="margin-top:0">
+  <b>{{ matches|length }} markets match &ldquo;{{ typed }}&rdquo;</b>
+  <table>
+    <tr><th>market</th><th>id</th><th>candles</th></tr>
+    {% for m in matches %}
+      <tr><td><span class="venue {{ 'v-p' if m.venue == 'poly' else 'v-k' }}">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{% if m.n
+            %}<a href="/visualise?ticker={{ m.id|urlencode }}&interval={{ interval|urlencode }}">{{ m.title }}</a>{% else
+            %}<a href="{{ m.page }}">{{ m.title }}</a>{% endif %}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}</td>
+          <td>{{ m.id[:46] }}</td>
+          <td>{% if m.n %}{{ '{:,}'.format(m.n) }}{% else %}<span style="color:var(--faint)">none yet</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  <p class="help">A market with candles opens its chart. One without opens its page, where the
+    &ldquo;download candles&rdquo; button fetches them.</p>
+</div>
+{% endif %}
 
 {% if ticker and not error %}
   <div class="hint">{{ head }}</div>
@@ -3589,18 +3939,73 @@ def plottable():
     return _cached(("plottable",), 900, _plottable)
 
 
+def find_markets(q, limit=12):
+    """Markets on either venue whose title has `q`, or whose ticker or
+    condition id starts with it: the ones with candles first, then the
+    busiest. Each: id, venue, title, sub (Kalshi's yes side), n (candles
+    stored) and page (its market page)."""
+    q = q.strip()
+    if len(q) < 2:
+        return []
+    safe = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    poly_where = ("m.condition_id LIKE %(start)s" if q.lower().startswith("0x")
+                  else "m.question ILIKE %(has)s")
+    try:
+        with db.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = 8000")
+            cur.execute(f"""
+                SELECT x.id, x.venue, x.title, x.sub, COALESCE(k.n, p.n, 0) AS n FROM (
+                    (SELECT m.ticker AS id, 'kalshi' AS venue, m.title,
+                            COALESCE(m.raw->>'yes_sub_title', '') AS sub, m.volume
+                     FROM kalshi_markets m
+                     WHERE m.title ILIKE %(has)s OR m.ticker ILIKE %(start)s
+                     ORDER BY m.volume DESC NULLS LAST, m.ticker LIMIT %(pool)s)
+                    UNION ALL
+                    (SELECT m.condition_id, 'poly', m.question, '', m.volume
+                     FROM poly_markets m WHERE {poly_where}
+                     ORDER BY m.volume DESC NULLS LAST, m.condition_id LIMIT %(pool)s)) x
+                LEFT JOIN kalshi_candle_counts k ON x.venue = 'kalshi' AND k.ticker = x.id
+                LEFT JOIN poly_candle_counts p ON x.venue = 'poly' AND p.condition_id = x.id
+                ORDER BY (COALESCE(k.n, p.n, 0) > 0) DESC, x.volume DESC NULLS LAST, x.id
+                LIMIT %(n)s""", {"has": f"%{safe}%", "start": f"{safe.lower() if q.lower().startswith('0x') else safe}%",
+                                 "pool": limit * 3, "n": limit})
+            rows = cur.fetchall()
+    except Exception:
+        return []
+    return [{"id": r["id"], "venue": r["venue"], "title": r["title"] or r["id"],
+             "sub": r["sub"] if r["sub"] and r["sub"].lower() not in ("yes", "no") else "",
+             "n": int(r["n"]),
+             "page": f"/table/{'poly' if r['venue'] == 'poly' else 'kalshi'}_candles?ticker={quote(r['id'])}"}
+            for r in rows]
+
+
+@app.route("/visualise/search")
+def visualise_search():
+    """Suggestions for the chart page's box, as JSON."""
+    return jsonify(find_markets(request.args.get("q") or ""))
+
+
 @app.route("/visualise")
 def visualise():
-    ticker = (request.args.get("ticker") or "").strip()
+    ticker = typed = (request.args.get("ticker") or "").strip()
     interval = request.args.get("interval", "auto")
     if interval not in STEP_MINUTES and interval != "auto":
         interval = "auto"
     error = head = None
+    matches = []
     if ticker:
         table, _, venue = candle_source(ticker)
-        if not table:
+        if not table and db.query("SELECT 1 FROM kalshi_markets WHERE ticker = %s UNION ALL"
+                                  " SELECT 1 FROM poly_markets WHERE condition_id = %s",
+                                  (ticker, ticker)):
             error = (f"no candles stored for {ticker} \u2014 download them from the "
                      "market page first")
+        elif not table:
+            # Not an id: words from a title. Show what matches instead of a chart.
+            matches = find_markets(ticker, 40)
+            if not matches:
+                error = f"nothing matches \u201c{ticker}\u201d"
+            ticker = ""
         else:
             label = {"kalshi": "Kalshi", "poly": "Polymarket"}[venue]
             found = db.query(
@@ -3608,8 +4013,8 @@ def visualise():
                 else "SELECT question AS title FROM poly_markets WHERE condition_id = %s",
                 (ticker,))
             head = f"{label} \u00b7 {found[0]['title']}" if found else label
-    return render_template_string(VISUALISE_PAGE, ticker=ticker, interval=interval,
-                                  intervals=INTERVALS, error=error, head=head,
+    return render_template_string(VISUALISE_PAGE, ticker=ticker, typed=typed, interval=interval,
+                                  intervals=INTERVALS, error=error, head=head, matches=matches,
                                   available=plottable())
 
 

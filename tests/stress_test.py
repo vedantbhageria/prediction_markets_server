@@ -377,8 +377,6 @@ def phase_data():
                        jsonb_build_object('last_price_dollars', to_char(0.05 + random() * 0.9, 'FM0.0000'),
                                           'yes_sub_title', 'Stress ' || i)
                 FROM generate_series(0, 1999) i""")
-            cur.execute("INSERT INTO kalshi_titles SELECT DISTINCT title FROM kalshi_markets"
-                        " ON CONFLICT DO NOTHING")
     for name, lo, hi, density in (("busy", 0, 50, 0.9), ("medium", 50, 500, 0.2),
                                   ("light", 500, 2000, 0.03)):
         b = time.time()

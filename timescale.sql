@@ -1,10 +1,9 @@
 -- TimescaleDB layer on top of schema.sql. Applied by store.ensure_schema()
 -- only when the timescaledb extension is installed; safe to re-run.
 --
--- The candle tables become hypertables (one chunk per day), chunks older than
--- two days are compressed, and 5m / 15m / 1h candles are kept as continuous
--- aggregates that Timescale refreshes by itself. Candles are not deleted by
--- age: they go when their market leaves the store (store.prune).
+-- The candle tables become hypertables (one chunk per day) and chunks older
+-- than two days are compressed. Candles are not deleted by age: they go when
+-- their market leaves the store (store.prune).
 --
 -- Every candle is stamped with the START of the minute it covers, on both
 -- venues, so a bucket is just time_bucket(width, ts).
@@ -37,98 +36,16 @@ END $$;
 
 
 -- ---------------------------------------------------------------------------
--- Rollups. The raw tables are one-minute candles; 5m reads them, 15m reads 5m
--- and 1h reads 15m. Only minutes with a trade are stored, so a bucket is made
--- of its traded minutes and `trade_minutes` says how many there were; a bucket
--- with no trade has no row.
--- materialized_only = false: queries include data newer than the last refresh.
+-- The 5m / 15m / 1h rollups (continuous aggregates) and the candles_* views
+-- over them went on 13 Nov 2026: nothing read them. The API and the viewer
+-- make every interval from the one-minute candles when asked, so an answer
+-- always matches what is stored. Dropped here for databases that have them.
 -- ---------------------------------------------------------------------------
 
-CREATE MATERIALIZED VIEW IF NOT EXISTS kalshi_candles_5m
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT ticker, time_bucket(INTERVAL '5 minutes', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       last(open_interest, ts) AS open_interest,
-       count(*) AS trade_minutes
-FROM kalshi_candles
-GROUP BY ticker, time_bucket(INTERVAL '5 minutes', ts)
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS kalshi_candles_15m
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT ticker, time_bucket(INTERVAL '15 minutes', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       last(open_interest, ts) AS open_interest,
-       sum(trade_minutes) AS trade_minutes
-FROM kalshi_candles_5m
-GROUP BY ticker, time_bucket(INTERVAL '15 minutes', ts)
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS kalshi_candles_1h
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT ticker, time_bucket(INTERVAL '1 hour', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       last(open_interest, ts) AS open_interest,
-       sum(trade_minutes) AS trade_minutes
-FROM kalshi_candles_15m
-GROUP BY ticker, time_bucket(INTERVAL '1 hour', ts)
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS poly_candles_5m
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT condition_id, time_bucket(INTERVAL '5 minutes', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       count(*) AS trade_minutes
-FROM poly_candles
-GROUP BY condition_id, time_bucket(INTERVAL '5 minutes', ts)
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS poly_candles_15m
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT condition_id, time_bucket(INTERVAL '15 minutes', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       sum(trade_minutes) AS trade_minutes
-FROM poly_candles_5m
-GROUP BY condition_id, time_bucket(INTERVAL '15 minutes', ts)
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS poly_candles_1h
-WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT condition_id, time_bucket(INTERVAL '1 hour', ts) AS ts,
-       first(open, ts) AS open, max(high) AS high, min(low) AS low,
-       last(close, ts) AS close, sum(volume) AS volume,
-       sum(trade_minutes) AS trade_minutes
-FROM poly_candles_15m
-GROUP BY condition_id, time_bucket(INTERVAL '1 hour', ts)
-WITH NO DATA;
-
-
--- Both venues side by side, one shape.
-CREATE OR REPLACE VIEW candles_1m AS
-    SELECT 'kalshi' AS venue, ticker AS market_id, ts, open, high, low, close, volume
-    FROM kalshi_candles
-    UNION ALL
-    SELECT 'poly', condition_id, ts, open, high, low, close, volume FROM poly_candles;
-
-CREATE OR REPLACE VIEW candles_5m AS
-    SELECT 'kalshi' AS venue, ticker AS market_id, ts, open, high, low, close, volume
-    FROM kalshi_candles_5m
-    UNION ALL
-    SELECT 'poly', condition_id, ts, open, high, low, close, volume FROM poly_candles_5m;
-
-CREATE OR REPLACE VIEW candles_15m AS
-    SELECT 'kalshi' AS venue, ticker AS market_id, ts, open, high, low, close, volume
-    FROM kalshi_candles_15m
-    UNION ALL
-    SELECT 'poly', condition_id, ts, open, high, low, close, volume FROM poly_candles_15m;
-
-CREATE OR REPLACE VIEW candles_1h AS
-    SELECT 'kalshi' AS venue, ticker AS market_id, ts, open, high, low, close, volume
-    FROM kalshi_candles_1h
-    UNION ALL
-    SELECT 'poly', condition_id, ts, open, high, low, close, volume FROM poly_candles_1h;
+DROP VIEW IF EXISTS candles_1m, candles_5m, candles_15m, candles_1h;
+DROP MATERIALIZED VIEW IF EXISTS kalshi_candles_1h CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS kalshi_candles_15m CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS kalshi_candles_5m CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS poly_candles_1h CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS poly_candles_15m CASCADE;
+DROP MATERIALIZED VIEW IF EXISTS poly_candles_5m CASCADE;

@@ -191,8 +191,6 @@ CREATE TABLE IF NOT EXISTS poly_markets (
 
 CREATE INDEX IF NOT EXISTS poly_markets_event_idx ON poly_markets (event_id);
 CREATE INDEX IF NOT EXISTS poly_markets_end_idx ON poly_markets (end_date);
-CREATE INDEX IF NOT EXISTS poly_markets_strike_type_idx ON poly_markets (strike_type);
-CREATE INDEX IF NOT EXISTS poly_markets_stated_idx ON poly_markets (stated_date);
 
 -- One row per market per minute, made by aggregate.py from poly_trades: the
 -- price of the market's first outcome (its yes_token_id -- a trade in the other
@@ -300,7 +298,7 @@ $$;
 
 
 -- ---------------------------------------------------------------------------
--- Title similarity, used by the viewer's "related wording" panel.
+-- Text search (q= in the API, the viewer's search boxes): ILIKE through trigrams.
 -- ---------------------------------------------------------------------------
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -341,24 +339,17 @@ CREATE INDEX IF NOT EXISTS poly_markets_volume_sort_idx
 CREATE INDEX IF NOT EXISTS poly_markets_end_sort_idx
     ON poly_markets (end_date DESC NULLS LAST, condition_id);
 
--- Every distinct Kalshi market title, for the viewer's related-wording panel.
--- A price ladder repeats one title across hundreds of markets, so there are a
--- fifth as many titles as markets, and the GiST index walks straight to the
--- nearest ones (ORDER BY title <-> ...) instead of scoring every candidate.
--- discover.py adds titles as it writes markets; store.prune drops titles no
--- market has any more. The hash index leads from a title back to its markets.
-CREATE TABLE IF NOT EXISTS kalshi_titles (title TEXT PRIMARY KEY);
-CREATE INDEX IF NOT EXISTS kalshi_titles_trgm_idx
-    ON kalshi_titles USING gist (title gist_trgm_ops);
-CREATE INDEX IF NOT EXISTS kalshi_markets_title_hash_idx
-    ON kalshi_markets USING hash (title);
+-- The viewer's old related-wording panel matched titles by trigram; title
+-- matching (vectors) replaced it on 4 Nov 2026 and nothing reads these now.
+DROP TABLE IF EXISTS kalshi_titles;
+DROP INDEX IF EXISTS kalshi_markets_title_hash_idx;
+DROP INDEX IF EXISTS poly_markets_question_gist_idx;
+-- q= in the API and the viewer's search use this one (ILIKE through trigrams).
 CREATE INDEX IF NOT EXISTS poly_markets_question_trgm_idx
     ON poly_markets USING gin (question gin_trgm_ops);
--- Nearest questions first (ORDER BY question <-> text), for the viewer's
--- related-wording panel: filtering 1.6 million questions by similarity took
--- seconds. Built on the server with CREATE INDEX CONCURRENTLY on 3 Nov 2026.
-CREATE INDEX IF NOT EXISTS poly_markets_question_gist_idx
-    ON poly_markets USING gist (question gist_trgm_ops);
+-- Indexes on columns nothing has ever filled.
+DROP INDEX IF EXISTS poly_markets_strike_type_idx;
+DROP INDEX IF EXISTS poly_markets_stated_idx;
 
 
 -- ---------------------------------------------------------------------------
@@ -477,14 +468,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS api_jobs_open_idx ON api_jobs (ticker)
 -- ---------------------------------------------------------------------------
 -- Upgrades for databases made by an earlier version of this file.
 -- ---------------------------------------------------------------------------
-
--- kalshi_titles is new: fill it once from the markets already stored.
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM kalshi_titles) AND EXISTS (SELECT 1 FROM kalshi_markets) THEN
-        INSERT INTO kalshi_titles SELECT DISTINCT title FROM kalshi_markets WHERE title IS NOT NULL;
-    END IF;
-END $$;
 
 -- Candles used to carry a `filled` flag for minutes with no trade. Only traded
 -- minutes are stored now. The rollups read the column, so they go first;

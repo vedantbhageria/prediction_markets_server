@@ -6,8 +6,7 @@ Run on the server:
 Builds its own schema (pm_panels_test), writes made-up markets through
 discovery's own code, and checks:
 
-  1  kalshi_titles holds every title discovery writes, once; prune drops the
-     titles no market carries any more
+  1  (was the old wording panel's table of titles; gone with the panel)
   2  (title matching's ranking is tests/similar_test.py's; here only that
      its feed answers, in 5)
   3  nearby by expiry: exactly the markets in the category closing inside the
@@ -124,27 +123,6 @@ def setup():
 
 # ---------------------------------------------------------------------------
 
-def test_titles():
-    have = {r["title"] for r in db.query("SELECT title FROM kalshi_titles")}
-    want = {r["title"] for r in db.query("SELECT DISTINCT title FROM kalshi_markets")}
-    check(have == want and len(want) == 403,
-          f"1 kalshi_titles = the distinct titles discovery wrote ({len(have)} of {len(want)})")
-    write(universe())                       # a second pass changes nothing
-    check(db.query("SELECT count(*) AS n FROM kalshi_titles")[0]["n"] == 403,
-          "1 writing the same markets again adds no titles")
-    # A market long closed, with a title of its own: prune takes both.
-    db.execute("INSERT INTO kalshi_markets (ticker, event_ticker, title, close_time, raw)"
-               " VALUES ('TEST-OLD', 'TESTEV-010', 'An orphan title', %s, '{}')",
-               (NOW - timedelta(days=40),))
-    db.execute("INSERT INTO kalshi_titles VALUES ('An orphan title')")
-    dropped = store.prune(30)
-    left = db.query("SELECT count(*) AS n FROM kalshi_titles"
-                    " WHERE title = 'An orphan title'")[0]["n"]
-    check(left == 0 and dropped.get("kalshi titles") == 1
-          and db.query("SELECT count(*) AS n FROM kalshi_titles")[0]["n"] == 403,
-          f"1 prune drops a title no market carries, and only that one: {dropped}")
-
-
 def test_nearby(viewer):
     # Expiry: a busy single market in Crypto.
     anchor = db.query("""
@@ -241,7 +219,6 @@ def test_pages(viewer):
 def main():
     setup()
     import viewer
-    test_titles()
     test_nearby(viewer)
     test_pages(viewer)
     print()

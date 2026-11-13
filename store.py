@@ -35,14 +35,6 @@ VENUES = {
 
 TIMESCALE_SQL = paths.ROOT / "timescale.sql"
 VECTOR_SQL = paths.ROOT / "vector.sql"
-# (rollup, end offset, how often it refreshes)
-ROLLUPS = [("kalshi_candles_5m", "5 minutes", "5 minutes"),
-           ("kalshi_candles_15m", "15 minutes", "15 minutes"),
-           ("kalshi_candles_1h", "1 hour", "30 minutes"),
-           ("poly_candles_5m", "5 minutes", "5 minutes"),
-           ("poly_candles_15m", "15 minutes", "15 minutes"),
-           ("poly_candles_1h", "1 hour", "30 minutes")]
-
 
 def has_timescale():
     return bool(db.query("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"))
@@ -67,8 +59,7 @@ def _statements(sql):
 def ensure_schema():
     """Tables, then the TimescaleDB layer if the extension is installed.
 
-    The Timescale part runs statement by statement outside a transaction,
-    because continuous aggregates cannot be created inside one. Programs
+    The Timescale part runs statement by statement outside a transaction. Programs
     starting together (the API's worker processes) take turns.
     """
     pool = db.get_pool()
@@ -111,16 +102,6 @@ def _ensure_schema():
             for statement in _statements(TIMESCALE_SQL.read_text(encoding="utf-8")):
                 cur.execute(statement)
 
-            # Replace the refresh jobs so a changed schedule takes effect. No
-            # start offset: a refresh only re-reads stretches whose raw candles
-            # changed, so covering all of history costs nothing extra -- and it
-            # means deleting a market's candles also removes its rollups.
-            for view, end, every in ROLLUPS:
-                cur.execute("SELECT remove_continuous_aggregate_policy(%s, if_exists => true)",
-                            (view,))
-                cur.execute("SELECT add_continuous_aggregate_policy(%s,"
-                            " start_offset => NULL, end_offset => %s::interval,"
-                            " schedule_interval => %s::interval)", (view, end, every))
     finally:
         conn.autocommit = False
         pool.putconn(conn)
@@ -277,11 +258,4 @@ def prune(days):
                     cur.execute(sql)
                     if cur.rowcount:
                         counts[label] = cur.rowcount
-            # Titles no market carries any more -- only worth looking for
-            # when markets went.
-            if counts.get("kalshi markets"):
-                cur.execute("DELETE FROM kalshi_titles t WHERE NOT EXISTS"
-                            " (SELECT 1 FROM kalshi_markets m WHERE m.title = t.title)")
-                if cur.rowcount:
-                    counts["kalshi titles"] = cur.rowcount
     return counts

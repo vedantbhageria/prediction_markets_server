@@ -197,7 +197,7 @@ monitor.py     the minute-by-minute record behind /status
 viewer.py      the browser viewer
 api/           the HTTP API; pmapi.py is its Python client
 settings.py    every tunable, read from .env (see .env.example)
-schema.sql     tables; timescale.sql adds hypertables and rollups
+schema.sql     tables; timescale.sql adds hypertables and compression
 deploy/        systemd services and install-services.sh
 tests/         the tests above and the simulated Kalshi
 docs/          the architecture page and the stress-test report

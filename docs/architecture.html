@@ -266,7 +266,6 @@
     <tr><td>propositions</td><td>One record per market, both venues: kind, subject, entity, comparator, low/high, unit, when, the masked template, where each field came from.</td></tr>
     <tr><td>templates</td><td>One 384-number vector per distinct template, with four flags (Kalshi/Polymarket × open/closed), each with its own HNSW index.</td></tr>
     <tr><td>kalshi_candle_counts · poly_candle_counts</td><td>Each market's candle count and first/last candle, refreshed by the viewer every 10 minutes for its manage and visualise pages.</td></tr>
-    <tr><td>*_5m · *_15m · *_1h</td><td>TimescaleDB rollups that refresh themselves and include the newest minutes.</td></tr>
     <tr><td>api_keys · api_requests · api_jobs</td><td>Hashed keys, every request (for the usage page), pushed backfill jobs.</td></tr>
   </table></div>
 </section>
@@ -504,7 +503,6 @@
     <li class="todo">Harden access<span>Turn off SSH passwords; turn off Tailscale key expiry for the server.</span></li>
     <li class="todo">Drop the <code>filled</code> candle column<span>Redundant with volume = 0; waiting for your go.</span></li>
     <li class="todo">History backfill<span>Kalshi 492,358 markets and Polymarket 411,211 still to fetch (3 Nov), on leftover budget; the daily check reports the pace.</span></li>
-    <li class="todo">Drop the wording index<span>Title matching no longer reads <code>kalshi_titles</code> or the 322 MB trigram index on Polymarket questions; both can go when you say.</span></li>
     <li class="todo">Strike on hold<span>Whether to derive a strike for every market is still open.</span></li>
   </ul>
 </section>
