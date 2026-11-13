@@ -195,27 +195,61 @@ def _has_table(cur, name):
     return cur.fetchone()[0]
 
 
-def prune(days):
-    """Drop everything that closed more than `days` ago, candles included.
+PRUNE_BATCH = 500           # markets deleted per transaction
+
+
+def _prune_markets(cutoff, counts):
+    """Markets closed before `cutoff`, with their candles (and Polymarket's
+    trades), a batch at a time: each batch is its own short transaction.
+
+    One transaction for everything held its locks for as long as the whole
+    delete took -- half an hour after three days' backlog -- and every live
+    candle write for a market in it waited that long. A batch takes seconds,
+    and a pass that is interrupted keeps what it has done.
 
     Polymarket's end_date is nominal -- plenty of markets trade on past it --
     so there the market also has to be marked closed.
     """
+    venues = [
+        ("SELECT ticker FROM kalshi_markets WHERE close_time < %s ORDER BY close_time LIMIT %s",
+         LOCK_TRACKING,
+         [("kalshi candles", "DELETE FROM kalshi_candles WHERE ticker = ANY(%s)"),
+          ("kalshi markets", "DELETE FROM kalshi_markets WHERE ticker = ANY(%s)")]),
+        ("SELECT condition_id FROM poly_markets WHERE closed IS TRUE AND end_date < %s"
+         " ORDER BY end_date LIMIT %s",
+         "SELECT 1 FROM poly_tracking WHERE condition_id = ANY(%s) ORDER BY condition_id FOR UPDATE",
+         [("poly candles", "DELETE FROM poly_candles WHERE condition_id = ANY(%s)"),
+          ("poly trades", "DELETE FROM poly_trades WHERE condition_id = ANY(%s)"),
+          ("poly markets", "DELETE FROM poly_markets WHERE condition_id = ANY(%s)")]),
+    ]
+    for pick, lock, deletes in venues:
+        while True:
+            with connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(pick, (cutoff, PRUNE_BATCH))
+                    ids = sorted(r[0] for r in cur.fetchall())
+                    if not ids:
+                        break
+                    cur.execute(UNLIMITED_DECOMPRESSION)
+                    # Bookkeeping rows go with their market: locked first, in
+                    # key order, as every writer of them does.
+                    cur.execute(lock, (ids,))
+                    for label, sql in deletes:
+                        cur.execute(sql, (ids,))
+                        counts[label] = counts.get(label, 0) + cur.rowcount
+
+
+def prune(days):
+    """Drop everything that closed more than `days` ago, candles included.
+    Returns {what: rows deleted}. Every step commits by itself."""
     if days <= 0:
         return {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    counts = {}
+    _prune_markets(cutoff, counts)
     steps = [
-        ("kalshi candles", "DELETE FROM kalshi_candles WHERE ticker IN"
-                           " (SELECT ticker FROM kalshi_markets WHERE close_time < %s)", True),
-        ("kalshi markets", "DELETE FROM kalshi_markets WHERE close_time < %s", True),
         ("kalshi events", "DELETE FROM kalshi_events e WHERE NOT EXISTS"
                           " (SELECT 1 FROM kalshi_markets m WHERE m.event_ticker = e.event_ticker)", False),
-        ("poly candles", "DELETE FROM poly_candles WHERE condition_id IN"
-                         " (SELECT condition_id FROM poly_markets"
-                         "  WHERE closed IS TRUE AND end_date < %s)", True),
-        ("poly trades", "DELETE FROM poly_trades WHERE condition_id IN"
-                        " (SELECT condition_id FROM poly_markets"
-                        "  WHERE closed IS TRUE AND end_date < %s)", True),
         # Trades and marked minutes of markets never listed (the feed has
         # everything, discovery keeps only what is inside the window).
         ("poly unlisted trades", "DELETE FROM poly_trades t WHERE t.ts < %s AND NOT EXISTS"
@@ -224,7 +258,6 @@ def prune(days):
         ("poly unlisted minutes", "DELETE FROM poly_dirty d WHERE d.minute < now() - interval '2 days'"
                                   " AND NOT EXISTS (SELECT 1 FROM poly_markets m"
                                   "  WHERE m.condition_id = d.condition_id)", False),
-        ("poly markets", "DELETE FROM poly_markets WHERE closed IS TRUE AND end_date < %s", True),
         ("poly events", "DELETE FROM poly_events e WHERE NOT EXISTS"
                         " (SELECT 1 FROM poly_markets p WHERE p.event_id = e.event_id)", False),
         # Observations activity.py has scored, or too old to be worth scoring.
@@ -237,25 +270,21 @@ def prune(days):
     ]
     # The search records (match.py) of markets that went: only looked for when
     # markets did, as each is a pass over every record.
-    records = [
-        ("kalshi markets", "kalshi records",
-         "DELETE FROM propositions p WHERE p.venue = 'kalshi' AND NOT EXISTS"
-         " (SELECT 1 FROM kalshi_markets m WHERE m.ticker = p.market_id)"),
-        ("poly markets", "poly records",
-         "DELETE FROM propositions p WHERE p.venue = 'poly' AND NOT EXISTS"
-         " (SELECT 1 FROM poly_markets m WHERE m.condition_id = p.market_id)"),
-    ]
-    counts = {}
-    with connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(UNLIMITED_DECOMPRESSION)
-            for label, sql, dated in steps:
+    if counts.get("kalshi markets"):
+        steps.append(("kalshi records",
+                      "DELETE FROM propositions p WHERE p.venue = 'kalshi' AND NOT EXISTS"
+                      " (SELECT 1 FROM kalshi_markets m WHERE m.ticker = p.market_id)", False))
+    if counts.get("poly markets"):
+        steps.append(("poly records",
+                      "DELETE FROM propositions p WHERE p.venue = 'poly' AND NOT EXISTS"
+                      " (SELECT 1 FROM poly_markets m WHERE m.condition_id = p.market_id)", False))
+    for label, sql, dated in steps:
+        with connection() as conn:
+            with conn.cursor() as cur:
+                if label.endswith("records") and not _has_table(cur, "propositions"):
+                    continue
+                cur.execute(UNLIMITED_DECOMPRESSION)
                 cur.execute(sql, (cutoff,) if dated else None)
                 if cur.rowcount:
                     counts[label] = cur.rowcount
-            for went, label, sql in records:
-                if counts.get(went) and _has_table(cur, "propositions"):
-                    cur.execute(sql)
-                    if cur.rowcount:
-                        counts[label] = cur.rowcount
-    return counts
+    return {k: v for k, v in counts.items() if v}

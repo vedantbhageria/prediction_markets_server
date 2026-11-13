@@ -9,6 +9,7 @@ VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
 
 import argparse
 import json
+import hashlib
 import hmac
 import math
 import pickle
@@ -57,6 +58,24 @@ _failures_lock = threading.Lock()
 FAILURE_WINDOW, FAILURE_LIMIT = 300, 10
 
 
+_verified = {"digest": None}
+
+
+def _login_ok(auth):
+    """Is this the login? The stored hash is slow by design (about 150 ms),
+    and a page is a dozen requests: once it has matched, later requests are
+    compared with a digest of what matched, kept in memory only."""
+    if not auth or auth.username != LOGIN_USER:
+        return False
+    digest = hashlib.sha256(f"{auth.username}\0{auth.password or ''}".encode()).digest()
+    if _verified["digest"] is not None and hmac.compare_digest(digest, _verified["digest"]):
+        return True
+    if check_password_hash(LOGIN_HASH, auth.password or ""):
+        _verified["digest"] = digest
+        return True
+    return False
+
+
 SHARE_FILE = paths.state("progress.token")
 
 
@@ -84,7 +103,7 @@ def require_login():
             request.path[len("/progress/"):], share_token()):
         return None
     auth = request.authorization
-    if auth and auth.username == LOGIN_USER and check_password_hash(LOGIN_HASH, auth.password or ""):
+    if _login_ok(auth):
         return None
     if auth:
         # Behind a public link every client can look the same, so failures are
@@ -2508,8 +2527,15 @@ def status_page():
     window = request.args.get("window", "24h")
     if window not in USAGE_WINDOWS:
         window = "24h"
+    # Every open tab asks again each 30 seconds: they share one answer.
+    page = _cached(("status", window), 20, lambda: _status_numbers(window))
+    return render_template_string(STATUS_PAGE, **page,
+                                  refresh=request.args.get("refresh") != "off")
+
+
+def _status_numbers(window):
+    """Everything the status page shows for one window."""
     length, step, bucket_label = USAGE_WINDOWS[window]
-    refresh = request.args.get("refresh") != "off"
     end = int(time.time() // step * step)
     starts = list(range(end - (length // step - 1) * step, end + step, step))
     # While the history is shorter than the window, the charts start where it
@@ -2528,14 +2554,14 @@ def status_page():
     for s in scans:
         s["took"] = (f"{(s['finished_at'] - s['started_at']).total_seconds() / 60:.0f} min"
                      if s["finished_at"] else None)
-    page = dict(windows=list(USAGE_WINDOWS), window=window, refresh=refresh,
+    page = dict(windows=list(USAGE_WINDOWS), window=window,
                 bucket_label=bucket_label, now=datetime.now(USAGE_TZ).strftime("%H:%M:%S"),
                 ms=_ms, size=_size, when=_when, c=_collection(), d=_database(), p=_poly(),
                 missing=False,
                 m=charts, bf=bf, scans=scans, checks=_checks(),
                 first_label=_when(datetime.fromtimestamp(starts[0], timezone.utc)))
     if not api_table:
-        return render_template_string(STATUS_PAGE, **page, missing=True)
+        return dict(page, missing=True)
 
     since = {"length": length, "step": step}
     where = "r.at >= now() - make_interval(secs => %(length)s)"
@@ -2606,30 +2632,54 @@ def status_page():
         ORDER BY r.at DESC LIMIT 20""", since)
     for r in recent + errs:
         r["query"] = _query(r["params"])
-    return render_template_string(
-        STATUS_PAGE, **page, t=t, calls=calls, speed_chart=speed_chart, tickers=tickers,
-        jobs=jobs, callers=callers, endpoints=endpoints, recent=recent, errors=errs)
+    return dict(page, t=t, calls=calls, speed_chart=speed_chart, tickers=tickers,
+                jobs=jobs, callers=callers, endpoints=endpoints, recent=recent, errors=errs)
 
 
 _cache = {}
 _cache_lock = threading.Lock()
 
 
+_working = {}               # key -> Event, while a thread works the value out
+# Worked out by keep_fresh() in the background, never inside a page request
+# once there is a value to show.
+KEPT = (("stats",), ("manage summary",), ("plottable",))
+
+
 def _cached(key, ttl, compute):
-    """compute(), remembered for `ttl` seconds."""
+    """compute(), remembered for `ttl` seconds.
+
+    Only one thread works a value out at a time: a request that arrives while
+    another is already at it gets the last value straight away (or, when
+    there is none yet, waits for that one). So ten open tabs cost one query,
+    not ten, and a slow number is never counted twice at once."""
     now = time.monotonic()
     with _cache_lock:
         hit = _cache.get(key)
-    if hit and now - hit[0] < ttl:
-        return hit[1]
-    value = compute()
-    with _cache_lock:
-        _cache[key] = (now, value)
-    return value
+        if hit and (now - hit[0] < ttl or key in KEPT):
+            return hit[1]
+        busy = _working.get(key)
+        if busy is None:
+            _working[key] = mine = threading.Event()
+    if busy is not None:
+        if hit:
+            return hit[1]
+        busy.wait(180)
+        with _cache_lock:
+            hit = _cache.get(key)
+        return hit[1] if hit else compute()
+    try:
+        value = compute()
+        with _cache_lock:
+            _cache[key] = (time.monotonic(), value)
+        return value
+    finally:
+        with _cache_lock:
+            _working.pop(key, None)
+        mine.set()
 
 
 CACHE_FILE = paths.state("viewer_cache.pkl")
-KEPT = (("stats",), ("manage summary",), ("plottable",))
 
 
 def _load_kept():
@@ -2664,16 +2714,25 @@ def keep_fresh(stop):
     manage page's totals and the visualise picker. Kept in a file too, for
     the next start."""
     _load_kept()
+    numbers = ((("stats",), _stats_data), (("manage summary",), _manage_summary),
+               (("plottable",), _plottable))
     while not stop.is_set():
         try:
-            with connection() as conn:
-                with conn.cursor() as cur:
-                    refresh_counts(cur)
-            for key, compute in ((("stats",), _stats_data), (("manage summary",), _manage_summary),
-                                 (("plottable",), _plottable)):
-                value = compute()
-                with _cache_lock:
-                    _cache[key] = (time.monotonic(), value)
+            counts_ready()
+            # Anything with no value at all first (the first start ever), so
+            # pages have something to show; then the long count of candles
+            # per market, and everything again from that.
+            for round_ in ("missing", "all"):
+                for key, compute in numbers:
+                    if round_ == "missing" and key in _cache:
+                        continue
+                    value = compute()
+                    with _cache_lock:
+                        _cache[key] = (time.monotonic(), value)
+                if round_ == "missing":
+                    with connection() as conn:
+                        with conn.cursor() as cur:
+                            refresh_counts(cur)
             _save_kept()
         except Exception as exc:
             print(f"background refresh failed: {type(exc).__name__}: {exc}", flush=True)
@@ -2976,8 +3035,10 @@ def _stats_data():
     k = db.query("SELECT count(*) markets, count(DISTINCT e.series_ticker) series,"
                  " count(DISTINCT m.event_ticker) events"
                  " FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)")[0]
-    kc = db.query("SELECT count(*) candles, count(DISTINCT ticker) covered"
-                  " FROM kalshi_candles")[0]
+    # From the per-market counts (refreshed just before this runs): counting
+    # every candle again took most of a minute.
+    kc = db.query("SELECT COALESCE(sum(n), 0)::bigint candles, count(*) covered"
+                  " FROM kalshi_candle_counts")[0]
     km = db.query("SELECT COALESCE(sum(GREATEST(0, EXTRACT(EPOCH FROM"
                   " (LEAST(close_time, now()) - open_time)) / 60)), 0)::bigint AS m"
                   " FROM kalshi_markets WHERE open_time IS NOT NULL"
@@ -2985,8 +3046,8 @@ def _stats_data():
 
     p = db.query("SELECT count(*) markets, count(DISTINCT event_id) events"
                  " FROM poly_markets")[0]
-    pc = db.query("SELECT count(*) candles, count(DISTINCT condition_id) covered"
-                  " FROM poly_candles")[0]
+    pc = db.query("SELECT COALESCE(sum(n), 0)::bigint candles, count(*) covered"
+                  " FROM poly_candle_counts")[0]
     pm = db.query("SELECT COALESCE(sum(GREATEST(0, EXTRACT(EPOCH FROM"
                   " (LEAST(end_date, now()) - COALESCE((raw->>'startDate')::timestamptz,"
                   "  end_date - interval '30 days'))) / 60)), 0)::bigint AS m"
