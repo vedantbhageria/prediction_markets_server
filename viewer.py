@@ -350,6 +350,8 @@ def _health():
             active = json.loads(WATCH_FILE.read_text()).get("active") or {}
         except (OSError, ValueError):
             age, active = None, {}
+        # Only what has lasted long enough to be pushed to the phone.
+        active = {k: v for k, v in active.items() if (v or {}).get("pushed")}
         for name, entry in active.items():
             notes.append((entry or {}).get("what") or name.replace("_", " "))
         if active:

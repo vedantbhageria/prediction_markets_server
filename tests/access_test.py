@@ -172,10 +172,34 @@ def main():
               daily.last_error("discover"))
         check("no traceback, no line", daily.last_error("nothing") == "")
         daily.LOGS = kept
-    title, text, _ = daily.message([("disk", "ok", "plenty", {})], "Yesterday (UTC): 5 candles.")
-    check("the daily push starts with yesterday's numbers",
-          text.startswith("Yesterday (UTC): 5 candles.") and "ok  disk: plenty" in text)
-    check("...which count without error on an empty database", "0 Kalshi candles" in daily.summary())
+    check("nothing is pushed when no check failed",
+          daily.message([("disk", "ok", "plenty", {}), ("gaps", "warn", "a little", {})]) is None)
+    title, text, _ = daily.message([("disk", "ok", "plenty", {}),
+                                    ("kalshi_sample", "fail", "12 markets: 3 minutes missing", {})])
+    check("a failed check is pushed, short and in plain words",
+          title == "Daily check: 1 problem" and text == "\u2022 Kalshi spot-check: 12 markets: 3 minutes missing",
+          repr((title, text)))
+
+    st, t = {}, 1_000_000.0
+    late = {"kalshi_live": ("Kalshi data 3 h behind", "No new Kalshi prices since 10:00."),
+            "programs": None}
+    first = daily.watch_round(st, late, [], t)
+    check("a late feed is pushed once", [m[0] for m in first] == ["Kalshi data 3 h behind"], first)
+    check("...not again the next round", daily.watch_round(st, late, [], t + 300) == [])
+    later = daily.watch_round(st, late, [], t + 25 * 3600)
+    check("...reminded after a day", len(later) == 1 and later[0][0].startswith("Still:"), later)
+    done = daily.watch_round(st, {"kalshi_live": None, "programs": None}, [], t + 26 * 3600)
+    check("...and a quiet note when it clears",
+          len(done) == 1 and done[0][0] == "Kalshi data caught up" and done[0][2] == 2, done)
+    blip = {"programs": ("Stopped: live", "x"), "kalshi_live": None}
+    check("a program missing for one round is not pushed", daily.watch_round(st, blip, [], t) == [])
+    check("...nor when it comes back",
+          daily.watch_round(st, {"programs": None, "kalshi_live": None}, [], t + 300) == [])
+    daily.watch_round(st, blip, [], t)
+    check("...but two rounds in a row are", len(daily.watch_round(st, blip, [], t + 300)) == 1)
+    ev = [("gone", "Kalshi retired an endpoint", "3 requests answered 410")]
+    check("a one-off notice is pushed", len(daily.watch_round(st, {}, ev, t)) == 1)
+    check("...at most once a day", daily.watch_round(st, {}, ev, t + 3600) == [])
 
     # ---- which programs a deploy restarts
     spec = importlib.util.spec_from_file_location("apply", ROOT / "deploy" / "apply.py")

@@ -28,31 +28,29 @@ check below runs over the day before (UTC) and each gives ok, warn or fail:
     api            API errors and response times
     disk           free space, growth per day and days until full
 
-Results go into the `checks` table (one row per check per run), show on the
-viewer's /status page and at GET /v1/checks, and are pushed to a phone through
-ntfy (https://ntfy.sh): set NTFY_TOPIC in .env and subscribe to the same topic
-in the ntfy app. The push is retried while the network is blocked.
+Results go into the `checks` table (one row per check per run) and show on the
+viewer's /status page and at GET /v1/checks. Only a check that FAILS is pushed
+to the phone (ntfy, https://ntfy.sh: NTFY_TOPIC in .env); warnings stay on the
+status page and the viewer's health dot. Nothing is pushed to say all is well.
 
-The watchdog, every WATCH_SECONDS, looks only at what needs action now and
-pushes the moment it starts (again every 6 hours while it lasts) and when it
-clears:
+The watchdog, every WATCH_SECONDS, pushes only what needs looking at, in a
+short title and a line or two of plain words:
 
-    programs     a program is not running
-    kalshi_live  Kalshi live more than 15 minutes behind
-    poly_feed    the Polymarket feed more than 30 minutes behind
-    aggregate    over 50,000 minutes waiting for their candle and not going down
+    programs     a program not running for 10 minutes
+    kalshi_live  no new Kalshi prices for 2 hours (shorter gaps fill by themselves)
+    poly_feed    no new Polymarket trades for 2 hours
+    aggregate    over 50,000 minutes waiting for their candle, not going down
+                 for 30 minutes
     disk         less than 10% free
-    venue_api    a venue answered 410 (an endpoint retired), sent a
-                 deprecation notice, or left out a field the code needs
-                 (pushed once, as it happens)
-    crashed      a program exited with an error and systemd started it again
-                 (pushed as it happens, with the error's last line): a program
-                 that crashes and restarts in a loop is "running" every time
-                 anyone looks
+    crashes      a program that crashed 3 times within an hour (systemd
+                 restarts it; one crash on its own is not pushed)
+    venue_api    a venue retired an endpoint (HTTP 410), sent a deprecation
+                 notice, or left out a field the code needs
 
-The daily push starts with yesterday's numbers (candles and trades stored,
-open markets tracked). Set VIEWER_URL in .env to make the push open the
-viewer's status page when tapped.
+Each is pushed once when it starts, reminded once a day while it lasts, and a
+quiet (silent) note is sent when it clears. The same one-off notice is pushed
+at most once a day. Set VIEWER_URL in .env to make a push open the viewer's
+status page when tapped.
 """
 
 import argparse
@@ -66,6 +64,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from psycopg2.extras import Json
@@ -90,7 +89,12 @@ PUSH_TRIES = 72                 # every 5 minutes for 6 hours
 STATE = paths.state("check.json")
 WATCH_STATE = paths.state("watch.json")
 WATCH_SECONDS = 300
-REMIND_SECONDS = 6 * 3600
+REMIND_SECONDS = 24 * 3600      # a problem that lasts is pushed again once a day
+SAY_AGAIN = 24 * 3600           # the same one-off notice at most once a day
+LATE = 2 * 3600                 # Kalshi or Polymarket data this far behind is pushed
+CONFIRM = {"programs": 2, "aggregate": 6}   # rounds a problem must last first (else 1)
+CRASHES = 3                     # crashes of one program within an hour that are pushed
+LOCAL_TZ = ZoneInfo(os.environ.get("PGTIMEZONE", "Asia/Kolkata"))
 LOGS = os.path.expanduser("~/logs")
 PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.py",
             "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
@@ -482,59 +486,54 @@ def run_once():
     return run_at, results
 
 
-def summary():
-    """Yesterday in one paragraph, for the top of the daily push."""
-    a, b = yesterday()
-    r = db.query("""
-        SELECT (SELECT count(*) FROM kalshi_markets WHERE close_time > now()) AS k_open,
-               (SELECT count(*) FROM poly_markets WHERE closed IS NOT TRUE) AS p_open,
-               (SELECT count(*) FROM kalshi_candles
-                 WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)) AS k_candles,
-               (SELECT count(*) FROM poly_candles
-                 WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)) AS p_candles,
-               (SELECT count(*) FROM poly_trades
-                 WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)) AS p_trades""",
-                 {"a": a, "b": b})[0]
-    return (f"Yesterday (UTC): {r['k_candles']:,} Kalshi candles, {r['p_candles']:,} Polymarket"
-            f" candles and {r['p_trades']:,} Polymarket trades stored."
-            f" Open markets tracked: {r['k_open']:,} Kalshi, {r['p_open']:,} Polymarket.")
+# What each daily check is called in a push.
+LABELS = {"freshness": "Data freshness", "programs": "Programs",
+          "kalshi_sample": "Kalshi spot-check", "poly_sample": "Polymarket spot-check",
+          "poly_candles": "Polymarket candles", "sanity": "Impossible values",
+          "venue_api": "Venue APIs", "gaps": "Gaps", "progress": "History download",
+          "matching": "Market matching", "api": "API", "disk": "Disk"}
 
 
-def message(results, head=""):
-    """(title, body, priority) for the push: yesterday's numbers, then
-    failures first."""
-    bad = [r for r in results if r[1] != OK]
-    fails = sum(1 for r in results if r[1] == FAIL)
-    if not bad:
-        title = f"prediction_markets: all {len(results)} checks OK"
-    else:
-        title = f"prediction_markets: {fails} failed, {len(bad) - fails} to look at"
-    lines = [f"{'FAIL' if s == FAIL else 'warn'}  {n}: {v}" for n, s, v, _ in
-             sorted(bad, key=lambda r: ORDER[r[1]])]
-    lines += [f"ok  {n}: {v}" for n, s, v, _ in results if s == OK]
-    if head:
-        lines = [head, ""] + lines
-    return title, "\n".join(lines), 5 if fails else 4 if bad else 3
+def _short(text, n=110):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n - 1].rstrip() + "\u2026"
+
+
+def _span(seconds):
+    return f"{seconds / 3600:.0f} h" if seconds >= 5400 else f"{max(1, round(seconds / 60))} min"
+
+
+def _clock(seconds_ago):
+    return datetime.fromtimestamp(time.time() - seconds_ago, LOCAL_TZ).strftime("%H:%M")
+
+
+def message(results):
+    """(title, body, priority) for the daily push, or None when no check
+    failed: warnings are on the status page, not the phone."""
+    fails = [r for r in results if r[1] == FAIL]
+    if not fails:
+        return None
+    title = f"Daily check: {len(fails)} problem{'s' if len(fails) != 1 else ''}"
+    return title, "\n".join(f"\u2022 {LABELS.get(n, n)}: {_short(v)}" for n, _, v, _ in fails), 4
 
 
 def _headers(title, priority):
     out = {"Title": title, "Priority": str(priority),
-           "Tags": {5: "rotating_light", 4: "warning"}.get(priority, "white_check_mark")}
+           "Tags": "warning" if priority >= 4 else "white_check_mark"}
     if VIEWER_URL:
         out["Click"] = VIEWER_URL + "/status"
     return out
 
 
 def push(results, stop=None):
+    msg = message(results)
+    if msg is None:
+        log.info("daily check: nothing failed, nothing pushed")
+        return True
     if not NTFY_TOPIC:
         log.warning("NTFY_TOPIC is not set in .env: nothing pushed")
         return False
-    try:
-        head = summary()
-    except Exception as exc:
-        log.warning("yesterday's numbers not counted: %s: %s", type(exc).__name__, exc)
-        head = ""
-    title, body, priority = message(results, head)
+    title, body, priority = msg
     for attempt in range(PUSH_TRIES):
         try:
             r = requests.post(f"{NTFY_URL}/{NTFY_TOPIC}", data=body.encode("utf-8"), timeout=30,
@@ -597,45 +596,102 @@ def last_error(name):
 
 
 def watch_problems(ctx):
-    """({condition: problem or None}, [(name, one-off event)]) right now."""
+    """({condition: (title, body) or None}, [(key, title, body) one-off])
+    right now."""
+    state = ctx["state"]
     f = freshness()
     missing = not_running()
     total, _, free = shutil.disk_usage("/")
+    k, p = f["kalshi_live_s"], f["poly_feed_s"]
+    stuck = f["candles_waiting"] > 50_000 and f["candles_waiting"] >= state.get("waiting", 0)
+    state["waiting"] = f["candles_waiting"]
     problems = {
-        "programs": f"not running: {', '.join(missing)}" if missing else None,
-        "kalshi_live": (f"Kalshi live is {f['kalshi_live_s'] // 60} min behind"
-                        if f["kalshi_live_s"] > 900 else None),
-        "poly_feed": (f"the Polymarket feed is {f['poly_feed_s'] // 60} min behind"
-                      if f["poly_feed_s"] is not None and f["poly_feed_s"] > 1800 else None),
-        # A backlog that is large and not shrinking since the last round:
-        # the aggregator has stopped or cannot keep up.
-        "aggregate": (f"{f['candles_waiting']:,} minutes waiting for their candle, not going down"
-                      if f["candles_waiting"] > 50_000
-                      and f["candles_waiting"] >= ctx["state"].get("waiting", 0) else None),
-        "disk": f"only {100 * free / total:.0f}% of the disk free" if free / total < 0.10 else None,
+        "programs": (f"Stopped: {', '.join(missing)}",
+                     "Not running for 10 min and not restarted by itself."
+                     f" Look at ~/logs/{missing[0]}.log.") if missing else None,
+        "kalshi_live": (f"Kalshi data {_span(k)} behind",
+                        f"No new Kalshi prices since {_clock(k)}. If the network is blocking"
+                        " Kalshi, the gap fills by itself once it is back.") if k > LATE else None,
+        "poly_feed": (f"Polymarket data {_span(p)} behind",
+                      f"No new Polymarket trades since {_clock(p)}. If the network is blocking"
+                      " Polymarket, the gap fills by itself once it is back.")
+                     if p is not None and p > LATE else None,
+        "aggregate": ("Polymarket candles stuck",
+                      f"{f['candles_waiting']:,} minutes waiting for their candle and not going"
+                      " down for 30 min. The aggregate program may be stuck.") if stuck else None,
+        "disk": (f"Disk {100 - 100 * free / total:.0f}% full",
+                 f"{free / 1024 ** 3:.0f} GB free.") if free / total < 0.10 else None,
     }
-    ctx["state"]["waiting"] = f["candles_waiting"]
-    counts, deprecated, dropped = venue_answers(ctx)
+
     events = []
-    gone = {k: v for k, v in counts.items() if k.endswith("410")}
+    counts, deprecated, dropped = venue_answers(ctx)
+    gone = sorted({key.split()[0].title() for key in counts if key.endswith("410")})
     if gone:
-        events.append(("venue_api", "an endpoint is retired (HTTP 410): "
-                       + ", ".join(f"{k} x{v}" for k, v in gone.items())))
+        n = sum(v for key, v in counts.items() if key.endswith("410"))
+        events.append(("gone", f"{' and '.join(gone)} retired an endpoint",
+                       f"{n} requests answered 410 (gone). The code needs updating."))
     if deprecated:
-        events.append(("venue_api", "deprecation notice: " + deprecated[0]))
+        events.append(("deprecated", "A venue sent a deprecation notice", _short(deprecated[0], 160)))
     if dropped:
-        events.append(("venue_api",
-                       f"{dropped:,} Polymarket trades arrived without a field the code needs"))
+        events.append(("fields", "Polymarket trades missing fields",
+                       f"{dropped:,} trades came without a field the code needs and were skipped."))
+
     now = time.time()
-    since = ctx["state"].get("journal_at") or now - WATCH_SECONDS
-    ctx["state"]["journal_at"] = now
+    since = state.get("journal_at") or now - WATCH_SECONDS
+    state["journal_at"] = now
+    seen = state.setdefault("crashes", {})
     for name, results in crashes(since).items():
-        why = last_error(name)
-        events.append((f"{name} crashed",
-                       f"{name} exited with an error {len(results)} time{'s' if len(results) != 1 else ''}"
-                       f" in the last {max(1, round((now - since) / 60))} min ({results[-1]}) and was"
-                       " started again." + (f" Last error: {why}" if why else "")))
+        seen.setdefault(name, []).extend([now] * len(results))
+    for name in list(seen):
+        seen[name] = [t for t in seen[name] if now - t < 3600]
+        if not seen[name]:
+            del seen[name]
+        elif len(seen[name]) >= CRASHES:
+            why = last_error(name)
+            events.append((f"crash {name}", f"{name} keeps crashing",
+                           f"Crashed {len(seen[name])} times in the last hour; it is restarted each"
+                           " time." + (f" Last error: {_short(why, 140)}" if why else "")))
     return problems, events
+
+
+# The quiet note when a pushed problem clears.
+CLEARED = {"programs": "All programs running again", "kalshi_live": "Kalshi data caught up",
+           "poly_feed": "Polymarket data caught up", "aggregate": "Polymarket candles moving again",
+           "disk": "Disk space OK again"}
+
+
+def watch_round(state, problems, events, now):
+    """What to push after one round: [(title, body, priority)]. A problem is
+    pushed once it has lasted CONFIRM rounds, again once a day while it
+    lasts, and quietly when it clears (only if it was pushed). A one-off
+    notice is pushed at most once a day (crashes every 6 hours)."""
+    out = []
+    active = state.setdefault("active", {})
+    for name, found in problems.items():
+        entry = active.get(name)
+        if found:
+            title, body = found
+            if entry is None:
+                entry = active[name] = {"since": now, "rounds": 0, "pushed": None}
+            entry["rounds"] += 1
+            entry["what"] = title           # the viewer's health dot shows it
+            if entry["pushed"] is None and entry["rounds"] >= CONFIRM.get(name, 1):
+                entry["pushed"] = now
+                out.append((title, body, 4))
+            elif entry["pushed"] and now - entry["pushed"] > REMIND_SECONDS:
+                entry["pushed"] = now
+                out.append((f"Still: {title}", f"For {_span(now - entry['since'])}. {body}", 4))
+        elif entry is not None:
+            del active[name]
+            if entry["pushed"]:
+                out.append((CLEARED.get(name, f"{name} OK again"),
+                            f"After {_span(now - entry['since'])}.", 2))
+    said = state.setdefault("said", {})
+    for key, title, body in events:
+        if now - said.get(key, 0) > (6 * 3600 if key.startswith("crash") else SAY_AGAIN):
+            said[key] = now
+            out.append((title, body, 4))
+    return out
 
 
 def _push_once(title, body, priority):
@@ -653,36 +709,20 @@ def watch(stop):
     """The watchdog loop (a thread of the service). Pushes that fail -- the
     network blocked -- are kept and sent on a later round."""
     state = _load(WATCH_STATE)
+    if state.get("version") != 2:       # problems recorded under the old rules: start clean
+        state = {"version": 2, "journal_at": state.get("journal_at")}
     pending = []
     while not stop.wait(WATCH_SECONDS):
         try:
-            now = time.time()
-            ctx = {"state": state}
-            problems, events = watch_problems(ctx)
-            active = state.setdefault("active", {})
-            for name, problem in problems.items():
-                if problem and name not in active:
-                    active[name] = {"since": now, "pushed": now, "what": problem}
-                    pending.append((f"prediction_markets: {name}", problem, 5))
-                elif problem:
-                    active[name]["what"] = problem      # the viewer's health dot shows it
-                    if now - active[name]["pushed"] > REMIND_SECONDS:
-                        active[name]["pushed"] = now
-                        hours = (now - active[name]["since"]) / 3600
-                        pending.append((f"prediction_markets: still {name}",
-                                        f"{problem} (for {hours:.0f} h)", 4))
-                elif not problem and name in active:
-                    took = (now - active.pop(name)["since"]) / 60
-                    pending.append((f"prediction_markets: {name} fine again",
-                                    f"recovered after {took:.0f} min", 3))
-            pending += [(f"prediction_markets: {name}", text, 5) for name, text in events]
-            for name, text in events:
-                log.warning("watch: %s: %s", name, text)
-            for name, problem in problems.items():
-                if problem:
-                    log.warning("watch: %s: %s", name, problem)
+            problems, events = watch_problems({"state": state})
+            for found in problems.values():
+                if found:
+                    log.warning("watch: %s", found[0])
+            for _, title, body in events:
+                log.warning("watch: %s: %s", title, body)
+            pending += watch_round(state, problems, events, time.time())
             WATCH_STATE.write_text(json.dumps(state))
-            pending = [p for p in pending if not _push_once(*p)][-50:]
+            pending = [m for m in pending if not _push_once(*m)][-20:]
         except Exception as exc:
             log.warning("watch round failed: %s: %s", type(exc).__name__, exc)
 
@@ -713,6 +753,8 @@ def main():
     if args.now:
         store.ensure_schema()
         _, results = run_once()
+        msg = message(results)
+        print(f"{msg[0]}\n{msg[1]}" if msg else "nothing failed: nothing to push")
         if not args.no_push:
             push(results)
         return
