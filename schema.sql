@@ -511,3 +511,14 @@ CREATE TABLE IF NOT EXISTS checks (
     detail  JSONB,
     PRIMARY KEY (run_at, name)
 );
+
+-- The logbook behind the viewer's /log page (logbook.py): what changed on the
+-- server and why, written by hand. kind: design, code, ops, incident, note.
+CREATE TABLE IF NOT EXISTS logbook (
+    entry_id  BIGSERIAL PRIMARY KEY,
+    at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    kind      TEXT NOT NULL DEFAULT 'note',
+    title     TEXT NOT NULL,
+    body      TEXT,
+    author    TEXT
+);

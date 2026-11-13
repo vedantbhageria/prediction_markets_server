@@ -20,12 +20,14 @@ from zoneinfo import ZoneInfo
 
 from flask import (Flask, Response, jsonify, redirect, render_template_string,
                    request)
+from markupsafe import Markup
 
 import db
 import monitor
 import paths
 from db import connection
 import fetch as candle_fetch
+import logbook
 import poly
 import ratelimit
 import settings
@@ -93,15 +95,31 @@ def same_site_only():
 # Polymarket keys on condition_id where Kalshi keys on ticker.
 POLY = {"poly_events", "poly_markets", "poly_candles"}
 
-# The same links at the top of every page.
-NAV_LINKS = [("tables", "/table/kalshi_markets?dim=category"), ("visualise", "/visualise"),
-             ("stats", "/stats"), ("status", "/status"), ("manage", "/manage"), ("docs", "/docs")]
-app.jinja_env.globals["NAV"] = (
-    '<span class="links">'
-    + " ".join(f'<a href="{href}">{label}</a>' for label, href in NAV_LINKS)
-    + ' <a class="theme" onclick="return pmTheme()" title="light or dark">&#9680; theme</a></span>')
-# Light and dark colours for every page; dark follows the system unless the
-# theme link picked one (remembered in the browser).
+# The bar at the top of every page: where you are, and everywhere else.
+NAV_LINKS = [("overview", "Overview", "/"),
+             ("markets", "Markets", "/table/kalshi_markets?dim=category"),
+             ("charts", "Charts", "/visualise"), ("coverage", "Coverage", "/stats"),
+             ("status", "Status", "/status"), ("manage", "Manage", "/manage"),
+             ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
+
+
+def topbar(active=""):
+    links = "".join(f'<a href="{href}"{" class=on" if key == active else ""}>{label}</a>'
+                    for key, label, href in NAV_LINKS)
+    return Markup(
+        '<div class="pm-top"><a class="pm-brand" href="/">prediction_markets</a>'
+        f'<nav class="pm-nav">{links}</nav><span class="pm-tools">'
+        '<button type="button" class="pm-helpbtn" onclick="pmHelp()"'
+        ' title="show or hide the explanations on this page">?</button>'
+        '<button type="button" onclick="pmTheme()" title="light or dark">&#9680;</button>'
+        '</span></div>')
+
+
+app.jinja_env.globals["topbar"] = topbar
+# Colours, the top bar and the parts every page shares: explanations that
+# stay hidden until asked for (.help, the ? button) and sections that fold
+# (details.fold, remembered per page in the browser). Dark follows the
+# system unless the theme button picked one.
 app.jinja_env.globals["THEME"] = """<meta name="color-scheme" content="light dark">
 <style>
  :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
@@ -121,17 +139,94 @@ app.jinja_env.globals["THEME"] = """<meta name="color-scheme" content="light dar
          --accent-soft:#1a2433; --accent-line:#30476a; --ok:#80d38c; --ok-soft:#1b3121;
          --warn:#e9c46e; --warn-soft:#382e14; --bad:#ff8f8f; --bad-soft:#3b1d1d;
          --bad-line:#6d2f2f; --down:#4a2727; color-scheme: dark; }
+ *, *::before, *::after { box-sizing: border-box; }
+ html { scroll-padding-top: 60px; }
  html, body { background: var(--bg); color: var(--ink); }
+ body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0;
+        font-size: 14px; line-height: 1.45; }
  a { color: var(--link); }
  input, select, textarea { background: var(--soft2); color: var(--ink);
                            border: 1px solid var(--line); border-radius: 4px; }
- .links a.theme { cursor: pointer; }
+ .pm-top { position: sticky; top: 0; z-index: 50; display: flex; align-items: center; gap: 14px;
+           height: 48px; padding: 0 18px; background: var(--bg); border-bottom: 1px solid var(--line); }
+ .pm-brand { font-weight: 700; color: var(--ink); text-decoration: none; white-space: nowrap; }
+ .pm-nav { display: flex; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+ .pm-nav::-webkit-scrollbar { display: none; }
+ .pm-nav a { padding: 6px 10px; border-radius: 6px; color: var(--muted); text-decoration: none;
+             font-size: 13.5px; white-space: nowrap; }
+ .pm-nav a:hover { background: var(--soft); color: var(--ink); }
+ .pm-nav a.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+ .pm-tools { display: flex; gap: 6px; flex: none; }
+ .pm-tools button { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line);
+                    background: var(--bg); color: var(--muted); cursor: pointer; font-size: 14px;
+                    padding: 0; line-height: 1; }
+ .pm-tools button:hover { color: var(--ink); border-color: var(--muted); }
+ html[data-help="on"] .pm-helpbtn { background: var(--accent); color: #fff; border-color: var(--accent); }
+ .pm-main { padding: 16px 20px 60px; }
+ .pm-main.narrow { max-width: 1150px; margin: 0 auto; }
+ .pm-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 0 0 14px; }
+ .pm-head h1 { font-size: 20px; margin: 0; }
+ .pm-head .sub { color: var(--muted); font-size: 13px; }
+ .help { display: none; }
+ html[data-help="on"] .help { display: block; }
+ html[data-help="on"] span.help, html[data-help="on"] small.help { display: inline; }
+ div.help, p.help { background: var(--accent-soft); border-left: 3px solid var(--accent-line);
+                    border-radius: 0 6px 6px 0; padding: 8px 12px; margin: 8px 0; font-size: 13px;
+                    color: var(--muted); }
+ details.fold { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; background: var(--bg); }
+ details.fold > summary { list-style: none; cursor: pointer; padding: 10px 14px; font-weight: 600;
+                          font-size: 15px; }
+ details.fold > summary::-webkit-details-marker { display: none; }
+ details.fold > summary::before { content: "\\25B8"; color: var(--faint); display: inline-block;
+                                  width: 16px; }
+ details.fold[open] > summary::before { content: "\\25BE"; }
+ details.fold[open] > summary { border-bottom: 1px solid var(--line2); }
+ details.fold > summary small { font-weight: normal; color: var(--faint); font-size: 12.5px;
+                                margin-left: 6px; }
+ details.fold > .in { padding: 12px 14px 14px; }
+ @media (max-width: 700px) {
+   .pm-top { padding: 0 10px; gap: 8px; }
+   .pm-main { padding: 12px 10px 50px; }
+ }
 </style>
 <script>
 (function () {
-  try { var t = localStorage.getItem('pm-theme'); if (t) document.documentElement.setAttribute('data-theme', t); }
-  catch (e) {}
+  try {
+    var t = localStorage.getItem('pm-theme'); if (t) document.documentElement.setAttribute('data-theme', t);
+    if (localStorage.getItem('pm-help') === 'on') document.documentElement.setAttribute('data-help', 'on');
+  } catch (e) {}
 })();
+function pmHelp() {
+  var root = document.documentElement, on = root.getAttribute('data-help') === 'on';
+  root.setAttribute('data-help', on ? 'off' : 'on');
+  try { localStorage.setItem('pm-help', on ? 'off' : 'on'); } catch (e) {}
+}
+// Folding sections remember, per page, whether they were left open.
+function pmFolds() {
+  document.querySelectorAll('details.fold[id]').forEach(function (d) {
+    var key = 'pm-fold:' + location.pathname + '#' + d.id, was = null;
+    try { was = localStorage.getItem(key); } catch (e) {}
+    if (was === '1') d.open = true; else if (was === '0') d.open = false;
+    if (d._pm) return;
+    d._pm = true;
+    d.addEventListener('toggle', function () {
+      try { localStorage.setItem(key, d.open ? '1' : '0'); } catch (e) {}
+    });
+  });
+}
+function pmFoldAll(open) {
+  document.querySelectorAll('details.fold').forEach(function (d) { d.open = open; });
+  return false;
+}
+function pmOpenHash(hash) {
+  var el = hash && hash.length > 1 && document.getElementById(hash.slice(1));
+  if (el && el.tagName === 'DETAILS') el.open = true;
+}
+document.addEventListener('DOMContentLoaded', function () { pmFolds(); pmOpenHash(location.hash); });
+document.addEventListener('click', function (e) {
+  var a = e.target.closest && e.target.closest('a[href^="#"]');
+  if (a) pmOpenHash(a.getAttribute('href'));
+});
 function pmTheme() {
   var root = document.documentElement, now = root.getAttribute('data-theme') ||
       (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -189,7 +284,6 @@ PAGE = """
 {{ THEME|safe }}
 <title>prediction_markets</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 1.5rem; }
  table { border-collapse: collapse; font-size: 13px; }
  th, td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
  th { background: var(--line2); position: sticky; top: 0; }
@@ -199,15 +293,25 @@ PAGE = """
  nav a.on { font-weight: 700; }
  nav .sep { margin: 0 14px 0 2px; color: var(--line); }
  textarea { width: 100%; height: 60px; font-family: monospace; }
+ .tabs { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; margin-bottom: 12px; }
+ .tabs .grp { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+ .tabs .grp > b { font-size: 11px; text-transform: uppercase; color: var(--faint); margin-right: 2px; }
+ .tabs a { padding: 4px 9px; border-radius: 6px; font-size: 13px; text-decoration: none;
+           color: var(--ink); background: var(--soft); }
+ .tabs a small { color: var(--faint); margin-left: 3px; }
+ .tabs a.on { background: var(--link); color: #fff; }
+ .tabs a.on small { color: #fff; opacity: .8; }
+ details.fold#sql { margin: 0 0 12px; }
+ details.fold#sql > summary { font-size: 13px; padding: 7px 12px; }
  .err { color: var(--bad); }
  .cols { display: flex; gap: 18px; align-items: flex-start; }
  .cols.no-filters .side { display: none; }
  .cols.no-nearby .nearby { display: none; }
- header .toggles { margin-left: auto; }
- header .toggles button { font-size: 12px; padding: 3px 9px; margin-left: 6px;
+ .toggles { margin-left: auto; }
+ .toggles button { font-size: 12px; padding: 3px 9px; margin-left: 6px;
    border: 1px solid var(--line); background: var(--soft); border-radius: 3px; cursor: pointer; }
- header .toggles button.off { opacity: .45; }
- header .toggles button:disabled { opacity: .35; cursor: help; }
+ .toggles button.off { opacity: .45; }
+ .toggles button:disabled { opacity: .35; cursor: help; }
  .side { width: 250px; flex: none; border-right: 1px solid var(--line); padding-right: 12px;
          max-height: 78vh; overflow-y: auto; }
  .side b { display: block; font-size: 12px; text-transform: uppercase;
@@ -306,9 +410,15 @@ PAGE = """
  }
 </style>
 
-<header>
-  <h2><a href="/" style="text-decoration:none;color:inherit">prediction_markets</a></h2>
-  {{ NAV|safe }}
+{{ topbar('markets') }}
+<main class="pm-main">
+<div class="tabs">
+{% for group in groups %}
+  <span class="grp">{% set first = group[0][0] %}<b>{{ 'Kalshi' if first.startswith('kalshi_') else 'Polymarket' if first.startswith('poly_') else 'other' }}</b>
+  {% for t, n in group %}<a href="/table/{{ t }}" class="{{ 'on' if t == table_name else '' }}"
+     title="{{ t }}">{{ t.replace('kalshi_', '').replace('poly_', '') }}<small>{{ '{:,}'.format(n) }}</small></a>{% endfor %}
+  </span>
+{% endfor %}
   <span class="toggles">
     <button type="button" onclick="panel('filters')">filters</button>
     {% if near %}<button type="button" onclick="panel('nearby')">odds / expiry</button>{% else
@@ -316,22 +426,24 @@ PAGE = """
     {% if matching %}<button type="button" onclick="panel('matching')">title matching</button>{% else
     %}<button type="button" disabled title="open a market (click a ticker) to see markets asking the same thing">title matching</button>{% endif %}
   </span>
-</header>
-<nav>
-{% for group in groups %}
-  {% if not loop.first %}<span class="sep">|</span>{% endif %}
-  {% for t, n in group %}<a href="/table/{{ t }}"
-     class="{{ 'on' if t == table_name else '' }}">{{ t }}</a><small>({{ n }})</small>{% endfor %}
-{% endfor %}
-</nav>
-<hr>
+</div>
+<p class="help">Pick a table above, then narrow it with the filters on the left or the search box. Click a
+  ticker to open that market: its candles, the same question on the other venue (title matching) and
+  markets with the same odds or expiry. The buttons on the right show and hide those panels.</p>
 
-<form method="get" action="/query">
-  <textarea name="sql">{{ sql or 'SELECT * FROM kalshi_markets LIMIT 50' }}</textarea>
-  <!-- Remembers which table you were on, so the picker survives a query. -->
-  <input type="hidden" name="table" value="{{ table_name or '' }}">
-  <button type="submit">Run</button>
-</form>
+<details class="fold" id="sql"{{ ' open' if sql else '' }}>
+  <summary>SQL query <small>read-only</small></summary>
+  <div class="in">
+    <form method="get" action="/query">
+      <textarea name="sql">{{ sql or 'SELECT * FROM kalshi_markets LIMIT 50' }}</textarea>
+      <!-- Remembers which table you were on, so the picker survives a query. -->
+      <input type="hidden" name="table" value="{{ table_name or '' }}">
+      <button type="submit">Run</button>
+    </form>
+    <p class="help">One SELECT at a time, stopped after 30 seconds; 500 rows unless the query sets its own
+      LIMIT. Nothing can be changed from here.</p>
+  </div>
+</details>
 
 {% if error %}<p class="err">{{ error }}</p>{% endif %}
 
@@ -508,13 +620,13 @@ PAGE = """
 {% if matching %}
   <div class="matching">
     <b>title matching</b>
-    <div class="anchor">the same question on either venue, by meaning &middot; drag to weigh what counts</div>
+    <div class="anchor help">the same question on either venue, by meaning &middot; drag to weigh what counts</div>
     <div class="mctl" id="mven"><a data-v="all" class="on">both venues</a><a data-v="other">other venue</a><a data-v="same">same venue</a></div>
     <div class="mctl" id="mst"><a data-s="open" class="on">open</a><a data-s="all">open and closed</a></div>
     <div id="wts"></div>
     <div class="wrow wlim"><label for="w-limit">Wording limit</label><input type="range" id="w-limit"
       min="0" max="1" step="0.01" value="0.30"><span id="wv-limit">0.30</span></div>
-    <div class="mnote">Markets worded further apart than this are left out. Moving it fetches the markets
+    <div class="mnote help">Markets worded further apart than this are left out. Moving it fetches the markets
       again: the best 300 inside the limit by the weights above (from the 1,000 closest wordings on each
       venue). The weights then only re-order those 300.</div>
     <div class="mctl"><a id="wdef">defaults</a><a id="wnoname">names off</a></div>
@@ -728,7 +840,7 @@ function panel(which) {
 }
 function marks() {
   var cols = document.getElementById('cols');
-  var b = document.querySelectorAll('header .toggles button');
+  var b = document.querySelectorAll('.toggles button');
   if (b[0]) b[0].classList.toggle('off', cols.classList.contains('no-filters'));
   if (b[1]) b[1].classList.toggle('off', cols.classList.contains('no-nearby'));
   if (b[2]) b[2].classList.toggle('off', cols.classList.contains('no-matching'));
@@ -743,6 +855,7 @@ function marks() {
 })();
 
 </script>
+</main>
 """
 
 
@@ -766,7 +879,7 @@ _COUNTS = {"at": 0.0, "rows": None}
 # still to do (tracking, scans, observations, Polymarket's feed and the minutes
 # waiting for their candle), the search's records and vectors, the daily
 # check, and leftovers of retired features.
-HIDDEN_TABLES = ("kalshi_observations", "kalshi_scans", "kalshi_titles", "kalshi_tracking",
+HIDDEN_TABLES = ("logbook", "kalshi_observations", "kalshi_scans", "kalshi_titles", "kalshi_tracking",
                  "poly_tracking", "poly_feed", "poly_dirty", "propositions", "templates",
                  "template_vectors", "checks", "kalshi_perp_markets", "kalshi_perp_candles")
 
@@ -835,8 +948,6 @@ STATS_PAGE = """
 {{ THEME|safe }}
 <title>stats</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1050px;
-        padding: 0 1rem; color: var(--ink); line-height: 1.5; }
  header { display: flex; align-items: baseline; gap: 18px; }
  header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
  header .links a { font-size: 13px; margin-right: 12px; }
@@ -862,10 +973,9 @@ STATS_PAGE = """
  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
 </style>
 
-<header>
-  <h2><a href="/">prediction_markets</a> &middot; stats</h2>
-  {{ NAV|safe }}
-</header>
+{{ topbar('coverage') }}
+<main class="pm-main narrow">
+<div class="pm-head"><h1>Coverage</h1><span class="sub">what is stored on each venue</span></div>
 
 <div class="two">
   <div class="col k">
@@ -914,8 +1024,8 @@ STATS_PAGE = """
   </div>
 </div>
 
-<div class="note">
-  <b>How the estimate works.</b> Both venues quote at most one candle per minute,
+<details class="fold" id="estimate"><summary>How the estimate works</summary><div class="in">
+  Both venues quote at most one candle per minute,
   so the ceiling is how long their markets have been open: every market's
   open-to-close span in minutes, capped at now for markets still running. That is
   {{ '{:,}'.format(k.minutes) }} market-minutes on Kalshi and
@@ -924,7 +1034,8 @@ STATS_PAGE = """
   the market traded or was quoted, and most of its catalogue is thin. Polymarket
   forward-fills, so its series are dense and the ceiling is close to the real
   number. These are orders of magnitude, not forecasts.
-</div>
+</div></details>
+</main>
 """
 
 
@@ -989,7 +1100,6 @@ MANAGE_PAGE = """
 {{ THEME|safe }}
 <title>manage</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 1.5rem; color: var(--ink); }
  header { display: flex; align-items: baseline; gap: 18px; }
  header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
  header .links a { font-size: 13px; margin-right: 12px; }
@@ -1001,7 +1111,7 @@ MANAGE_PAGE = """
  .card.on { border-top: 3px solid #4a7; }
  table { border-collapse: collapse; width: 100%; font-size: 13px; }
  th, td { border-bottom: 1px solid var(--line2); padding: 4px 7px; text-align: left; }
- th { background: var(--soft); position: sticky; top: 0; font-size: 12px; }
+ th { background: var(--soft); position: sticky; top: 48px; font-size: 12px; }
  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
  .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end;
              margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--line2); }
@@ -1031,6 +1141,8 @@ MANAGE_PAGE = """
  .danger { background: var(--bad-soft); border: 1px solid var(--bad-line); border-radius: 6px;
            padding: 12px 14px; margin-top: 22px; }
  .danger h3 { margin: 0 0 6px; font-size: 14px; color: var(--bad); }
+ details.fold .refresh, details.fold .danger { margin: 0; border: 0; background: none; padding: 0; }
+ details.fold#cleanup > summary { color: var(--bad); }
  .danger button { background: var(--bad); color: #fff; border: 0; padding: 6px 12px;
                   border-radius: 3px; cursor: pointer; font-size: 13px; }
  .msg { background: var(--ok-soft); border-left: 3px solid #4a4; padding: 6px 10px;
@@ -1041,10 +1153,9 @@ MANAGE_PAGE = """
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
 </style>
 
-<header>
-  <h2><a href="/">prediction_markets</a> &middot; manage</h2>
-  {{ NAV|safe }}
-</header>
+{{ topbar('manage') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Manage data</h1><span class="sub">what is downloaded, what is active, what has expired</span></div>
 
 {% if msg %}<div class="msg">{{ msg }}</div>{% endif %}
 {% if refresh_job %}
@@ -1092,6 +1203,40 @@ MANAGE_PAGE = """
   <div class="card"><div class="n">{{ s.size }}</div>
     <div class="l">database size</div></div>
 </div>
+
+<details class="fold" id="refresh"><summary>Fetch newer markets</summary><div class="in"><div class="refresh">
+  <form method="post" action="/manage/refresh">
+    <button name="which" value="poly" type="submit">Polymarket &mdash; all sectors</button>
+    <button name="which" value="kalshi_crypto" type="submit">Kalshi &mdash; crypto only</button>
+    <button name="which" value="kalshi_all" type="submit">Kalshi &mdash; every sector</button>
+  </form>
+  <p class="help">Runs discovery's listing now instead of waiting for its next pass (every 15 minutes).
+    New markets are added and existing rows refreshed; nothing is deleted.
+    Polymarket takes a few minutes, Kalshi crypto around ten, every sector over an hour.</p>
+</div></div></details>
+<details class="fold" id="cleanup"><summary>Bulk cleanup <small>deletes data</small></summary><div class="in"><div class="danger">
+  <form method="post" action="/manage/purge"
+        onsubmit="return confirm('Delete every market that closed before the cutoff, plus its candles?')">
+    Delete markets that closed more than
+    <select name="days">
+      {% for d in [7, 14, 30, 60, 90] %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
+    </select> days ago
+    <select name="venue">
+      <option value="both">on both venues</option>
+      <option value="kalshi">on Kalshi only</option>
+      <option value="poly">on Polymarket only</option>
+    </select>
+    <label style="font-size:13px; text-transform:none">
+      <input type="checkbox" name="candles_only" value="1"> candles only, keep the market rows
+    </label>
+    <button type="submit">delete</button>
+  </form>
+  <p class="help">Candles can be downloaded again on demand. A market deleted here comes back on
+    discovery's next pass if its venue still lists it. Discovery already deletes markets closed for
+    more than 30 days by itself.</p>
+</div></div></details>
+<p class="help">Filter the list below, tick markets and use &ldquo;delete selected&rdquo; to remove
+  them with their candles. Click a market to open its candles.</p>
 
 <form class="controls" method="get" action="/manage">
   <label>venue
@@ -1195,43 +1340,7 @@ MANAGE_PAGE = """
   {% endif %}
 </form>
 
-<div class="refresh">
-  <h3>fetch newer markets</h3>
-  <form method="post" action="/manage/refresh">
-    <button name="which" value="poly" type="submit">Polymarket &mdash; all sectors</button>
-    <button name="which" value="kalshi_crypto" type="submit">Kalshi &mdash; crypto only</button>
-    <button name="which" value="kalshi_all" type="submit">Kalshi &mdash; every sector</button>
-  </form>
-  <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
-    Runs discovery's listing now instead of waiting for its next pass (every 15 minutes).
-    New markets are added and existing rows refreshed; nothing is deleted.
-    Polymarket takes a few minutes, Kalshi crypto around ten, every sector over an hour.
-  </p>
-</div>
-
-<div class="danger">
-  <h3>bulk cleanup</h3>
-  <form method="post" action="/manage/purge"
-        onsubmit="return confirm('Delete every market that closed before the cutoff, plus its candles?')">
-    Delete markets that closed more than
-    <select name="days">
-      {% for d in [7, 14, 30, 60, 90] %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
-    </select> days ago
-    <select name="venue">
-      <option value="both">on both venues</option>
-      <option value="kalshi">on Kalshi only</option>
-      <option value="poly">on Polymarket only</option>
-    </select>
-    <label style="font-size:13px; text-transform:none">
-      <input type="checkbox" name="candles_only" value="1"> candles only, keep the market rows
-    </label>
-    <button type="submit">delete</button>
-  </form>
-  <p style="font-size:12px;color:var(--muted);margin:8px 0 0">
-    Candles can always be re-downloaded on demand; market rows come back by re-running
-    the scrapers. Nothing here touches the files in data/.
-  </p>
-</div>
+</main>
 """
 
 
@@ -1240,17 +1349,17 @@ HOME_PAGE = """
 {{ THEME|safe }}
 <title>prediction_markets</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1000px;
-        padding: 0 1rem; color: var(--ink); line-height: 1.5; }
  h1 { margin: 0 0 4px; font-size: 22px; }
  .sub { color: var(--muted); margin-bottom: 22px; font-size: 14px; }
- .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+ .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
          gap: 14px; margin-bottom: 30px; }
  .card { border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px;
          text-decoration: none; color: inherit; display: block; }
  .card:hover { border-color: var(--link); background: var(--accent-soft); }
  .card h3 { margin: 0 0 4px; font-size: 15px; }
  .card p { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+ .card p.help { background: none; border: 0; padding: 0; margin: 4px 0 6px; }
+ .card h3:last-child { margin-bottom: 0; }
  .card .rows { font-size: 12px; color: var(--muted); }
  .card .rows b { color: var(--ink); }
  .k { border-left: 3px solid var(--accent); }
@@ -1266,57 +1375,58 @@ HOME_PAGE = """
  .sub .links a { margin-left: 10px; font-size: 13px; }
 </style>
 
-<h1>prediction_markets</h1>
-<div class="sub">Kalshi and Polymarket, same database, side by side. &nbsp;{{ NAV|safe }}</div>
+{{ topbar('overview') }}
+<main class="pm-main narrow">
+<div class="pm-head"><h1>Overview</h1><span class="sub">Kalshi and Polymarket, same database, side by side</span></div>
 
 <div class="grid">
   <a class="card k" href="/table/kalshi_markets?dim=category">
     <h3>Kalshi markets</h3>
-    <p>Binary yes/no contracts. Browse by category, strike type or status.</p>
+    <p class="help">Binary yes/no contracts. Browse by category, strike type or status.</p>
     <div class="rows"><b>{{ '{:,}'.format(counts.kalshi_markets) }}</b> markets &middot;
       <b>{{ '{:,}'.format(counts.kalshi_series) }}</b> series &middot;
       <b>{{ '{:,}'.format(counts.kalshi_candles) }}</b> candles</div>
   </a>
   <a class="card p" href="/table/poly_markets?dim=category">
     <h3>Polymarket markets</h3>
-    <p>The same idea on-chain. Grouped under events rather than series.</p>
+    <p class="help">The same idea on-chain. Grouped under events rather than series.</p>
     <div class="rows"><b>{{ '{:,}'.format(counts.poly_markets) }}</b> markets &middot;
       <b>{{ '{:,}'.format(counts.poly_events) }}</b> events &middot;
       <b>{{ '{:,}'.format(counts.poly_candles) }}</b> candles</div>
   </a>
   <a class="card" href="/visualise">
     <h3>Visualise</h3>
-    <p>Candlestick chart for any market whose candles are downloaded,
+    <p class="help">Candlestick chart for any market whose candles are downloaded,
        bucketed to a readable number of bars.</p>
   </a>
   <a class="card" href="/manage">
     <h3>Manage data</h3>
-    <p>What is downloaded, what is still active, what has expired &mdash; and
+    <p class="help">What is downloaded, what is still active, what has expired &mdash; and
        delete or refresh markets you no longer need.</p>
   </a>
   <a class="card" href="/stats">
     <h3>Coverage stats</h3>
-    <p>Both venues side by side: events, markets by sector, candles downloaded,
+    <p class="help">Both venues side by side: events, markets by sector, candles downloaded,
        and how many there would be in total.</p>
   </a>
   <a class="card" href="/status">
     <h3>Status</h3>
-    <p>Everything happening now, in one place: live ingestion, the backfill,
+    <p class="help">Everything happening now, in one place: live ingestion, the backfill,
        both venues' budgets, Polymarket's trade feed, the database and the API.</p>
   </a>
   <a class="card" href="/docs">
     <h3>Docs</h3>
-    <p>How it all works and why: the architecture, every decision, and the
+    <p class="help">How it all works and why: the architecture, every decision, and the
        API with examples.</p>
   </a>
   <a class="card" href="/table/kalshi_candles?dim=category">
     <h3>Candles</h3>
-    <p>Price history per market. Anything not downloaded yet has a
+    <p class="help">Price history per market. Anything not downloaded yet has a
        button to fetch it on demand.</p>
   </a>
 </div>
 
-<h2>The two venues</h2>
+<details class="fold" id="venues"><summary>The two venues</summary><div class="in">
 <table class="cmp">
   <tr><th></th><th>Kalshi</th><th>Polymarket</th></tr>
   <tr><td>What it is</td>
@@ -1337,7 +1447,8 @@ HOME_PAGE = """
           volume in shares, notional in USDC, and the trade count per bar.</td></tr>
 </table>
 
-<h2>Why the expiry dates never line up</h2>
+</div></details>
+<details class="fold" id="expiry"><summary>Why the expiry dates never line up</summary><div class="in">
 <p>This is the single biggest obstacle to comparing the two, so it is worth
 being blunt about it.</p>
 
@@ -1359,9 +1470,8 @@ counterparts; matching on expiry within an hour finds essentially none.</p>
   Two further wrinkles that widen the gap.
   <b>Polymarket's <code>end_date</code> is the resolution timestamp, not the
   observation date</b> &mdash; "Will Bitcoin reach $73,000 on August 20?" carries an
-  <code>end_date</code> of August 21. The loader parses the date out of the question text
-  and stores it as <code>stated_date</code>, which is what actually lines up with a
-  Kalshi market.
+  <code>end_date</code> of August 21. Title matching reads the date out of the question itself,
+  which is what actually lines up with a Kalshi market.
   And <b>the two venues settle at different times of day</b>: Kalshi's hourly
   markets close on the hour, while Polymarket's daily crypto markets resolve at a
   fixed afternoon UTC time.
@@ -1369,7 +1479,10 @@ counterparts; matching on expiry within an hour finds essentially none.</p>
 
 <p>Practically: match on <b>strike</b> for crypto, widen the expiry tolerance
 rather than expecting exact matches, and fall back to <b>close time</b> for
-everything without a strike. Both are in the nearby panel on a market's page.</p>
+everything without a strike. Both are on a market's page: title matching, and the
+odds / expiry filter.</p>
+</div></details>
+</main>
 """
 
 
@@ -1689,14 +1802,12 @@ STATUS_PAGE = """
 {{ THEME|safe }}
 <title>status</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 1150px;
-        padding: 0 1rem; color: var(--ink); background: var(--bg); line-height: 1.5; }
  header { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; }
  header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
  header .links a { font-size: 13px; margin-right: 12px; }
- .bar-nav { font-size: 13px; margin: 4px 0 14px; color: var(--muted); }
+ .bar-nav { font-size: 13px; color: var(--muted); }
  .bar-nav a, .bar-nav b { margin-right: 10px; }
- .jump { font-size: 13px; margin: -6px 0 14px; }
+ .jump { font-size: 13px; margin: 0 0 14px; }
  .jump a { margin-right: 12px; }
  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
  .tile { border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; border-left-width: 4px; }
@@ -1749,10 +1860,9 @@ STATUS_PAGE = """
  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
 </style>
 
-<header>
-  <h2><a href="/">prediction_markets</a> &middot; status</h2>
-  {{ NAV|safe }}
-</header>
+{{ topbar('status') }}
+<main class="pm-main narrow">
+<div class="pm-head"><h1>Status</h1>
 <div class="bar-nav">
   window:
   {% for w in windows %}{% if w == window %}<b>{{ w }}</b>{% else %}<a href="?window={{ w }}{% if not refresh %}&refresh=off{% endif %}">{{ w }}</a>{% endif %}{% endfor %}
@@ -1760,9 +1870,12 @@ STATUS_PAGE = """
   {% if refresh %}updating every 30 s &middot; <a href="?window={{ window }}&refresh=off">pause</a>
   {% else %}paused &middot; <a href="?window={{ window }}">resume</a>{% endif %}
   &middot; <span class="muted">as of <span id="asof">{{ now }}</span></span>
-</div>
+</div></div>
+<p class="help">The tiles are the state right now, one row per venue and one for the server. Each
+  section below opens to its charts and tables and stays as you left it. The page refreshes itself
+  every 30 seconds; &ldquo;window&rdquo; sets how far back the charts go.</p>
 <div id="live">
-<div class="jump"><a href="#klive">Kalshi live</a><a href="#backfill">Kalshi backfill</a><a href="#budget">Kalshi budget</a><a href="#poly">Polymarket history</a><a href="#check">daily check</a><a href="#discovery">Kalshi scans</a><a href="#database">database</a><a href="#api">API</a></div>
+<div class="jump"><a href="#" onclick="return pmFoldAll(true)">open all</a><a href="#" onclick="return pmFoldAll(false)">close all</a><span class="muted">|&nbsp;&nbsp;</span><a href="#klive">Kalshi live</a><a href="#backfill">Kalshi backfill</a><a href="#budget">Kalshi budget</a><a href="#poly">Polymarket history</a><a href="#check">daily check</a><a href="#discovery">Kalshi scans</a><a href="#database">database</a><a href="#api">API</a></div>
 
 <h4 class="vhead"><span class="vtag k">Kalshi</span>live candles from Kalshi's candle endpoint</h4>
 <div class="tiles k">
@@ -1805,7 +1918,7 @@ STATUS_PAGE = """
   {% endif %}
 </div>
 
-<h3 class="section" id="klive"><span class="vtag k">Kalshi</span>Live candles <small>live.py: hot markets every minute, others once they trade</small></h3>
+<details class="fold" id="klive"><summary><span class="vtag k">Kalshi</span>Live candles <small class="help">live.py: hot markets every minute, others once they trade</small></summary><div class="in">
 <div class="two">
   <div class="col">
     <h4>Candles written per minute</h4>
@@ -1819,7 +1932,8 @@ STATUS_PAGE = """
   </div>
 </div>
 
-<h3 class="section" id="backfill"><span class="vtag k">Kalshi</span>Backfill <small>backfill.py: every market's history, on leftover budget</small></h3>
+</div></details>
+<details class="fold" id="backfill"><summary><span class="vtag k">Kalshi</span>Backfill <small class="help">backfill.py: every market's history, on leftover budget</small></summary><div class="in">
 <div class="col">
   {% if bf.left is not none %}
   <div class="two" style="gap:24px;align-items:center">
@@ -1836,7 +1950,8 @@ STATUS_PAGE = """
   <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
 </div>
 
-<h3 class="section" id="budget"><span class="vtag k">Kalshi</span>Request budget <small>every program together &middot; dashed line = the limit</small></h3>
+</div></details>
+<details class="fold" id="budget"><summary><span class="vtag k">Kalshi</span>Request budget <small class="help">every program together &middot; dashed line = the limit</small></summary><div class="in">
 <div class="col">
   {{ m.budget_chart|safe }}
   <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
@@ -1844,7 +1959,8 @@ STATUS_PAGE = """
     {% if m.down %}<i style="background:var(--down)"></i>Kalshi unreachable{% endif %}</div>
 </div>
 
-<h3 class="section" id="poly"><span class="vtag p">Polymarket</span>History <small>trades.py reads each market's past trades; aggregate.py makes the candles</small></h3>
+</div></details>
+<details class="fold" id="poly"><summary><span class="vtag p">Polymarket</span>History <small class="help">trades.py reads each market's past trades; aggregate.py makes the candles</small></summary><div class="in">
 <div class="col">
   {% if p.tracked %}
   <div class="big">{{ '%.1f'|format(p.pct) }}% <span style="font-size:14px;font-weight:normal;color:var(--muted)">of Polymarket markets have their history</span></div>
@@ -1854,7 +1970,8 @@ STATUS_PAGE = """
   {% else %}<span class="muted">no Polymarket markets tracked yet: discovery adds them on its next pass</span>{% endif %}
 </div>
 
-<h3 class="section" id="check"><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Daily check <small>check.py, every day at 09:00 UTC: is yesterday's data right, complete and current?</small></h3>
+</div></details>
+<details class="fold" id="check" open><summary><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Daily check <small class="help">check.py, every day at 09:00 UTC: is yesterday's data right, complete and current?</small></summary><div class="in">
 <div class="col scroll">
   {% if checks %}
   <div class="muted" style="font-size:13px;margin-bottom:6px">last run {{ when(checks[0].run_at) }} &middot; pushed to your phone through ntfy</div>
@@ -1867,7 +1984,8 @@ STATUS_PAGE = """
   {% else %}<span class="muted">no run yet: the first is at 09:00 UTC (or run <code>python check.py --now</code>)</span>{% endif %}
 </div>
 
-<h3 class="section" id="discovery"><span class="vtag k">Kalshi</span>Discovery scans <small>discover.py lists every Kalshi market; activity.py scores each scan</small></h3>
+</div></details>
+<details class="fold" id="discovery"><summary><span class="vtag k">Kalshi</span>Discovery scans <small class="help">discover.py lists every Kalshi market; activity.py scores each scan</small></summary><div class="in">
 <div class="col scroll">
   <table>
     <tr><th>scan</th><th>started</th><th>listing took</th><th>scored</th></tr>
@@ -1878,7 +1996,8 @@ STATUS_PAGE = """
   </table>
 </div>
 
-<h3 class="section" id="database"><span class="vtag s">Server</span>Database <small>PostgreSQL with TimescaleDB</small></h3>
+</div></details>
+<details class="fold" id="database"><summary><span class="vtag s">Server</span>Database <small class="help">PostgreSQL with TimescaleDB</small></summary><div class="in">
 <div class="two">
   <div class="col">
     <h4><span class="vtag k">Kalshi</span>Candles stored <small>every 10 minutes</small></h4>
@@ -1894,7 +2013,8 @@ STATUS_PAGE = """
   </div>
 </div>
 
-<h3 class="section" id="api"><span class="vtag s">Server</span>API <small>who calls it, and how fast it answers</small></h3>
+</div></details>
+<details class="fold" id="api"><summary><span class="vtag s">Server</span>API <small class="help">who calls it, and how fast it answers</small></summary><div class="in">
 {% if missing %}
 <div class="col muted">No API requests recorded yet.</div>
 {% else %}
@@ -1978,6 +2098,7 @@ STATUS_PAGE = """
   </div>
 </details>
 {% endif %}
+</div></details>
 </div>
 {% if refresh %}
 <script>
@@ -1995,6 +2116,7 @@ STATUS_PAGE = """
                                           function (d) { return d.id; });
       open.forEach(function (id) { var d = id && next.querySelector('#' + id); if (d) d.open = true; });
       cur.replaceWith(next);
+      pmFolds();                      // sections closed by hand stay closed
       var clock = document.getElementById('asof');
       if (clock) clock.textContent = new Date().toTimeString().slice(0, 8);
     }).catch(function () {});
@@ -2002,6 +2124,7 @@ STATUS_PAGE = """
 })();
 </script>
 {% endif %}
+</main>
 """
 
 # window: (length in seconds, seconds per bar, what a bar is called)
@@ -2442,6 +2565,144 @@ def keep_fresh(stop):
         except Exception as exc:
             print(f"background refresh failed: {type(exc).__name__}: {exc}", flush=True)
         stop.wait(600)
+
+
+LOG_PAGE = """
+<!doctype html>
+{{ THEME|safe }}
+<title>log</title>
+<style>
+ .counts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+ .counts a { padding: 4px 11px; border-radius: 14px; font-size: 13px; text-decoration: none;
+             color: var(--ink); background: var(--soft); }
+ .counts a b { margin-left: 5px; color: var(--muted); font-weight: 600; }
+ .counts a.on { background: var(--link); color: #fff; } .counts a.on b { color: #fff; }
+ form.add { display: grid; grid-template-columns: 130px 1fr 150px; gap: 8px; }
+ form.add input, form.add select, form.add textarea { padding: 6px 8px; font-size: 13px; width: 100%;
+                                                      font-family: inherit; }
+ form.add textarea { grid-column: 1 / -1; height: 110px; }
+ form.add button { grid-column: 1 / -1; justify-self: start; padding: 6px 16px; font-size: 13px; }
+ h2.day { font-size: 13px; color: var(--muted); font-weight: 600; margin: 22px 0 6px;
+          padding-bottom: 4px; border-bottom: 1px solid var(--line2); }
+ .entry { display: grid; grid-template-columns: 52px 76px 1fr auto; gap: 10px; padding: 7px 0;
+          align-items: baseline; border-bottom: 1px solid var(--line2); }
+ .entry .t { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+ .entry .title { font-weight: 600; }
+ .entry .who { color: var(--faint); font-size: 12px; font-weight: normal; margin-left: 6px; }
+ .entry .body { white-space: pre-wrap; color: var(--muted); font-size: 13px; margin-top: 3px; }
+ .entry details summary { cursor: pointer; color: var(--faint); font-size: 12px; margin-top: 2px; }
+ .entry code { font-size: 12px; color: var(--faint); }
+ .kind { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 8px;
+         text-align: center; background: var(--soft); color: var(--muted); }
+ .kind.design { background: var(--accent-soft); color: var(--accent); }
+ .kind.code, .kind.commit { background: var(--ok-soft); color: var(--ok); }
+ .kind.ops { background: var(--warn-soft); color: var(--warn); }
+ .kind.incident { background: var(--bad-soft); color: var(--bad); }
+ .entry form { margin: 0; }
+ .entry form button { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 14px; }
+ .entry form button:hover { color: var(--bad); }
+ .msg { background: var(--ok-soft); border-left: 3px solid #4a4; padding: 6px 10px; margin-bottom: 10px;
+        font-size: 13px; }
+ @media (max-width: 700px) {
+   form.add { grid-template-columns: 1fr; }
+   .entry { grid-template-columns: 44px 1fr auto; }
+   .entry .kind { grid-column: 2; justify-self: start; }
+   .entry .what { grid-column: 2; }
+ }
+</style>
+{{ topbar('log') }}
+<main class="pm-main narrow">
+<div class="pm-head"><h1>Log</h1>
+  <span class="sub">what changed on the server and why &middot; {{ total }} entries{% if since %} since {{ since }}{% endif %}</span></div>
+<p class="help">Written entries are added here (or by <code>python logbook.py add</code> on the server):
+  design changes, operations, incidents and notes. Every change to the code is also listed
+  automatically from the repository's history, marked &ldquo;commit&rdquo;. Pick a kind to see only that.</p>
+{% if msg %}<div class="msg">{{ msg }}</div>{% endif %}
+<div class="counts">
+  <a href="/log" class="{{ '' if kind else 'on' }}">everything<b>{{ total }}</b></a>
+  {% for k, n in counts %}<a href="/log?kind={{ k }}" class="{{ 'on' if k == kind else '' }}">{{ k }}<b>{{ n }}</b></a>{% endfor %}
+</div>
+<details class="fold" id="add"><summary>Add an entry</summary><div class="in">
+  <form class="add" method="post" action="/log/add">
+    <select name="kind">{% for k in kinds %}<option value="{{ k }}">{{ k }}</option>{% endfor %}</select>
+    <input name="title" placeholder="what changed, in one line" required maxlength="200">
+    <input name="author" placeholder="who" value="{{ author }}" maxlength="60">
+    <textarea name="body" placeholder="why, and anything worth remembering (optional)"></textarea>
+    <button type="submit">add to the log</button>
+  </form>
+</div></details>
+{% for day, rows in days %}
+  <h2 class="day">{{ day }}</h2>
+  {% for e in rows %}
+  <div class="entry">
+    <span class="t">{{ e.time }}</span>
+    <span class="kind {{ e.kind }}">{{ e.kind }}</span>
+    <div class="what">
+      <span class="title">{{ e.title }}</span>{% if e.author %}<span class="who">{{ e.author }}</span>{% endif %}
+      {% if e.hash %}<code>{{ e.hash }}</code>{% endif %}
+      {% if e.body and e.kind == 'commit' %}<details><summary>details</summary><div class="body">{{ e.body }}</div></details>
+      {% elif e.body %}<div class="body">{{ e.body }}</div>{% endif %}
+    </div>
+    {% if e.entry_id %}<form method="post" action="/log/delete" onsubmit="return confirm('Remove this entry from the log?')">
+      <input type="hidden" name="id" value="{{ e.entry_id }}"><button type="submit" title="remove">&times;</button></form>
+    {% else %}<span></span>{% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+  <p class="sub" style="color:var(--muted)">Nothing here yet.</p>
+{% endfor %}
+</main>
+"""
+
+
+@app.route("/log")
+def log_page():
+    """The logbook: written entries and the repository's commits, newest first."""
+    kind = request.args.get("kind") or None
+    rows = []
+    for e in logbook.entries():
+        rows.append(dict(e, hash=None))
+    for c in logbook.commits():
+        rows.append({"entry_id": None, "at": c["at"], "kind": "commit", "title": c["title"],
+                     "body": c["body"], "author": c["author"], "hash": c["hash"]})
+    counts = {}
+    for e in rows:
+        counts[e["kind"]] = counts.get(e["kind"], 0) + 1
+    order = [k for k in logbook.KINDS + ("commit",) if k in counts]
+    shown = sorted((e for e in rows if not kind or e["kind"] == kind),
+                   key=lambda e: e["at"], reverse=True)
+    days = []
+    for e in shown:
+        local = e["at"].astimezone(USAGE_TZ)
+        day = f"{local:%A %d %B %Y}"
+        if not days or days[-1][0] != day:
+            days.append((day, []))
+        days[-1][1].append(dict(e, time=f"{local:%H:%M}"))
+    since = min((e["at"] for e in rows), default=None)
+    return render_template_string(
+        LOG_PAGE, days=days, kind=kind, kinds=logbook.KINDS, total=len(rows),
+        counts=[(k, counts[k]) for k in order], msg=request.args.get("msg"),
+        since=f"{since.astimezone(USAGE_TZ):%d %b %Y}" if since else None,
+        author=request.authorization.username if request.authorization else "")
+
+
+@app.route("/log/add", methods=["POST"])
+def log_add():
+    title = (request.form.get("title") or "").strip()
+    if not title:
+        return redirect("/log?msg=" + quote("an entry needs a title"))
+    logbook.add(request.form.get("kind", "note"), title, request.form.get("body"),
+                request.form.get("author"))
+    return redirect("/log?msg=" + quote("added"))
+
+
+@app.route("/log/delete", methods=["POST"])
+def log_delete():
+    try:
+        logbook.delete(int(request.form.get("id", "")))
+    except ValueError:
+        pass
+    return redirect("/log?msg=" + quote("removed"))
 
 
 @app.route("/docs")
@@ -3037,7 +3298,6 @@ VISUALISE_PAGE = """
 {{ THEME|safe }}
 <title>visualise</title>
 <style>
- body { font-family: system-ui, sans-serif; margin: 1.5rem; color: var(--ink); }
  header { display: flex; align-items: baseline; gap: 18px; }
  header h2 { margin: 0 0 10px; }
  header .links a { font-size: 13px; margin-right: 12px; }
@@ -3067,10 +3327,12 @@ VISUALISE_PAGE = """
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
 </style>
 
-<header>
-  <h2><a href="/" style="text-decoration:none;color:inherit">prediction_markets</a> &middot; visualise</h2>
-  {{ NAV|safe }}
-</header>
+{{ topbar('charts') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Charts</h1><span class="sub">candles for any market that has them</span></div>
+<p class="help">Type a Kalshi ticker or a Polymarket condition id (the box suggests the markets with the
+  most candles) and pick a bar size; &ldquo;auto&rdquo; chooses one that gives about 400 bars. Hover
+  the chart for a bar's numbers.</p>
 
 <form class="pick" method="get" action="/visualise">
   <input name="ticker" list="tickers" value="{{ ticker or '' }}"
@@ -3248,6 +3510,7 @@ VISUALISE_PAGE = """
     {% endfor %}
   </table>
 </div>
+</main>
 """
 
 
