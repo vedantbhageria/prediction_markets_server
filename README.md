@@ -39,7 +39,7 @@ imports), applies the database layout if that changed, and can write the entry
 in the viewer's log:
 
 ```bash
-.deploy "Title for the log" "What changed and why"   # PowerShell; both optional
+.\deploy "Title for the log" "What changed and why"   # PowerShell; both optional
 bash deploy.sh "Title for the log" "What changed and why"   # Git Bash
 bash deploy.sh --dry-run        # push, then only say what would restart
 ```

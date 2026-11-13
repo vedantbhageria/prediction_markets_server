@@ -111,6 +111,16 @@ def changed(old, new):
 
 
 def venues_reachable():
+    """Is Kalshi answering the programs? Judged by live's own record of the
+    newest minute it stored: a connection test from here would need a DNS
+    lookup, which this network blocks (the programs go through the proxy)."""
+    try:
+        import ratelimit
+        live = ratelimit.client().get(ratelimit.KEY + "live")
+        if live:
+            return time.time() - json.loads(live)["minute"] < 600
+    except Exception:
+        pass
     try:
         socket.create_connection(("external-api.kalshi.com", 443), timeout=8).close()
         return True
