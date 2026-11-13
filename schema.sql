@@ -505,3 +505,43 @@ CREATE TABLE IF NOT EXISTS logbook (
     body      TEXT,
     author    TEXT
 );
+
+
+-- ---------------------------------------------------------------------------
+-- The scanner (scan.py): markets asking the same question on both venues,
+-- and every price gap or set of prices that did not add up, from when it was
+-- first seen until it went (ended_at). Read-only: nothing is traded.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS scan_pairs (
+    kalshi_ticker  TEXT NOT NULL,
+    condition_id   TEXT NOT NULL,
+    relation       TEXT NOT NULL,       -- identical, complement, same_outcome
+    why            TEXT,
+    text_distance  REAL,
+    found_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (kalshi_ticker, condition_id)
+);
+
+CREATE TABLE IF NOT EXISTS scan_findings (
+    finding_id     BIGSERIAL PRIMARY KEY,
+    kind           TEXT NOT NULL,       -- cross, set_sell, set_buy, ladder
+    key            TEXT NOT NULL,
+    title          TEXT,
+    relation       TEXT,
+    legs           JSONB NOT NULL,      -- what to buy: venue, id, side, price, fee, size
+    cost           NUMERIC(12, 4),
+    payout         NUMERIC(12, 4),
+    edge           NUMERIC(12, 4),      -- payout - cost, per contract
+    edge_net       NUMERIC(12, 4),      -- after estimated fees
+    best_edge_net  NUMERIC(12, 4),
+    size           NUMERIC(20, 4),
+    closes_at      TIMESTAMPTZ,
+    note           TEXT,
+    first_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ended_at       TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS scan_findings_open_idx ON scan_findings (key) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS scan_findings_ended_idx ON scan_findings (ended_at);
