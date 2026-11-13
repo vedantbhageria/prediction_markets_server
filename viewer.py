@@ -3531,12 +3531,11 @@ SCAN_PAGE = """<!doctype html>
           font-size: 9px; font-weight: 700; color: #fff; margin-right: 4px; vertical-align: 1px; }
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
  .wrapt { overflow-x: auto; }
- tr.calc td { border-bottom: 1px solid var(--line); padding: 0 6px 6px; }
- tr.calc summary { cursor: pointer; font-size: 11px; color: var(--link); }
- tr.calc ol { margin: 6px 0; padding-left: 20px; font-size: 12px; color: var(--muted); }
- tr.calc ol b { color: var(--ink); }
- tr.calc .fine { font-size: 11px; color: var(--faint); margin: 4px 0 0; }
- table.sc tr:has(+ tr.calc) td { border-bottom: 0; }
+ .formulas h4 { margin: 10px 0 4px; font-size: 13px; }
+ .formulas table { border-collapse: collapse; font-size: 12.5px; margin-bottom: 4px; }
+ .formulas td, .formulas th { padding: 4px 10px 4px 0; vertical-align: top; text-align: left; border-bottom: 1px solid var(--line2); }
+ .formulas th { color: var(--muted); font-weight: 600; }
+ .formulas code { background: var(--soft); padding: 1px 5px; border-radius: 3px; white-space: nowrap; }
 </style>
 {{ topbar('scanner') }}
 <main class="pm-main">
@@ -3550,6 +3549,43 @@ SCAN_PAGE = """<!doctype html>
 {% for p in state.problems or [] %}<div class="warnbox">{{ p }}: the findings below are from the last check that could read it.</div>{% endfor %}
 {% if not installed %}<div class="warnbox">The scanner is not running as a service yet. On the server:
   <code>sudo bash deploy/install-services.sh --force</code></div>{% endif %}
+<details class="fold" id="formulas">
+  <summary>Formulas <small>how every number on this page is worked out</small></summary>
+  <div class="in formulas">
+    <h4>Prices and fees</h4>
+    <table>
+      <tr><td>Cost of YES</td><td><code>ask</code> &mdash; the best offer to sell YES</td></tr>
+      <tr><td>Cost of NO</td><td><code>1 &minus; bid</code> &mdash; buying NO is selling YES at the best bid</td></tr>
+      <tr><td>Middle price</td><td><code>(bid + ask) / 2</code></td></tr>
+      <tr><td>Kalshi fee</td><td><code>0.07 &times; p &times; (1 &minus; p)</code> per contract, p = price paid (estimate; Kalshi rounds up per order)</td></tr>
+      <tr><td>Polymarket fee</td><td><code>r &times; (p &times; (1 &minus; p))<sup>e</sup></code>, r and e from the market's own fee schedule; 0 where fees are off (estimate)</td></tr>
+    </table>
+    <h4>Each kind of finding</h4>
+    <table>
+      <tr><th>kind</th><th>buy</th><th>cost</th><th>pays at least</th><th>edge = pays &minus; cost</th></tr>
+      <tr><td><span class="kind k-cross">same question</span></td><td>YES on one venue, NO on the other</td>
+          <td><code>ask<sub>K</sub> + (1 &minus; bid<sub>P</sub>)</code> or <code>(1 &minus; bid<sub>K</sub>) + ask<sub>P</sub></code></td><td>1</td>
+          <td><code>bid<sub>P</sub> &minus; ask<sub>K</sub></code> or <code>bid<sub>K</sub> &minus; ask<sub>P</sub></code></td></tr>
+      <tr><td><span class="kind k-cross">same question</span> <span class="kind">opposite</span></td><td>YES on both, or NO on both</td>
+          <td><code>ask<sub>K</sub> + ask<sub>P</sub></code> or <code>(1 &minus; bid<sub>K</sub>) + (1 &minus; bid<sub>P</sub>)</code></td><td>1</td>
+          <td><code>1 &minus; ask<sub>K</sub> &minus; ask<sub>P</sub></code> or <code>bid<sub>K</sub> + bid<sub>P</sub> &minus; 1</code></td></tr>
+      <tr><td><span class="kind k-set_sell">adds to over 100%</span></td><td>NO on each of the n outcomes with a bid (only one can win)</td>
+          <td><code>&Sigma;(1 &minus; bid<sub>i</sub>) = n &minus; &Sigma;bid<sub>i</sub></code></td><td><code>n &minus; 1</code></td>
+          <td><code>&Sigma;bid<sub>i</sub> &minus; 1</code></td></tr>
+      <tr><td><span class="kind k-set_buy">adds to under 100%</span></td><td>YES on every outcome</td>
+          <td><code>&Sigma;ask<sub>i</sub></code></td><td>1 <i>only if one must happen</i></td><td><code>1 &minus; &Sigma;ask<sub>i</sub></code></td></tr>
+      <tr><td><span class="kind k-ladder">ladder</span></td><td>A implies B (A less likely): YES on B, NO on A</td>
+          <td><code>ask<sub>B</sub> + (1 &minus; bid<sub>A</sub>)</code></td><td>1</td><td><code>bid<sub>A</sub> &minus; ask<sub>B</sub></code></td></tr>
+    </table>
+    <h4>Then</h4>
+    <table>
+      <tr><td>After fees</td><td><code>edge &minus; &Sigma; fee of each purchase</code></td></tr>
+      <tr><td>Size</td><td>the fewest contracts on offer at those prices among the purchases (Kalshi says; Polymarket's listing does not, so its purchases are left out)</td></tr>
+      <tr><td>Gap between the venues</td><td><code>|mid<sub>K</sub> &minus; mid<sub>P</sub>|</code>, or <code>|mid<sub>K</sub> &minus; (1 &minus; mid<sub>P</sub>)|</code> for opposite questions; not locked in</td></tr>
+    </table>
+    <p class="neg">K = Kalshi, P = Polymarket. All per contract, at the best prices when last checked.</p>
+  </div>
+</details>
 <div class="help">
   <p><b>What this finds.</b> Sets of trades that pay a known amount whatever happens, bought for less:</p>
   <p><span class="kind k-cross">same question</span> the same question on both venues, YES on one and NO on the
@@ -3591,13 +3627,7 @@ SCAN_PAGE = """<!doctype html>
       <td class="n">{{ c(g.k_bid) }} / {{ c(g.k_ask) }}</td>
       <td><a href="/table/poly_candles?ticker={{ g.poly|urlencode }}">{{ g.p_title[:70] }}</a>{% if g.relation == 'complement' %} <span class="kind">opposite</span>{% endif %}</td>
       <td class="n">{{ c(g.p_bid) }} / {{ c(g.p_ask) }}</td>
-      <td class="n"><b>{{ '%.1f'|format(g.gap * 100) }}pt</b></td></tr>
-      <tr class="calc"><td colspan="5"><details><summary>show the working</summary><ol>
-        <li>Kalshi middle = ({{ '%.4f'|format(g.k_bid) }} + {{ '%.4f'|format(g.k_ask) }}) / 2 = {{ '%.4f'|format((g.k_bid + g.k_ask) / 2) }}</li>
-        <li>Polymarket middle = ({{ '%.4f'|format(g.p_bid) }} + {{ '%.4f'|format(g.p_ask) }}) / 2 = {{ '%.4f'|format((g.p_bid + g.p_ask) / 2) }}{% if g.relation == 'complement' %},
-          turned round because the questions are opposites: 1 - {{ '%.4f'|format((g.p_bid + g.p_ask) / 2) }} = {{ '%.4f'|format(1 - (g.p_bid + g.p_ask) / 2) }}{% endif %}</li>
-        <li>Gap = the difference = <b>{{ '%.4f'|format(g.gap) }}</b>. Not locked in: buying at the asks and selling at the bids
-          costs more than this, which is why it is not in the tables above.</li></ol></details></td></tr>{% endfor %}
+      <td class="n"><b>{{ '%.1f'|format(g.gap * 100) }}pt</b></td></tr>{% endfor %}
     </table>{% else %}<span class="neg">none yet</span>{% endif %}</div>
 </details>
 <details class="fold" id="ended">
@@ -3621,33 +3651,8 @@ SCAN_TABLE = """<div class="wrapt"><table class="sc">
   <td class="n">${{ '%.3f'|format(f.cost) }}</td><td class="n">${{ '%g'|format(f.payout) }}</td>
   <td class="n">{{ cents(f.edge) }}</td><td class="n {{ 'pos' if f.edge_net > 0 else 'neg' }}">{{ cents(f.edge_net) }}</td>
   <td class="n">{{ '{:,.0f}'.format(f.size) if f.size is not none else '&ndash;'|safe }}</td>
-  <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>
-  <tr class="calc"><td></td><td colspan="8"><details><summary>show the working</summary>
-    <ol>
-    {% for x in f.legs %}<li><b>{{ x.side|upper }} on {{ 'Kalshi' if x.venue == 'kalshi' else 'Polymarket' }}</b>
-      ({{ x.id }}): {{ x.basis or ('price ' ~ '%.4f'|format(x.price)) }}.
-      Fee: {{ x.fee_rule or 'estimate' }}{% if x.fee_rate %} = {{ x.fee_rate }} x {{ '%.4f'|format(x.price) }} x {{ '%.4f'|format(1 - x.price) }}{% endif %}
-      = {{ '%.4f'|format(x.fee) }}.{% if x.size is not none %} {{ '{:,.0f}'.format(x.size) }} contracts on offer at this price.{% endif %}</li>{% endfor %}
-    <li><b>Cost</b> = {% for x in f.legs %}{{ '%.4f'|format(x.price) }}{{ ' + ' if not loop.last }}{% endfor %} = <b>${{ '%.4f'|format(f.cost) }}</b>.</li>
-    <li><b>Pays</b> at least <b>${{ '%g'|format(f.payout) }}</b> whatever happens: {{ WHY[f.kind if f.kind != 'cross' else ('cross_c' if f.relation == 'complement' else 'cross')]|replace('{n1}', '%g'|format(f.payout))|replace('{n}', f.legs|length|string) }}</li>
-    <li><b>Edge</b> = {{ '%g'|format(f.payout) }} - {{ '%.4f'|format(f.cost) }} = <b>{{ '%.4f'|format(f.edge) }}</b> per contract.</li>
-    <li><b>Fees</b> = {% for x in f.legs %}{{ '%.4f'|format(x.fee) }}{{ ' + ' if not loop.last }}{% endfor %} = {{ '%.4f'|format(f.legs|sum(attribute='fee')) }}
-      &rarr; <b>after fees</b> = {{ '%.4f'|format(f.edge) }} - {{ '%.4f'|format(f.legs|sum(attribute='fee')) }} = <b>{{ '%.4f'|format(f.edge_net) }}</b>.</li>
-    {% if f.size is not none %}<li><b>Size</b>: the smallest number on offer across the purchases = {{ '{:,.0f}'.format(f.size) }}
-      (Polymarket's listing does not say how many are on offer, so its purchases are not counted here).</li>{% endif %}
-    </ol>
-    <p class="fine">Prices are the best on offer when last checked; buying more than the size shown moves the price.
-      Fees are estimates: Kalshi's 0.07 x p x (1 - p) per contract (rounded up per order by Kalshi), Polymarket's
-      from the fee schedule stored with each market.</p>
-  </details></td></tr>{% endfor %}
+  <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>{% endfor %}
 </table></div>"""
-SCAN_WHY = {
-    "cross": "the two venues ask the same question, so exactly one of YES (on one) and NO (on the other) comes true and pays $1.",
-    "cross_c": "the two questions are opposites, so exactly one of them comes true: the two YESes (or the two NOs) pay $1 between them.",
-    "set_sell": "only one of these {n} outcomes can win, so at least {n1} of the {n} NO contracts pay $1 each.",
-    "set_buy": "if one of these {n} outcomes must happen, exactly one YES pays $1. If none can happen too, this pays nothing then.",
-    "ladder": "whenever the less likely question comes true the likelier one does too: then YES pays $1 and NO pays nothing; otherwise NO pays $1 (and YES may pay as well).",
-}
 SCAN_KINDS = {"cross": "same question", "set_sell": "adds to over 100%",
               "set_buy": "adds to under 100%", "ladder": "ladder"}
 
