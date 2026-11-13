@@ -301,8 +301,8 @@ PAGE = """
  .tabs a small { color: var(--faint); margin-left: 3px; }
  .tabs a.on { background: var(--link); color: #fff; }
  .tabs a.on small { color: #fff; opacity: .8; }
- details.fold#sql { margin: 0 0 12px; }
- details.fold#sql > summary { font-size: 13px; padding: 7px 12px; }
+ details.fold[data-sql] { margin: 0 0 12px; }
+ details.fold[data-sql] > summary { font-size: 13px; padding: 7px 12px; }
  .err { color: var(--bad); }
  .cols { display: flex; gap: 18px; align-items: flex-start; }
  .cols.no-filters .side { display: none; }
@@ -431,7 +431,7 @@ PAGE = """
   ticker to open that market: its candles, the same question on the other venue (title matching) and
   markets with the same odds or expiry. The buttons on the right show and hide those panels.</p>
 
-<details class="fold" id="sql"{{ ' open' if sql else '' }}>
+<details class="fold" data-sql{{ ' open' if sql_open else '' }}>
   <summary>SQL query <small>read-only</small></summary>
   <div class="in">
     <form method="get" action="/query">
@@ -865,7 +865,7 @@ def render(**kwargs):
                 detail=None, near=None, matching=None, msg=None, fetchable=False, dim="",
 
                 asset_value="", ticker_value="", job=None, raw_doc=None, q="", limit=200,
-                table_more=False, table_qs="",
+                table_more=False, table_qs="", sql_open=False,
                 fetch_estimate=None)
     base.update(kwargs)
     return render_template_string(PAGE, **base)
@@ -3651,9 +3651,9 @@ def query():
     try:
         rows = run(sql)
         return render(rows=rows, cols=list(rows[0].keys()) if rows else [], sql=sql,
-                      panels=panels, table_name=name)
+                      panels=panels, table_name=name, sql_open=True)
     except Exception as exc:
-        return render(sql=sql, error=str(exc), panels=panels, table_name=name)
+        return render(sql=sql, error=str(exc), panels=panels, table_name=name, sql_open=True)
 
 
 if __name__ == "__main__":
