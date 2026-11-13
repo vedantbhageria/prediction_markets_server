@@ -8,6 +8,8 @@ VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
 """
 
 import argparse
+import csv
+import io
 import json
 import hashlib
 import hmac
@@ -15,8 +17,10 @@ import math
 import pickle
 import re
 import secrets
+import struct
 import threading
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import quote, urlencode, urlsplit
@@ -24,6 +28,7 @@ from zoneinfo import ZoneInfo
 
 from flask import (Flask, Response, jsonify, redirect, render_template_string,
                    request)
+from itsdangerous import URLSafeTimedSerializer
 from markupsafe import Markup
 
 import db
@@ -61,19 +66,84 @@ FAILURE_WINDOW, FAILURE_LIMIT = 300, 10
 _verified = {"digest": None}
 
 
-def _login_ok(auth):
-    """Is this the login? The stored hash is slow by design (about 150 ms),
-    and a page is a dozen requests: once it has matched, later requests are
-    compared with a digest of what matched, kept in memory only."""
-    if not auth or auth.username != LOGIN_USER:
+def _password_ok(user, password):
+    """Is this the login? The stored hash is slow by design (about 150 ms):
+    once it has matched, later checks are compared with a digest of what
+    matched, kept in memory only."""
+    if not user or not LOGIN_USER or user != LOGIN_USER:
         return False
-    digest = hashlib.sha256(f"{auth.username}\0{auth.password or ''}".encode()).digest()
+    digest = hashlib.sha256(f"{user}\0{password or ''}".encode()).digest()
     if _verified["digest"] is not None and hmac.compare_digest(digest, _verified["digest"]):
         return True
-    if check_password_hash(LOGIN_HASH, auth.password or ""):
+    if check_password_hash(LOGIN_HASH, password or ""):
         _verified["digest"] = digest
         return True
     return False
+
+
+def _login_ok(auth):
+    """The same, for a request that carries the login itself (curl, scripts)."""
+    return bool(auth) and _password_ok(auth.username, auth.password)
+
+
+# A browser signs in once on /login and is remembered by a signed cookie. The
+# cookie holds no password: the name, and a mark of the stored hash so that
+# changing the password signs every device out.
+SESSION_COOKIE, SESSION_DAYS = "pm_session", 30
+SECRET_FILE = paths.state("viewer.secret")
+OPEN_PATHS = {"/login", "/logout", "/manifest.webmanifest", "/favicon.ico",
+              "/icon-180.png", "/icon-192.png", "/icon-512.png"}
+
+
+@lru_cache(maxsize=None)
+def _signer():
+    try:
+        secret = SECRET_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        secret = ""
+    if len(secret) < 32:
+        secret = secrets.token_urlsafe(48)
+        SECRET_FILE.write_text(secret, encoding="utf-8")
+        try:
+            os.chmod(SECRET_FILE, 0o600)
+        except OSError:
+            pass
+    return URLSafeTimedSerializer(secret, salt="pm-viewer-session")
+
+
+def _hash_mark():
+    return hashlib.sha256((LOGIN_HASH or "").encode()).hexdigest()[:16]
+
+
+def _session_ok():
+    value = request.cookies.get(SESSION_COOKIE)
+    if not value:
+        return False
+    try:
+        user, mark = _signer().loads(value, max_age=SESSION_DAYS * 86400)
+    except Exception:
+        return False
+    return (hmac.compare_digest(str(user).encode(), LOGIN_USER.encode())
+            and hmac.compare_digest(str(mark).encode(), _hash_mark().encode()))
+
+
+def _failed_login():
+    """Behind a public link every client can look the same, so failures are
+    counted together: past the limit, every attempt waits, which makes
+    guessing the password slow without locking the owner out."""
+    now = time.time()
+    with _failures_lock:
+        _failures[:] = [t for t in _failures if now - t < FAILURE_WINDOW] + [now]
+        slow = len(_failures) > FAILURE_LIMIT
+    time.sleep(5 if slow else 1)
+
+
+def _safe_next(target):
+    """Where to go after signing in: a path on this site, nothing else."""
+    target = target or "/"
+    if not target.startswith("/") or target.startswith("//") or "\\" in target[:2]:
+        return "/"
+    return "/" if target.startswith(("/login", "/logout")) else target
 
 
 SHARE_FILE = paths.state("progress.token")
@@ -97,25 +167,144 @@ def share_token(new=False):
 
 @app.before_request
 def require_login():
-    if not (LOGIN_USER and LOGIN_HASH):
+    if not (LOGIN_USER and LOGIN_HASH) or request.path in OPEN_PATHS:
         return None
     if request.method == "GET" and request.path.startswith("/progress/") and hmac.compare_digest(
             request.path[len("/progress/"):], share_token()):
         return None
+    if _session_ok():
+        return None
     auth = request.authorization
     if _login_ok(auth):
         return None
+    challenge = {"WWW-Authenticate": 'Basic realm="prediction_markets", charset="UTF-8"'}
     if auth:
-        # Behind a public link every client can look the same, so failures are
-        # counted together: past the limit, every attempt waits, which makes
-        # guessing the password slow without locking the owner out.
-        now = time.time()
-        with _failures_lock:
-            _failures[:] = [t for t in _failures if now - t < FAILURE_WINDOW] + [now]
-            slow = len(_failures) > FAILURE_LIMIT
-        time.sleep(5 if slow else 1)
-    return Response("Login required.", 401,
-                    {"WWW-Authenticate": 'Basic realm="prediction_markets", charset="UTF-8"'})
+        _failed_login()
+        return Response("Login required.", 401, challenge)
+    # A person in a browser gets the sign-in page; a page's own background
+    # requests get a plain 401 (a challenge would make the browser pop its
+    # own password box); anything else (curl, scripts) is challenged.
+    if "Mozilla" in request.headers.get("User-Agent", ""):
+        if request.method == "GET" and "text/html" in request.headers.get("Accept", ""):
+            return redirect("/login?" + urlencode({"next": request.full_path.rstrip("?")}))
+        return Response("Signed out: open the viewer and sign in again.", 401)
+    return Response("Login required.", 401, challenge)
+
+
+LOGIN_PAGE = """<!doctype html>
+{{ THEME|safe }}
+<title>Sign in</title>
+<style>
+ .login { max-width: 340px; margin: 12vh auto 0; padding: 0 16px; }
+ .login h1 { font-size: 20px; margin: 0 0 4px; }
+ .login .sub { color: var(--muted); margin: 0 0 18px; font-size: 13px; }
+ .login label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 4px; }
+ .login input { width: 100%; padding: 10px; font-size: 16px; }
+ .login button { width: 100%; margin-top: 18px; padding: 11px; font-size: 15px; border: 0;
+                 border-radius: 6px; background: #2a6099; color: #fff; cursor: pointer; }
+ .login .err { color: var(--bad); background: var(--bad-soft); border: 1px solid var(--bad-line);
+               border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+</style>
+<main class="login">
+  <h1>prediction_markets</h1>
+  <p class="sub">Sign in once; this device is remembered for {{ days }} days.</p>
+  {% if error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label for="u">Name</label>
+    <input id="u" name="username" autocomplete="username" autocapitalize="none" autocorrect="off"
+           spellcheck="false" required autofocus>
+    <label for="p">Password</label>
+    <input id="p" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+"""
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    target = _safe_next(request.values.get("next"))
+    if not (LOGIN_USER and LOGIN_HASH) or (request.method == "GET" and _session_ok()):
+        return redirect(target)
+    error, status = None, 200
+    if request.method == "POST":
+        if _password_ok((request.form.get("username") or "").strip(), request.form.get("password")):
+            answer = redirect(target)
+            secure = request.is_secure or request.headers.get("X-Forwarded-Proto") == "https"
+            answer.set_cookie(SESSION_COOKIE, _signer().dumps([LOGIN_USER, _hash_mark()]),
+                              max_age=SESSION_DAYS * 86400, httponly=True, samesite="Lax",
+                              secure=secure)
+            return answer
+        _failed_login()
+        error, status = "That name or password is not right.", 401
+    answer = Response(render_template_string(LOGIN_PAGE, next=target, error=error,
+                                             days=SESSION_DAYS), status)
+    answer.headers["Cache-Control"] = "no-store"
+    return answer
+
+
+@app.route("/logout")
+def logout():
+    answer = redirect("/login")
+    answer.delete_cookie(SESSION_COOKIE)
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# The home-screen icon and what a phone needs to add the viewer as an app.
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def _icon_png(size):
+    """A dark tile with three candlesticks, drawn here so there is no image
+    file to ship. Full-bleed, so a phone can crop it to its own shape."""
+    bg, up, down = bytes((21, 23, 27)), bytes((92, 200, 120)), bytes((235, 104, 104))
+    # centre x, wick top, wick bottom, body top, body bottom (fractions), colour
+    candles = [(0.30, 0.44, 0.76, 0.52, 0.70, up), (0.50, 0.34, 0.66, 0.40, 0.58, down),
+               (0.70, 0.22, 0.58, 0.28, 0.48, up)]
+    rows = []
+    for y in range(size):
+        fy = (y + 0.5) / size
+        row = bytearray(bg * size)
+        for cx, wt, wb, bt, bb, colour in candles:
+            half = 0.07 if bt <= fy < bb else 0.012 if wt <= fy < wb else 0
+            if half:
+                x0, x1 = round((cx - half) * size), max(round((cx + half) * size), round((cx - half) * size) + 1)
+                row[3 * x0:3 * x1] = colour * (x1 - x0)
+        rows.append(b"\x00" + bytes(row))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+@app.route("/icon-<int:size>.png")
+def icon(size):
+    if size not in (180, 192, 512):
+        return Response("no such icon", 404)
+    return Response(_icon_png(size), mimetype="image/png",
+                    headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return icon(192)
+
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    return Response(json.dumps({
+        "name": "prediction_markets", "short_name": "Markets", "start_url": "/", "scope": "/",
+        "display": "standalone", "background_color": "#15171b", "theme_color": "#15171b",
+        "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                  {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+                  {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png",
+                   "purpose": "maskable"}]}),
+        mimetype="application/manifest+json", headers={"Cache-Control": "public, max-age=3600"})
+
 
 @app.before_request
 def same_site_only():
@@ -147,16 +336,74 @@ NAV_LINKS = [("overview", "Overview", "/"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
 
 
+WATCH_FILE = paths.state("watch.json")     # written by check.py's watchdog
+
+
+def _health():
+    """(level, label, what) for the dot in the top bar: bad while the
+    watchdog has a problem open, warn when the last daily check did not pass
+    cleanly or the watchdog itself has gone quiet, ok otherwise."""
+    def compute():
+        notes, level = [], "ok"
+        try:
+            age = time.time() - WATCH_FILE.stat().st_mtime
+            active = json.loads(WATCH_FILE.read_text()).get("active") or {}
+        except (OSError, ValueError):
+            age, active = None, {}
+        for name, entry in active.items():
+            notes.append((entry or {}).get("what") or name.replace("_", " "))
+        if active:
+            level = "bad"
+        elif age is None:
+            level = "unknown"
+            notes.append("the watchdog has not written its record yet")
+        if age is not None and age > 900:
+            notes.append(f"the watchdog last ran {int(age // 60)} min ago")
+            level = level if level == "bad" else "warn"
+        bad = [c for c in _checks() if c["status"] != "ok"]
+        if bad:
+            notes.append("daily check: " + ", ".join(f"{c['name']} {c['status']}" for c in bad[:6]))
+            level = level if level == "bad" else "warn"
+        label = {"bad": f"{len(active)} problem{'s' if len(active) != 1 else ''}",
+                 "warn": "check"}.get(level, "")
+        return level, label, "; ".join(notes) or "Everything is running."
+    try:
+        return _cached(("health",), 30, compute)
+    except Exception:
+        return "unknown", "", "The state could not be read."
+
+
+_ICON = ('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+         ' stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">')
+SEARCH_ICON = _ICON + '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>'
+OUT_ICON = (_ICON + '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/>'
+            '<path d="M21 12H9"/></svg>')
+
+
 def topbar(active=""):
     links = "".join(f'<a href="{href}"{" class=on" if key == active else ""}>{label}</a>'
                     for key, label, href in NAV_LINKS)
+    level, label, what = _health()
+    dot = Markup('<a class="pm-dot {}" href="/status" title="{}" aria-label="Server state: {}">'
+                 '<i></i><span>{}</span></a>').format(level, what + " Click for the status page.",
+                                                      what, label)
+    # The charts page has this box already (its own, with the bar size).
+    search = "" if active == "charts" else (
+        '<form class="pm-search" action="/visualise" method="get" role="search">'
+        '<input name="ticker" id="pm-q" type="search" placeholder="Search markets   /"'
+        ' autocomplete="off" aria-label="Search markets by title, ticker or condition id">'
+        '<span class="pm-sugg" id="pm-sugg"></span></form>')
+    out = (f'<a href="/logout" title="sign out" aria-label="Sign out">{OUT_ICON}</a>'
+           if LOGIN_USER and LOGIN_HASH else "")
     return Markup(
         '<div class="pm-top"><a class="pm-brand" href="/">prediction_markets</a>'
-        f'<nav class="pm-nav">{links}</nav><span class="pm-tools">'
+        f'{dot}<nav class="pm-nav">{links}</nav>{search}<span class="pm-tools">'
+        '<button type="button" class="pm-searchbtn" onclick="pmSearch()" title="search markets"'
+        f' aria-label="Search markets">{SEARCH_ICON}</button>'
         '<button type="button" class="pm-helpbtn" onclick="pmHelp()"'
         ' title="show or hide the explanations on this page">?</button>'
         '<button type="button" onclick="pmTheme()" title="light or dark">&#9680;</button>'
-        '</span></div>')
+        f'{out}</span></div>')
 
 
 app.jinja_env.globals["topbar"] = topbar
@@ -166,6 +413,14 @@ app.jinja_env.globals["topbar"] = topbar
 # system unless the theme button picked one.
 app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Markets">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#15171b" media="(prefers-color-scheme: dark)">
 <style>
  :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
          --soft:#f4f4f4; --soft2:#fafafa; --link:#0645ad; --accent:#2a6099;
@@ -202,10 +457,38 @@ app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-
  .pm-nav a:hover { background: var(--soft); color: var(--ink); }
  .pm-nav a.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
  .pm-tools { display: flex; gap: 6px; flex: none; }
- .pm-tools button { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line);
-                    background: var(--bg); color: var(--muted); cursor: pointer; font-size: 14px;
-                    padding: 0; line-height: 1; }
- .pm-tools button:hover { color: var(--ink); border-color: var(--muted); }
+ .pm-tools button, .pm-tools a { width: 30px; height: 30px; border-radius: 50%;
+                    border: 1px solid var(--line); background: var(--bg); color: var(--muted);
+                    cursor: pointer; font-size: 14px; padding: 0; line-height: 1;
+                    display: inline-flex; align-items: center; justify-content: center;
+                    text-decoration: none; }
+ .pm-tools button:hover, .pm-tools a:hover { color: var(--ink); border-color: var(--muted); }
+ .pm-tools .pm-searchbtn { display: none; }
+ .pm-dot { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 4px 6px;
+           border-radius: 6px; text-decoration: none; font-size: 12px; color: var(--muted); }
+ .pm-dot:hover { background: var(--soft); }
+ .pm-dot i { display: block; width: 9px; height: 9px; border-radius: 50%; background: var(--faint); }
+ .pm-dot.ok i { background: #3a9a5b; }
+ .pm-dot.warn i { background: #d9a400; }
+ .pm-dot.bad i { background: #d64545; box-shadow: 0 0 0 3px var(--bad-soft); }
+ .pm-dot.bad span { color: var(--bad); font-weight: 600; }
+ .pm-dot span:empty { display: none; }
+ .pm-search { position: relative; flex: none; margin: 0; }
+ .pm-search input { width: 190px; height: 30px; padding: 0 12px; border-radius: 15px;
+                    font-size: 13px; transition: width .15s; }
+ .pm-search input:focus { width: 280px; outline: 2px solid var(--accent-line); }
+ .pm-sugg { display: none; position: absolute; right: 0; top: 37px; width: min(480px, 94vw);
+            max-height: 65vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--line);
+            border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.18); z-index: 60; }
+ .pm-sugg a { display: block; padding: 7px 10px; color: var(--ink); text-decoration: none;
+              font-size: 13px; border-bottom: 1px solid var(--line2); }
+ .pm-sugg a:hover, .pm-sugg a.on { background: var(--accent-soft); }
+ .pm-sugg small { display: block; color: var(--faint); font-size: 11.5px; overflow: hidden;
+                  text-overflow: ellipsis; white-space: nowrap; }
+ .pm-sugg .none { display: block; padding: 8px 10px; color: var(--faint); font-size: 13px; }
+ .pm-sugg b { display: inline-block; min-width: 16px; margin-right: 6px; padding: 0 3px;
+              font-size: 10.5px; text-align: center; border-radius: 3px; background: var(--soft);
+              color: var(--muted); }
  html[data-help="on"] .pm-helpbtn { background: var(--accent); color: #fff; border-color: var(--accent); }
  .pm-main { padding: 16px 20px 60px; }
  .pm-main.narrow { max-width: 1150px; margin: 0 auto; }
@@ -229,9 +512,18 @@ app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-
  details.fold > summary small { font-weight: normal; color: var(--faint); font-size: 12.5px;
                                 margin-left: 6px; }
  details.fold > .in { padding: 12px 14px 14px; }
+ @media (max-width: 1000px) {
+   .pm-search { display: none; position: absolute; left: 0; right: 0; top: 48px; padding: 8px 10px;
+                background: var(--bg); border-bottom: 1px solid var(--line); }
+   .pm-top.searching .pm-search { display: block; }
+   .pm-search input, .pm-search input:focus { width: 100%; height: 38px; font-size: 16px; }
+   .pm-sugg { left: 10px; right: 10px; top: 52px; width: auto; }
+   .pm-tools .pm-searchbtn { display: inline-flex; }
+ }
  @media (max-width: 700px) {
    .pm-top { padding: 0 10px; gap: 8px; }
    .pm-main { padding: 12px 10px 50px; }
+   .pm-dot span { display: none; }
  }
 </style>
 <script>
@@ -271,6 +563,69 @@ document.addEventListener('DOMContentLoaded', function () { pmFolds(); pmOpenHas
 document.addEventListener('click', function (e) {
   var a = e.target.closest && e.target.closest('a[href^="#"]');
   if (a) pmOpenHash(a.getAttribute('href'));
+});
+// The search box in the top bar: words from a title, a ticker or a condition
+// id, with suggestions as you type. "/" jumps to it from anywhere.
+function pmSearch(open) {
+  var bar = document.querySelector('.pm-top'), box = document.getElementById('pm-q') ||
+      document.getElementById('find');
+  if (!bar || !box) return;
+  var on = open === true || !bar.classList.contains('searching');
+  bar.classList.toggle('searching', on);
+  if (on) { box.focus(); box.select(); }
+}
+document.addEventListener('keydown', function (e) {
+  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+  var t = e.target, tag = t && t.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+  if (!document.getElementById('pm-q') && !document.getElementById('find')) return;
+  e.preventDefault();
+  pmSearch(true);
+});
+document.addEventListener('DOMContentLoaded', function () {
+  var box = document.getElementById('pm-q'), list = document.getElementById('pm-sugg');
+  if (!box || !list) return;
+  var timer = null, ctrl = null, at = -1;
+  function esc(t) { return (t || '').replace(/[&<>"]/g, function (c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function hide() { list.style.display = 'none'; at = -1; }
+  function items() { return list.querySelectorAll('a'); }
+  function mark(i) {
+    var a = items(); if (!a.length) return;
+    at = (i + a.length) % a.length;
+    a.forEach(function (x, k) { x.classList.toggle('on', k === at); });
+    a[at].scrollIntoView({block: 'nearest'});
+  }
+  function ask() {
+    var q = box.value.trim();
+    if (q.length < 2) { hide(); return; }
+    if (ctrl) ctrl.abort();
+    ctrl = new AbortController();
+    fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal})
+      .then(function (r) { return r.json(); })
+      .then(function (rows) {
+        at = -1;
+        if (!rows.length) list.innerHTML = '<span class="none">nothing matches</span>';
+        else list.innerHTML = rows.map(function (m) {
+          var href = m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) : m.page;
+          return '<a href="' + href + '"><b>' + (m.venue === 'poly' ? 'P' : 'K') + '</b>' + esc(m.title) +
+            (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) + ' &middot; ' +
+            (m.n ? m.n.toLocaleString() + ' candles' : 'no candles yet') + '</small></a>';
+        }).join('');
+        list.style.display = 'block';
+      }).catch(function () {});
+  }
+  box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
+  box.addEventListener('focus', function () {
+    if (list.innerHTML && box.value.trim().length >= 2) list.style.display = 'block'; });
+  box.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); mark(at + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); mark(at - 1); }
+    else if (e.key === 'Enter' && at >= 0 && items()[at]) { e.preventDefault(); location.href = items()[at].href; }
+    else if (e.key === 'Escape') { hide(); box.blur(); }
+  });
+  document.addEventListener('click', function (e) {
+    if (!e.target.closest('.pm-search') && !e.target.closest('.pm-searchbtn')) hide(); });
 });
 function pmTheme() {
   var root = document.documentElement, now = root.getAttribute('data-theme') ||
@@ -594,7 +949,11 @@ PAGE = """
         {% endfor %}
         <option value="all" {{ 'selected' if limit is none else '' }}>show all</option>
       </select>
+      <a class="csv" href="/csv/{{ table_name }}?{{ {'dim': dim or '', 'asset': asset_value or '', 'ticker': ticker_value or '', 'q': q or ''}|urlencode }}"
+         title="every row that matches, not only the ones shown (up to 200,000), without the raw column">download CSV</a>
     </form>
+  {% elif sql_open and rows %}
+    <p><a class="csv" href="/query?{{ {'sql': sql, 'format': 'csv'}|urlencode }}">download these rows as CSV</a></p>
   {% endif %}
   {% if rows %}
     <p><span id="rowcount">{{ '{:,}'.format(rows|length) }}</span> rows{% if selection %} &mdash; <b>{{ selection }}</b>{% endif %}{% if q %} matching &ldquo;{{ q }}&rdquo;{% endif %}</p>
@@ -927,7 +1286,7 @@ _COUNTS = {"at": 0.0, "rows": None}
 # still to do (tracking, scans, observations, Polymarket's feed and the minutes
 # waiting for their candle), the search's records and vectors, the daily
 # check, and leftovers of retired features.
-HIDDEN_TABLES = ("logbook", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
+HIDDEN_TABLES = ("logbook", "schema_applied", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
                  "poly_tracking", "poly_feed", "poly_dirty", "propositions", "templates",
                  "template_vectors", "checks", "kalshi_perp_markets", "kalshi_perp_candles")
 
@@ -2528,7 +2887,7 @@ def status_page():
     if window not in USAGE_WINDOWS:
         window = "24h"
     # Every open tab asks again each 30 seconds: they share one answer.
-    page = _cached(("status", window), 20, lambda: _status_numbers(window))
+    page = _cached(("status", window), 20, lambda: _status_numbers(window), stale=True)
     return render_template_string(STATUS_PAGE, **page,
                                   refresh=request.args.get("refresh") != "off")
 
@@ -2646,13 +3005,16 @@ _working = {}               # key -> Event, while a thread works the value out
 KEPT = (("stats",), ("manage summary",), ("plottable",))
 
 
-def _cached(key, ttl, compute):
+def _cached(key, ttl, compute, stale=False):
     """compute(), remembered for `ttl` seconds.
 
     Only one thread works a value out at a time: a request that arrives while
     another is already at it gets the last value straight away (or, when
     there is none yet, waits for that one). So ten open tabs cost one query,
-    not ten, and a slow number is never counted twice at once."""
+    not ten, and a slow number is never counted twice at once.
+
+    With `stale`, a value past its time is still returned at once and worked
+    out again in the background: the page never waits, the next view is new."""
     now = time.monotonic()
     with _cache_lock:
         hit = _cache.get(key)
@@ -2668,6 +3030,13 @@ def _cached(key, ttl, compute):
         with _cache_lock:
             hit = _cache.get(key)
         return hit[1] if hit else compute()
+    if stale and hit:
+        threading.Thread(target=_work_out, args=(key, compute, mine), daemon=True).start()
+        return hit[1]
+    return _work_out(key, compute, mine)
+
+
+def _work_out(key, compute, mine):
     try:
         value = compute()
         with _cache_lock:
@@ -2677,6 +3046,18 @@ def _cached(key, ttl, compute):
         with _cache_lock:
             _working.pop(key, None)
         mine.set()
+
+
+def keep_status(stop):
+    """The status page's numbers take seconds to work out: done here every
+    two minutes, so the page opens at once with numbers at most that old and
+    brings itself up to date behind the first view."""
+    while not stop.is_set():
+        try:
+            _cached(("status", "24h"), 100, lambda: _status_numbers("24h"))
+        except Exception as exc:
+            print(f"status refresh failed: {type(exc).__name__}: {exc}", flush=True)
+        stop.wait(120)
 
 
 CACHE_FILE = paths.state("viewer_cache.pkl")
@@ -3525,6 +3906,77 @@ def table_rows():
                     "count": len(rows), "page": page})
 
 
+CSV_ROWS = 200_000          # the most one download holds
+
+
+def _csv_lines(cols, batches):
+    """CSV text, a batch of rows at a time. Starts with a byte-order mark so
+    Excel reads titles with accents correctly."""
+    def cell(v):
+        if v is None:
+            return ""
+        if isinstance(v, datetime):
+            return v.isoformat()
+        if isinstance(v, (dict, list)):
+            return json.dumps(v, default=str)
+        return v
+    first = True
+    for rows in batches:
+        out = io.StringIO()
+        w = csv.writer(out)
+        if first:
+            out.write("\ufeff")
+            w.writerow(cols)
+            first = False
+        for r in rows:
+            w.writerow([cell(v) for v in r])
+        yield out.getvalue()
+    if first:
+        yield "\ufeff" + ",".join(cols) + "\r\n"
+
+
+def _csv_response(lines, name):
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_")[:80] or "rows"
+    return Response(lines, mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}-{stamp}.csv"',
+                             "Cache-Control": "no-store"})
+
+
+@app.route("/csv/<name>")
+def table_csv(name):
+    """A table view as a CSV file: the same filters as the page, every
+    matching row (to CSV_ROWS), read from the database as it is sent."""
+    if name not in [t for t, _ in table_list()]:
+        return Response("no such table", 404)
+    dims = DIMENSIONS.get(name, [])
+    dim = request.args.get("dim") or (dims[0] if dims else "")
+    asset, ticker = request.args.get("asset") or None, request.args.get("ticker") or None
+    q = (request.args.get("q") or "").strip()
+    where, params, order = _table_query(name, asset, ticker, dim, q)
+    cols = [c for c in _columns(name) if c != "raw"]
+    sql = (f'SELECT {", ".join(chr(34) + c + chr(34) for c in cols)} FROM "{name}"'
+           f"{where}{order} LIMIT {CSV_ROWS}")
+
+    def batches():
+        with connection() as conn:
+            try:
+                with conn.cursor() as setup:
+                    setup.execute("SET LOCAL statement_timeout = 300000")
+                with conn.cursor(name="pm_csv") as cur:
+                    cur.execute(sql, params or None)
+                    while True:
+                        rows = cur.fetchmany(5000)
+                        if not rows:
+                            break
+                        yield rows
+            except GeneratorExit:       # the download was abandoned part-way
+                conn.rollback()
+                raise
+    return _csv_response(_csv_lines(cols, batches()),
+                         "-".join(x for x in (name, ticker or asset, q) if x))
+
+
 @app.route("/table/<name>")
 def table(name):
     if name not in [t for t, _ in table_list()]:
@@ -4126,6 +4578,9 @@ def query():
 
     try:
         rows = run(sql)
+        if request.args.get("format") == "csv":
+            cols = list(rows[0].keys()) if rows else []
+            return _csv_response(_csv_lines(cols, [[list(r.values()) for r in rows]]), "query")
         return render(rows=rows, cols=list(rows[0].keys()) if rows else [], sql=sql,
                       panels=panels, table_name=name, sql_open=True)
     except Exception as exc:
@@ -4146,6 +4601,8 @@ if __name__ == "__main__":
                      name="monitor").start()
     threading.Thread(target=keep_fresh, args=(threading.Event(),), daemon=True,
                      name="refresh").start()
+    threading.Thread(target=keep_status, args=(threading.Event(),), daemon=True,
+                     name="status").start()
 
     print(f"http://127.0.0.1:{args.port}")
     try:

@@ -33,6 +33,20 @@ tail -f ~/logs/live.log                     # each writes ~/logs/<program>.log
 sudo systemctl restart prediction-markets-api
 ```
 
+To deploy from the laptop, commit and then run one command. It pushes to the
+server, restarts only the programs whose files changed (worked out from their
+imports), applies the database layout if that changed, and can write the entry
+in the viewer's log:
+
+```bash
+bash deploy.sh "Title for the log" "What changed and why"   # both optional
+bash deploy.sh --dry-run        # push, then only say what would restart
+```
+
+The database layout (`schema.sql`, `timescale.sql`, `vector.sql`) is applied
+once per change, by whichever runs first: the deploy or a starting program.
+A program starting on an unchanged layout does not touch it.
+
 **Don't restart them while the network refuses new connections** (Kalshi
 unreachable in the logs): each keeps working on the connections it already has,
 and a restart closes them until the network comes back. The install script

@@ -4,8 +4,11 @@ Every candle is one minute, stamped with the start of that minute, and only
 minutes with a trade are stored.
 """
 
+import hashlib
+import time
 from datetime import datetime, timedelta, timezone
 
+from psycopg2 import errors
 from psycopg2.extras import execute_values
 
 import db
@@ -23,6 +26,8 @@ UNLIMITED_DECOMPRESSION = "SET LOCAL timescaledb.max_tuples_decompressed_per_dml
 LOCK_TRACKING = ("SELECT 1 FROM kalshi_tracking WHERE ticker = ANY(%s)"
                  " ORDER BY ticker FOR UPDATE")
 SCHEMA_LOCK = 72405210          # pg_advisory_lock key: one schema check at a time
+SCHEMA_TRIES = 5
+SCHEMA_WAIT = "20s"             # the longest a layout change waits for a table
 
 # Per venue: where candles live, what they key on, and which table owns the key.
 VENUES = {
@@ -56,19 +61,63 @@ def _statements(sql):
     return out
 
 
+def _schema_mark():
+    """What the layout files say now (and which extensions they apply to)."""
+    h = hashlib.sha256()
+    for path in (paths.SCHEMA, VECTOR_SQL, TIMESCALE_SQL):
+        h.update(path.read_bytes())
+    h.update(f"{has_vector()}{has_timescale()}".encode())
+    return h.hexdigest()
+
+
+def _schema_applied():
+    """The mark of the layout this database last had applied, or None."""
+    if not db.query("SELECT to_regclass('schema_applied') AS t")[0]["t"]:
+        return None
+    rows = db.query("SELECT mark FROM schema_applied")
+    return rows[0]["mark"] if rows else None
+
+
 def ensure_schema():
     """Tables, then the TimescaleDB layer if the extension is installed.
 
-    The Timescale part runs statement by statement outside a transaction. Programs
-    starting together (the API's worker processes) take turns.
+    The layout files are applied only when they have changed since they were
+    last applied here (schema_applied remembers), so a program starting does
+    not touch the layout at all: applying it takes exclusive locks, and doing
+    that on every start deadlocked with programs that were writing. When they
+    have changed, programs starting together take turns, the change gives up
+    on a table it cannot have within SCHEMA_WAIT rather than queueing every
+    reader behind it, and is tried again.
     """
+    mark = _schema_mark()
+    if _schema_applied() == mark:
+        return has_timescale()
     pool = db.get_pool()
     holder = pool.getconn()
     holder.autocommit = True
     try:
         with holder.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK,))
-        return _ensure_schema()
+        if _schema_applied() == mark:       # another program applied it while this one waited
+            return has_timescale()
+        for attempt in range(1, SCHEMA_TRIES + 1):
+            try:
+                done = _ensure_schema()
+                break
+            except (errors.DeadlockDetected, errors.LockNotAvailable) as exc:
+                if attempt == SCHEMA_TRIES:
+                    raise
+                print(f"layout change could not get a table ({type(exc).__name__});"
+                      f" trying again in {5 * attempt}s", flush=True)
+                time.sleep(5 * attempt)
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS schema_applied (only_row boolean PRIMARY KEY"
+                            " DEFAULT true CHECK (only_row), mark text NOT NULL,"
+                            " at timestamptz NOT NULL DEFAULT now())")
+                cur.execute("INSERT INTO schema_applied (mark) VALUES (%s) ON CONFLICT (only_row)"
+                            " DO UPDATE SET mark = EXCLUDED.mark, at = now()", (mark,))
+        return done
     finally:
         try:
             with holder.cursor() as cur:
@@ -86,10 +135,12 @@ def has_vector():
 def _ensure_schema():
     with connection() as conn:
         with conn.cursor() as cur:
+            cur.execute(f"SET LOCAL lock_timeout = '{SCHEMA_WAIT}'")
             cur.execute(paths.SCHEMA.read_text(encoding="utf-8"))
     if has_vector():
         with connection() as conn:
             with conn.cursor() as cur:
+                cur.execute(f"SET LOCAL lock_timeout = '{SCHEMA_WAIT}'")
                 cur.execute(VECTOR_SQL.read_text(encoding="utf-8"))
     if not has_timescale():
         return False
@@ -99,9 +150,12 @@ def _ensure_schema():
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
-            for statement in _statements(TIMESCALE_SQL.read_text(encoding="utf-8")):
-                cur.execute(statement)
-
+            cur.execute(f"SET lock_timeout = '{SCHEMA_WAIT}'")
+            try:
+                for statement in _statements(TIMESCALE_SQL.read_text(encoding="utf-8")):
+                    cur.execute(statement)
+            finally:
+                cur.execute("RESET lock_timeout")
     finally:
         conn.autocommit = False
         pool.putconn(conn)
