@@ -387,13 +387,41 @@ def poly_events(closed=False, end_date_min=None, cursor=None):
         params["after_cursor"] = cursor
 
 
+def _keyset_markets(params):
+    """Every market the keyset listing gives for these filters, following its
+    cursor. It answers {"markets": [...], "next_cursor": ...} like the events
+    listing; a bare list is accepted too."""
+    params, out, seen = dict(params), [], set()
+    while True:
+        data = call("GET", GAMMA + "/markets/keyset", params=params, timeout=60, attempts=6)
+        if isinstance(data, list):
+            return out + data
+        out += (data or {}).get("markets") or []
+        cursor = (data or {}).get("next_cursor") or None
+        if not cursor or cursor in seen:
+            return out
+        seen.add(cursor)
+        params["after_cursor"] = cursor
+
+
 def poly_markets(condition_ids):
-    """Current payloads by condition id, for markets that left the open list."""
+    """Current payloads by condition id (open or closed): the scanner's fresh
+    prices, and markets that left the open list.
+
+    Read from the keyset listing (/markets/keyset): Polymarket retired the
+    offset listing (/markets) with a Sunset date of 1 May 2026. Whether the
+    keyset listing includes closed markets unasked is not relied on: any id
+    missing from the first answer is asked for again as closed."""
     out = []
     for batch in _chunks(list(condition_ids), GAMMA_BATCH):
-        out += call("GET", GAMMA + "/markets",
-                    params={"condition_ids": batch, "limit": len(batch)},
-                    timeout=60, attempts=6) or []
+        got = _keyset_markets({"condition_ids": batch, "limit": len(batch)})
+        found = {m.get("conditionId") for m in got}
+        missing = [c for c in batch if c not in found]
+        if missing:
+            got += [m for m in _keyset_markets({"condition_ids": missing, "limit": len(missing),
+                                                "closed": "true"})
+                    if m.get("conditionId") not in found]
+        out += got
     return out
 
 

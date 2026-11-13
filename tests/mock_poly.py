@@ -5,7 +5,7 @@
 One server answers for both of Polymarket's hosts we use -- point
 POLY_GAMMA_URL and POLY_DATA_URL at it:
 
-    gamma   /events/keyset, /markets          the listing, with volumes
+    gamma   /events/keyset, /markets/keyset   the listing, with volumes
     data    /v2/trades                        the feed, or one market's trades
             (/trades, v1, answers 410 as the real one does since 2 Nov 2026)
 
@@ -294,10 +294,17 @@ class Handler(BaseHTTPRequestHandler):
                                 "markets": events[e]} for e in page]}
             body["next_cursor"] = str(page[-1]) if len(page) == int(q.get("limit", 100)) else None
             return self.send(200, body)
-        if path == "/markets":
+        if path == "/markets/keyset":
+            # Like the events listing: open markets unless closed=true is asked
+            # for, so the code's second ask for closed ones is exercised.
             ids = parse_qs(url.query).get("condition_ids", [])
-            return self.send(200, [row for cid in ids if cid in u.by_cid
-                                   for row in [u.listing(u.by_cid[cid], now)] if row])
+            closed = q.get("closed") == "true"
+            return self.send(200, {"markets": [row for cid in ids if cid in u.by_cid
+                                               and u.by_cid[cid]["closed"] == closed
+                                               for row in [u.listing(u.by_cid[cid], now)] if row],
+                                   "next_cursor": None})
+        if path == "/markets":
+            return self.send(410, {"error": "retired: use /markets/keyset"})
         return self.send(404, {"error": "not found"})
 
 

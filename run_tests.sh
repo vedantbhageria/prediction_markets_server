@@ -8,7 +8,7 @@
 #
 # Exit status 0 only if every test run passed.
 cd "$(dirname "$0")" || exit 1
-QUICK="activity similar monitor panels ratelimit access scan api"
+QUICK="activity similar monitor panels ratelimit access scan keyset api"
 SLOW="live poly stress"
 case "${1:-}" in
     "")     TESTS="$QUICK" ;;
