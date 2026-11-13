@@ -190,7 +190,7 @@ def run_pass(stop, state, prune=True):
 
     if prune and settings.MARKET_RETENTION_DAYS > 0 and not stop.is_set():
         try:
-            dropped = store.prune(settings.MARKET_RETENTION_DAYS)
+            dropped = store.prune(settings.MARKET_RETENTION_DAYS, stop)
             log.info("pruned %s", ", ".join(f"{n:,} {k}" for k, n in dropped.items())
                      if dropped else "nothing")
         except Exception as exc:

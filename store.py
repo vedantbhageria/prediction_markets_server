@@ -252,7 +252,7 @@ def _has_table(cur, name):
 PRUNE_BATCH = 500           # markets deleted per transaction
 
 
-def _prune_markets(cutoff, counts):
+def _prune_markets(cutoff, counts, stop=None):
     """Markets closed before `cutoff`, with their candles (and Polymarket's
     trades), a batch at a time: each batch is its own short transaction.
 
@@ -277,7 +277,7 @@ def _prune_markets(cutoff, counts):
           ("poly markets", "DELETE FROM poly_markets WHERE condition_id = ANY(%s)")]),
     ]
     for pick, lock, deletes in venues:
-        while True:
+        while stop is None or not stop.is_set():      # a stop is taken between batches
             with connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(pick, (cutoff, PRUNE_BATCH))
@@ -293,14 +293,16 @@ def _prune_markets(cutoff, counts):
                         counts[label] = counts.get(label, 0) + cur.rowcount
 
 
-def prune(days):
+def prune(days, stop=None):
     """Drop everything that closed more than `days` ago, candles included.
     Returns {what: rows deleted}. Every step commits by itself."""
     if days <= 0:
         return {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     counts = {}
-    _prune_markets(cutoff, counts)
+    _prune_markets(cutoff, counts, stop)
+    if stop is not None and stop.is_set():
+        return {k: v for k, v in counts.items() if v}   # the rest on the next pass
     steps = [
         ("kalshi events", "DELETE FROM kalshi_events e WHERE NOT EXISTS"
                           " (SELECT 1 FROM kalshi_markets m WHERE m.event_ticker = e.event_ticker)", False),

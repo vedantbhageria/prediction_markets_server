@@ -146,7 +146,11 @@ def restart(name):
             time.sleep(8)           # a program that cannot start fails within seconds
             return (sh("systemctl", "show", unit(name), "-p", "MainPID", "--value") == new
                     and sh("systemctl", "is-active", unit(name)) == "active")
-    return False
+    try:
+        os.kill(int(old), 0)
+        return "busy"           # still finishing what it was doing; it restarts when done
+    except OSError:
+        return False
 
 
 def text(value):
@@ -212,7 +216,7 @@ def main():
         print("Kalshi is unreachable from the server right now: not restarting "
               + ", ".join(sorted(held)) + " (run the deploy again later, or with --force)")
 
-    restarted, failed = [], []
+    restarted, failed, busy = [], [], []
     for name in PROGRAMS:
         if name not in plan:
             state[name] = head
@@ -222,6 +226,13 @@ def main():
             print(f"  {name:<10} HELD (needs: {', '.join(plan[name]) or 'asked for'})")
         else:
             ok = restart(name)
+            if ok == "busy":
+                busy.append(name)
+                state[name] = head      # it starts on this code once it has stopped
+                print(f"  {name:<10} still finishing its current work: it restarts on the new"
+                      " code by itself when done (nothing to do)")
+                STATE.write_text(json.dumps(state, indent=1))
+                continue
             (restarted if ok else failed).append(name)
             if ok:
                 state[name] = head
@@ -237,6 +248,8 @@ def main():
         note = "Restarted: " + (", ".join(restarted) or "nothing") + "."
         if held:
             note += " Held until Kalshi is reachable: " + ", ".join(sorted(held)) + "."
+        if busy:
+            note += " Restarting once they finish their current work: " + ", ".join(busy) + "."
         if failed:
             note += " Did not come back: " + ", ".join(failed) + "."
         body = text(args.body_b64)
@@ -246,7 +259,8 @@ def main():
         STATE.write_text(json.dumps(state, indent=1))
         print("log entry added")
 
-    print(f"restarted {len(restarted)}, held {len(held)}, failed {len(failed)}")
+    print(f"restarted {len(restarted)}, finishing first {len(busy)}, held {len(held)},"
+          f" failed {len(failed)}")
     print("DEPLOY-DONE" + (" (with failures)" if failed else ""))
     sys.exit(1 if failed else 0)
 
