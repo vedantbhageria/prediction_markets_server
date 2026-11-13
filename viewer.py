@@ -3514,6 +3514,12 @@ SCAN_PAGE = """<!doctype html>
           font-size: 9px; font-weight: 700; color: #fff; margin-right: 4px; vertical-align: 1px; }
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
  .wrapt { overflow-x: auto; }
+ tr.calc td { border-bottom: 1px solid var(--line); padding: 0 6px 6px; }
+ tr.calc summary { cursor: pointer; font-size: 11px; color: var(--link); }
+ tr.calc ol { margin: 6px 0; padding-left: 20px; font-size: 12px; color: var(--muted); }
+ tr.calc ol b { color: var(--ink); }
+ tr.calc .fine { font-size: 11px; color: var(--faint); margin: 4px 0 0; }
+ table.sc tr:has(+ tr.calc) td { border-bottom: 0; }
 </style>
 {{ topbar('scanner') }}
 <main class="pm-main">
@@ -3561,7 +3567,13 @@ SCAN_PAGE = """<!doctype html>
       <td class="n">{{ c(g.k_bid) }} / {{ c(g.k_ask) }}</td>
       <td><a href="/table/poly_candles?ticker={{ g.poly|urlencode }}">{{ g.p_title[:70] }}</a>{% if g.relation == 'complement' %} <span class="kind">opposite</span>{% endif %}</td>
       <td class="n">{{ c(g.p_bid) }} / {{ c(g.p_ask) }}</td>
-      <td class="n"><b>{{ '%.1f'|format(g.gap * 100) }}pt</b></td></tr>{% endfor %}
+      <td class="n"><b>{{ '%.1f'|format(g.gap * 100) }}pt</b></td></tr>
+      <tr class="calc"><td colspan="5"><details><summary>show the working</summary><ol>
+        <li>Kalshi middle = ({{ '%.4f'|format(g.k_bid) }} + {{ '%.4f'|format(g.k_ask) }}) / 2 = {{ '%.4f'|format((g.k_bid + g.k_ask) / 2) }}</li>
+        <li>Polymarket middle = ({{ '%.4f'|format(g.p_bid) }} + {{ '%.4f'|format(g.p_ask) }}) / 2 = {{ '%.4f'|format((g.p_bid + g.p_ask) / 2) }}{% if g.relation == 'complement' %},
+          turned round because the questions are opposites: 1 - {{ '%.4f'|format((g.p_bid + g.p_ask) / 2) }} = {{ '%.4f'|format(1 - (g.p_bid + g.p_ask) / 2) }}{% endif %}</li>
+        <li>Gap = the difference = <b>{{ '%.4f'|format(g.gap) }}</b>. Not locked in: buying at the asks and selling at the bids
+          costs more than this, which is why it is not in the tables above.</li></ol></details></td></tr>{% endfor %}
     </table>{% else %}<span class="neg">none yet</span>{% endif %}</div>
 </details>
 <details class="fold" id="ended">
@@ -3585,8 +3597,33 @@ SCAN_TABLE = """<div class="wrapt"><table class="sc">
   <td class="n">${{ '%.3f'|format(f.cost) }}</td><td class="n">${{ '%g'|format(f.payout) }}</td>
   <td class="n">{{ cents(f.edge) }}</td><td class="n {{ 'pos' if f.edge_net > 0 else 'neg' }}">{{ cents(f.edge_net) }}</td>
   <td class="n">{{ '{:,.0f}'.format(f.size) if f.size is not none else '&ndash;'|safe }}</td>
-  <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>{% endfor %}
+  <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>
+  <tr class="calc"><td></td><td colspan="8"><details><summary>show the working</summary>
+    <ol>
+    {% for x in f.legs %}<li><b>{{ x.side|upper }} on {{ 'Kalshi' if x.venue == 'kalshi' else 'Polymarket' }}</b>
+      ({{ x.id }}): {{ x.basis or ('price ' ~ '%.4f'|format(x.price)) }}.
+      Fee: {{ x.fee_rule or 'estimate' }}{% if x.fee_rate %} = {{ x.fee_rate }} x {{ '%.4f'|format(x.price) }} x {{ '%.4f'|format(1 - x.price) }}{% endif %}
+      = {{ '%.4f'|format(x.fee) }}.{% if x.size is not none %} {{ '{:,.0f}'.format(x.size) }} contracts on offer at this price.{% endif %}</li>{% endfor %}
+    <li><b>Cost</b> = {% for x in f.legs %}{{ '%.4f'|format(x.price) }}{{ ' + ' if not loop.last }}{% endfor %} = <b>${{ '%.4f'|format(f.cost) }}</b>.</li>
+    <li><b>Pays</b> at least <b>${{ '%g'|format(f.payout) }}</b> whatever happens: {{ WHY[f.kind if f.kind != 'cross' else ('cross_c' if f.relation == 'complement' else 'cross')]|replace('{n1}', '%g'|format(f.payout))|replace('{n}', f.legs|length|string) }}</li>
+    <li><b>Edge</b> = {{ '%g'|format(f.payout) }} - {{ '%.4f'|format(f.cost) }} = <b>{{ '%.4f'|format(f.edge) }}</b> per contract.</li>
+    <li><b>Fees</b> = {% for x in f.legs %}{{ '%.4f'|format(x.fee) }}{{ ' + ' if not loop.last }}{% endfor %} = {{ '%.4f'|format(f.legs|sum(attribute='fee')) }}
+      &rarr; <b>after fees</b> = {{ '%.4f'|format(f.edge) }} - {{ '%.4f'|format(f.legs|sum(attribute='fee')) }} = <b>{{ '%.4f'|format(f.edge_net) }}</b>.</li>
+    {% if f.size is not none %}<li><b>Size</b>: the smallest number on offer across the purchases = {{ '{:,.0f}'.format(f.size) }}
+      (Polymarket's listing does not say how many are on offer, so its purchases are not counted here).</li>{% endif %}
+    </ol>
+    <p class="fine">Prices are the best on offer when last checked; buying more than the size shown moves the price.
+      Fees are estimates: Kalshi's 0.07 x p x (1 - p) per contract (rounded up per order by Kalshi), Polymarket's
+      from the fee schedule stored with each market.</p>
+  </details></td></tr>{% endfor %}
 </table></div>"""
+SCAN_WHY = {
+    "cross": "the two venues ask the same question, so exactly one of YES (on one) and NO (on the other) comes true and pays $1.",
+    "cross_c": "the two questions are opposites, so exactly one of them comes true: the two YESes (or the two NOs) pay $1 between them.",
+    "set_sell": "only one of these {n} outcomes can win, so at least {n1} of the {n} NO contracts pay $1 each.",
+    "set_buy": "if one of these {n} outcomes must happen, exactly one YES pays $1. If none can happen too, this pays nothing then.",
+    "ladder": "whenever the less likely question comes true the likelier one does too: then YES pays $1 and NO pays nothing; otherwise NO pays $1 (and YES may pay as well).",
+}
 SCAN_KINDS = {"cross": "same question", "set_sell": "adds to over 100%",
               "set_buy": "adds to under 100%", "ladder": "ladder"}
 
@@ -3633,7 +3670,7 @@ def scan_page():
 
     def table(found):
         return Markup(app.jinja_env.from_string(SCAN_TABLE).render(rows=found, c=c, cents=cents,
-                                                                    KINDS=SCAN_KINDS))
+                                                                    KINDS=SCAN_KINDS, WHY=SCAN_WHY))
     import check as daily
     return render_template_string(
         SCAN_PAGE, state=state, live=[f for f in rows if f["edge_net"] > 0],

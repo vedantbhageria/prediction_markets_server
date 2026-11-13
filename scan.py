@@ -148,8 +148,19 @@ def leg(q, side):
         price, size = (None if bid is None else 1 - bid), q.get("bid_size")
     if price is None or not 0 < price < 1:
         return None
+    # How the price and the fee were arrived at, for the page to show.
+    basis = (f"the best offer to sell YES (ask) is {q['ask']:.4f}" if side == "yes" else
+             f"NO costs 1 - the best bid for YES ({q['bid']:.4f}) = {price:.4f}")
+    if q["venue"] == "kalshi":
+        rule, rate = f"{KALSHI_FEE} x p x (1 - p)", KALSHI_FEE
+    elif q.get("fees"):
+        f = q["fees"]
+        rule, rate = f"{f['rate']} x (p x (1 - p))^{f['exponent']:g}", f["rate"]
+    else:
+        rule, rate = "no fee on this market", 0
     return {"venue": q["venue"], "id": q["id"], "side": side, "price": round(price, 4),
-            "fee": round(fee(q, price), 4), "size": size}
+            "fee": round(fee(q, price), 4), "size": size, "basis": basis, "fee_rule": rule,
+            "fee_rate": rate, "bid": q.get("bid"), "ask": q.get("ask")}
 
 
 def combo(kind, key, legs, payout, note=None):
