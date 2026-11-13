@@ -124,6 +124,18 @@ def main():
     teams = [dict(rows[0], id="NIG", template="Niger wins by more than ⟨n⟩ goals?", low=1.5),
              dict(rows[0], id="MAR", template="Morocco wins by more than ⟨n⟩ goals?", low=2.5)]
     check("two teams' goal margins are not one ladder", S.ladder_order(teams) == {})
+    blank = [dict(rows[0], id="SSD", template="Will ⟨x⟩ score over ⟨n⟩ goals?", entity="South Sudan", low=0.5),
+             dict(rows[0], id="ANG", template="Will ⟨x⟩ score over ⟨n⟩ goals?", entity="Angola", low=1.5)]
+    check("two teams under one blanked-out template are not one ladder", S.ladder_order(blank) == {})
+    S.R.relate = lambda a, b: ("same_outcome", "same named outcome, same timing")
+    listq = {"kind": "outcome", "entity": "Xavier Bertrand", "title": "x",
+             "template": "Will ⟨x⟩ appear on the official candidate list for the first round of the 2027 French presidential election?"}
+    winq = {"kind": "outcome", "entity": "Xavier Bertrand", "title": "y",
+            "template": "Will ⟨x⟩ win the 2027 French presidential election?"}
+    check("'on the candidate list' is not 'wins the election'", S.related(listq, winq) is None)
+    check("the same question worded alike is a pair",
+          S.related(winq, dict(winq, template="Will ⟨x⟩ win the French presidential election in 2027?")) is not None)
+    S.R.relate = real
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 

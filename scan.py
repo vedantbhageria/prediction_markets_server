@@ -82,6 +82,8 @@ KEEP_DAYS = 90              # ended findings kept this long
 UP = {"greater", "greater_or_equal"}
 DOWN = {"less", "less_or_equal"}
 STRONG = {"identical", "complement", "same_outcome"}
+PAIR_WORDING = 0.5          # share of a question's words two venues' questions must share
+PAIR_COSINE = 0.15          # and their wordings' vector distance at most this
 
 
 def now_utc():
@@ -316,6 +318,14 @@ def related(k, p):
     label, why = R.relate(k, p)
     if label not in STRONG or (label == "same_outcome" and "same timing" not in why):
         return None
+    # The same kind of question, worded mostly alike: "on the candidate list"
+    # is not "wins the election", "scores first" is not "wins", however the
+    # names line up.
+    kinds = {k.get("kind"), p.get("kind")}
+    if len(kinds) > 1 and not kinds <= {"outcome", "matchup"}:
+        return None
+    if k.get("template") and p.get("template") and R.question_similarity(k, p)[0] < PAIR_WORDING:
+        return None
     if bool(DRAW.search(k.get("title") or "")) != bool(DRAW.search(p.get("title") or "")):
         return None
     if k.get("entity") or p.get("entity"):
@@ -364,6 +374,8 @@ def find_pairs(stop):
                         continue
                     seen.add(p["market_id"])
                     compared += 1
+                    if near[k["template"]][p["template"]] > PAIR_COSINE:
+                        continue
                     found = related(k, p)
                     if found:
                         pairs[(k["market_id"], p["market_id"])] = (
@@ -395,14 +407,15 @@ SET_SQL = {
 }
 LADDER_SQL = {
     "kalshi": """SELECT p.market_id AS id, p.group_id, e.series_ticker AS series, p.kind, p.subject,
-                        p.comparator, p.low, p.unit, p.when_at, p.when_kind, p.template, m.close_time,
+                        p.entity, p.comparator, p.low, p.unit, p.when_at, p.when_kind, p.template, m.close_time,
                         (m.raw->>'yes_bid_dollars')::float AS bid, (m.raw->>'yes_ask_dollars')::float AS ask
                  FROM propositions p JOIN kalshi_markets m ON m.ticker = p.market_id
                  JOIN kalshi_events e ON e.event_ticker = m.event_ticker
                  WHERE p.venue = 'kalshi' AND NOT p.placeholder AND m.close_time > now()
                    AND ((p.kind = 'threshold' AND p.comparator IN ('greater', 'greater_or_equal',
                          'less', 'less_or_equal')) OR (p.kind = 'deadline' AND p.when_kind = 'by'))""",
-    "poly": """SELECT p.market_id AS id, p.group_id, NULL AS series, p.kind, p.subject, p.comparator, p.low,
+    "poly": """SELECT p.market_id AS id, p.group_id, NULL AS series, p.kind, p.subject, p.entity,
+                      p.comparator, p.low,
                       p.unit, p.when_at, p.when_kind, p.template, m.end_date AS close_time,
                       (m.raw->>'bestBid')::float AS bid, (m.raw->>'bestAsk')::float AS ask
                FROM propositions p JOIN poly_markets m ON m.condition_id = p.market_id
@@ -446,7 +459,9 @@ def ladder_order(rows):
             # The template too: "Niger wins by more than 1.5 goals" and
             # "Morocco wins by more than 2.5 goals" share a subject but are not
             # one ladder.
-            key = ("t", r["group_id"], R.norm(r["subject"]), r["when"], r["unit"], up, r["template"])
+            # The named team or player too: templates blank the name out.
+            key = ("t", r["group_id"], R.norm(r["subject"]), r["when"], r["unit"], up, r["template"],
+                   R.norm(r.get("entity")))
             r["_rank"] = r["low"]
             rank = r["low"] if up else -r["low"]
         else:
@@ -456,7 +471,7 @@ def ladder_order(rows):
             # from the wording, which is sometimes only a year ("before 2027").
             if not r.get("close_time"):
                 continue
-            key = ("d", r.get("series") or r["group_id"], r["template"])
+            key = ("d", r.get("series") or r["group_id"], r["template"], R.norm(r.get("entity")))
             r["_rank"] = r["close_time"]
             rank = -r["close_time"].timestamp()
         groups.setdefault(key, []).append((rank, r))
