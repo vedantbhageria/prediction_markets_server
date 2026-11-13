@@ -3680,17 +3680,17 @@ def scan_page():
         for k in ("cost", "payout", "edge", "edge_net", "size", "best_edge_net"):
             f[k] = float(f[k]) if f[k] is not None else None
         f["seen"] = _human_delta(now - f["first_seen"])
-        f["pays_out"] = f["closes_at"].strftime("%d %b %Y") if f["closes_at"] else "\\u2013"
+        f["pays_out"] = f["closes_at"].strftime("%d %b %Y") if f["closes_at"] else "–"
     for f in ended:
         f["best_edge_net"] = float(f["best_edge_net"]) if f["best_edge_net"] is not None else None
         f["lasted"] = _human_delta(f["ended_at"] - f["first_seen"])
         f["gone"] = _human_delta(now - f["ended_at"])
 
     def c(v):
-        return "\\u2013" if v is None else f"{v * 100:.1f}\\u00a2"
+        return "–" if v is None else f"{v * 100:.1f}¢"
 
     def cents(v):
-        return "\\u2013" if v is None else f"{v * 100:+.2f}\\u00a2"
+        return "–" if v is None else f"{v * 100:+.2f}¢"
 
     def table(found):
         return Markup(app.jinja_env.from_string(SCAN_TABLE).render(rows=found, c=c, cents=cents,

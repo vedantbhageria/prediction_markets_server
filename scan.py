@@ -74,7 +74,7 @@ NEAREST = 20                # Polymarket templates read per Kalshi template
 MAX_COSINE = 0.22           # template distance beyond which nothing is compared
 TEMPLATE_BATCH = 300
 MAX_LIVE = 4000             # markets per venue whose prices are read per round
-SLACK = 0.03                # how far stored prices may miss and still be checked
+SLACK = 0.01                # how far stored prices may miss and still be checked
 GAP_MIN = 0.05              # a gap between the venues listed when at least this
 KALSHI_FEE = 0.07           # Kalshi's taker fee: 0.07 x price x (1 - price), estimated
 STATE = paths.state("scan.json")
@@ -549,6 +549,7 @@ def run_round(stop):
     pairs = db.query("SELECT kalshi_ticker, condition_id, relation FROM scan_pairs")
     groups = set_groups()
     ladders = ladder_candidates()
+    picked = time.time()
     want = {"kalshi": set(), "poly": set()}
     for p in pairs:
         want["kalshi"].add(p["kalshi_ticker"])
@@ -563,6 +564,7 @@ def run_round(stop):
     if stop.is_set():
         return None
     quotes, problems = fresh(want["kalshi"], want["poly"])
+    priced = time.time()
 
     findings, gaps = [], []
     for p in pairs:
@@ -610,8 +612,10 @@ def run_round(stop):
     state["pairs_at"] = old.get("pairs_at")
     _write_state(state)
     log.info("round: %s pairs, %s sets, %s ladders checked; %s findings (%s after fees), %s gaps;"
-             " %.0fs%s", f"{len(pairs):,}", f"{len(groups):,}", f"{len(ladders):,}", len(findings),
-             state["after_fees"], len(gaps), time.time() - started,
+             " %.0fs (candidates %.0fs, prices of %s Kalshi + %s Polymarket markets %.0fs)%s",
+             f"{len(pairs):,}", f"{len(groups):,}", f"{len(ladders):,}", len(findings),
+             state["after_fees"], len(gaps), time.time() - started, picked - started,
+             f"{len(want['kalshi']):,}", f"{len(want['poly']):,}", priced - picked,
              ("; " + "; ".join(problems)) if problems else "")
     return state
 
