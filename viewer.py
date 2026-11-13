@@ -120,7 +120,8 @@ app.jinja_env.globals["topbar"] = topbar
 # stay hidden until asked for (.help, the ? button) and sections that fold
 # (details.fold, remembered per page in the browser). Dark follows the
 # system unless the theme button picked one.
-app.jinja_env.globals["THEME"] = """<meta name="color-scheme" content="light dark">
+app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <style>
  :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
          --soft:#f4f4f4; --soft2:#fafafa; --link:#0645ad; --accent:#2a6099;
@@ -849,7 +850,10 @@ function marks() {
   var cols = document.getElementById('cols');
   if (!cols) return;
   ['no-filters', 'no-nearby', 'no-matching'].forEach(function (c) {
-    if (localStorage.getItem(c)) cols.classList.add(c);
+    var was = localStorage.getItem(c);
+    // On a phone the filter list would fill the screen above the table:
+    // hidden there until asked for (the "filters" button).
+    if (was || (was === null && c === 'no-filters' && window.innerWidth < 900)) cols.classList.add(c);
   });
   marks();
 })();
@@ -1143,6 +1147,11 @@ MANAGE_PAGE = """
  .danger h3 { margin: 0 0 6px; font-size: 14px; color: var(--bad); }
  details.fold .refresh, details.fold .danger { margin: 0; border: 0; background: none; padding: 0; }
  details.fold#cleanup > summary { color: var(--bad); }
+ @media (max-width: 900px) {
+   form.rows { overflow-x: auto; }
+   th { position: static; }
+   .card { min-width: 0; flex: 1 1 130px; }
+ }
  .danger button { background: var(--bad); color: #fff; border: 0; padding: 6px 12px;
                   border-radius: 3px; cursor: pointer; font-size: 13px; }
  .msg { background: var(--ok-soft); border-left: 3px solid #4a4; padding: 6px 10px;
@@ -1284,7 +1293,7 @@ MANAGE_PAGE = """
   <button type="submit">apply</button>
 </form>
 
-<form method="post" action="/manage/delete" onsubmit="return confirm('Delete the selected markets and all their candles?')">
+<form class="rows" method="post" action="/manage/delete" onsubmit="return confirm('Delete the selected markets and all their candles?')">
   {% set got = rows | selectattr('candles') | list | length %}
   <p>{{ '{:,}'.format(rows|length) }} shown &mdash;
      <b class="okc">{{ '{:,}'.format(got) }} with candles</b>,
@@ -1806,6 +1815,7 @@ STATUS_PAGE = """
  header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
  header .links a { font-size: 13px; margin-right: 12px; }
  .bar-nav { font-size: 13px; color: var(--muted); }
+ .jump { line-height: 1.9; }
  .bar-nav a, .bar-nav b { margin-right: 10px; }
  .jump { font-size: 13px; margin: 0 0 14px; }
  .jump a { margin-right: 12px; }
