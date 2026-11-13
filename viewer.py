@@ -1089,6 +1089,18 @@ PAGE = """
         var order = rows.slice().sort(function (a, b) { return score(a) - score(b) || (a.ticker < b.ticker ? -1 : 1); });
         var top = order.slice(0, 25), tie = top.length > 1 && top.every(function (r) { return score(r) === score(top[0]); });
         document.getElementById('mtie').style.display = tie ? 'block' : 'none';
+        // A weight only scales a difference: where no market listed differs in
+        // that respect, its slider has nothing to move, and says so.
+        var PART = {wording: function (r) { return r.text; }, dates: function (r) { return Math.min(r.days || 0, 730); },
+                    strike: function (r) { return Math.min(r.level_cost || 0, 1); }, side: function (r) { return r.opposite ? 1 : 0; },
+                    name: function (r) { return r.name || 0; }};
+        W.forEach(function (x) {
+          var used = rows.some(function (r) { return PART[x[0]](r) > 0; });
+          var row = document.getElementById('w-' + x[0]).parentNode;
+          row.style.opacity = used ? 1 : 0.4;
+          row.title = used ? '' : 'Nothing to weigh here: none of these markets differs from this one in ' + x[2].toLowerCase();
+          document.getElementById('wv-' + x[0]).textContent = used ? w[x[0]].toFixed(2) : 'n/a';
+        });
         box.innerHTML = top.map(function (r) {
           var same = r.name === 0;
           var parts = 'wording ' + (w.wording * r.text).toFixed(3) + ' + dates ' +
@@ -1148,7 +1160,12 @@ PAGE = """
               ? d.pool + ' fetched, the most kept' : rows.length + ' inside the limit') +
               ' · top ' + Math.min(25, rows.length) + ' shown';
             draw();
-          }).catch(function () {});
+          }).catch(function (e) {
+            if (e && e.name === 'AbortError') return;           // a newer request replaced it
+            box.style.opacity = 1; rows = [];
+            box.innerHTML = '<span class="meta">could not load the matches (signed out, or the server is busy):'
+              + ' reload the page</span>';
+          });
       }
       setW(DEF);
       load();                              // the page does not wait for it
