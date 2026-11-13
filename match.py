@@ -31,6 +31,7 @@ import time
 from psycopg2.extras import Json, execute_values
 
 import db
+import paths
 import propositions as P
 import store
 from db import connection
@@ -39,6 +40,8 @@ log = logging.getLogger("match")
 
 BATCH = 5000
 MODEL = "BAAI/bge-small-en-v1.5"
+MODELS = paths.DATA / "models"
+MODEL_DIR = MODELS / "bge-small-en-v1.5"
 MATCH_MINUTES = float(os.environ.get("MATCH_MINUTES", "10"))
 COLUMNS = ["venue", "market_id", "group_id", "kind", "subject", "entity", "comparator", "low",
            "high", "unit", "when_at", "when_kind", "placeholder", "template", "topic", "sources"]
@@ -122,7 +125,15 @@ def model():
     global _model
     if _model is None:
         from fastembed import TextEmbedding
-        _model = TextEmbedding(MODEL, threads=os.cpu_count())
+        # The model's files are kept in data/models, not fastembed's default
+        # under /tmp: a reboot empties /tmp, and the download can be blocked.
+        # A copy put in MODEL_DIR by hand is used as it is, with no download.
+        if (MODEL_DIR / "model_optimized.onnx").exists():
+            _model = TextEmbedding(MODEL, threads=os.cpu_count(),
+                                   specific_model_path=str(MODEL_DIR))
+        else:
+            MODELS.mkdir(parents=True, exist_ok=True)
+            _model = TextEmbedding(MODEL, threads=os.cpu_count(), cache_dir=str(MODELS))
     return _model
 
 
