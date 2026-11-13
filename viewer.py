@@ -385,7 +385,7 @@ def topbar(active=""):
                     for key, label, href in NAV_LINKS)
     level, label, what = _health()
     dot = Markup('<a class="pm-dot {}" href="/status" title="{}" aria-label="Server state: {}">'
-                 '<i></i><span>{}</span></a>').format(level, what + " Click for the status page.",
+                 '<i></i><span>{}</span></a>').format(level, what.rstrip(".") + ". Click for the status page.",
                                                       what, label)
     # The charts page has this box already (its own, with the bar size).
     search = "" if active == "charts" else (
@@ -512,7 +512,7 @@ app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-
  details.fold > summary small { font-weight: normal; color: var(--faint); font-size: 12.5px;
                                 margin-left: 6px; }
  details.fold > .in { padding: 12px 14px 14px; }
- @media (max-width: 1000px) {
+ @media (max-width: 1200px) {
    .pm-search { display: none; position: absolute; left: 0; right: 0; top: 48px; padding: 8px 10px;
                 background: var(--bg); border-bottom: 1px solid var(--line); }
    .pm-top.searching .pm-search { display: block; }
@@ -737,6 +737,8 @@ PAGE = """
  .search input[name=q] { width: 320px; padding: 4px 7px; }
  .search button, .search select { padding: 4px 8px; }
  .search a { font-size: 12px; margin-left: 8px; }
+ @media (max-width: 700px) { .search { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+   .search input[name=q] { width: auto; flex: 1 1 160px; min-width: 0; } }
  .fetch { margin-bottom: 10px; }
  .raw { margin-top: 14px; }
  .raw summary { cursor: pointer; font-size: 12px; color: var(--muted); }
