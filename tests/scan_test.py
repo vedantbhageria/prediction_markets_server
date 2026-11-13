@@ -96,6 +96,9 @@ def main():
     worst = S.best_violation(chains[0], lambda r: r)
     check("...by March priced above by June is out of order",
           worst and worst[1]["id"] == "JUN" and worst[2]["id"] == "MAR", worst)
+    check("a ladder whose price could not be read is skipped",
+          S.ladder("kalshi", None, q("kalshi", "A70", 0.66, 0.68)) == []
+          and S.ladder("kalshi", q("kalshi", "A65", 0.60, 0.62), None) == [])
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 

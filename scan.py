@@ -231,7 +231,10 @@ def sets(venue, group, quotes):
 
 
 def ladder(venue, likelier, less):
-    """YES on the likelier, NO on the less likely: pays at least 1."""
+    """YES on the likelier, NO on the less likely: pays at least 1. Nothing
+    where either price could not be read this round."""
+    if likelier is None or less is None:
+        return []
     c = combo("ladder", f"ladder:{venue}:{likelier['id']}:{less['id']}",
               [leg(likelier, "yes"), leg(less, "no")], 1)
     return [c] if c and c["edge"] > 0 else []
