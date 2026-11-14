@@ -83,6 +83,8 @@ UP = {"greater", "greater_or_equal"}
 DOWN = {"less", "less_or_equal"}
 STRONG = {"identical", "complement", "same_outcome"}
 PAIR_WORDING = 0.5          # share of a question's words two venues' questions must share
+PAIR_TITLE = 0.5            # share of title words a pair of named-outcome questions must share
+SUSPECT = 0.15              # a cross-venue edge above this is usually a wrong pair
 PAIR_COSINE = 0.15          # and their wordings' vector distance at most this
 
 
@@ -202,6 +204,9 @@ def cross(k, p, relation):
         c = combo("cross", f"{tag}:{name}", legs, 1)
         if c and c["edge"] > 0:
             c["relation"] = relation
+            if c["edge"] > SUSPECT:
+                c["note"] = ("an edge this large between the venues usually means the two questions"
+                             " are not the same: read both sets of rules")
             out.append(c)
     return out
 
@@ -328,6 +333,10 @@ def related(k, p):
         return None
     if bool(DRAW.search(k.get("title") or "")) != bool(DRAW.search(p.get("title") or "")):
         return None
+    if {k.get("kind"), p.get("kind")} <= {"outcome", "matchup"}:
+        a, b = R.words(k.get("title") or ""), R.words(p.get("title") or "")
+        if a and b and len(a & b) / len(a | b) < PAIR_TITLE:
+            return None
     if k.get("entity") or p.get("entity"):
         a, b = k.get("entity") or "", p.get("entity") or ""
         if R.norm(a) != R.norm(b) and not _abbreviates(a, b):
@@ -408,6 +417,7 @@ SET_SQL = {
 LADDER_SQL = {
     "kalshi": """SELECT p.market_id AS id, p.group_id, e.series_ticker AS series, p.kind, p.subject,
                         p.entity, p.comparator, p.low, p.unit, p.when_at, p.when_kind, p.template, m.close_time,
+                        concat_ws(' | ', m.title, m.raw->>'yes_sub_title') AS wording,
                         (m.raw->>'yes_bid_dollars')::float AS bid, (m.raw->>'yes_ask_dollars')::float AS ask
                  FROM propositions p JOIN kalshi_markets m ON m.ticker = p.market_id
                  JOIN kalshi_events e ON e.event_ticker = m.event_ticker
@@ -417,6 +427,7 @@ LADDER_SQL = {
     "poly": """SELECT p.market_id AS id, p.group_id, NULL AS series, p.kind, p.subject, p.entity,
                       p.comparator, p.low,
                       p.unit, p.when_at, p.when_kind, p.template, m.end_date AS close_time,
+                      m.question AS wording,
                       (m.raw->>'bestBid')::float AS bid, (m.raw->>'bestAsk')::float AS ask
                FROM propositions p JOIN poly_markets m ON m.condition_id = p.market_id
                WHERE p.venue = 'poly' AND NOT p.placeholder AND m.closed IS NOT TRUE
@@ -444,6 +455,20 @@ def set_groups():
     return out
 
 
+MONTHS = (r"\b(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|"
+          r"sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?|q[1-4])\b")
+
+
+def shape(wording):
+    """A market's own wording with every number and date blanked: two markets
+    are rungs of one ladder only if nothing but those differs. Records blank
+    out names too, which made "Northern Colorado wins by over 1.5" and
+    "Montana St. wins by over 2.5" one ladder."""
+    t = R.norm(wording or "")
+    t = re.sub(MONTHS, "#", t)
+    return re.sub(r"\s+", " ", re.sub(r"[\d.,$%+-]+", "#", t)).strip()
+
+
 def ladder_order(rows):
     """The ladders in these records: {group key: [records, likeliest first]}.
     A threshold's likelier end is the lower level for "above", the higher for
@@ -461,7 +486,7 @@ def ladder_order(rows):
             # one ladder.
             # The named team or player too: templates blank the name out.
             key = ("t", r["group_id"], R.norm(r["subject"]), r["when"], r["unit"], up, r["template"],
-                   R.norm(r.get("entity")))
+                   R.norm(r.get("entity")), shape(r.get("wording")))
             r["_rank"] = r["low"]
             rank = r["low"] if up else -r["low"]
         else:
@@ -471,7 +496,7 @@ def ladder_order(rows):
             # from the wording, which is sometimes only a year ("before 2027").
             if not r.get("close_time"):
                 continue
-            key = ("d", r.get("series") or r["group_id"], r["template"], R.norm(r.get("entity")))
+            key = ("d", r.get("series") or r["group_id"], r["template"], R.norm(r.get("entity")), shape(r.get("wording")))
             r["_rank"] = r["close_time"]
             rank = -r["close_time"].timestamp()
         groups.setdefault(key, []).append((rank, r))
@@ -631,7 +656,8 @@ def run_round(stop):
              "findings": {kind: sum(1 for f in findings if f["kind"] == kind)
                           for kind in ("cross", "set_sell", "set_buy", "ladder")},
              # Not counting "adds to under 100%": it holds only if the list is complete.
-             "after_fees": sum(1 for f in findings if f["edge_net"] > 0 and f["kind"] != "set_buy"),
+             "after_fees": sum(1 for f in findings if f["edge_net"] > 0 and f["kind"] != "set_buy"
+                               and not f.get("note")),
              "gaps": gaps}
     old = _load_state()
     state["pairs_at"] = old.get("pairs_at")

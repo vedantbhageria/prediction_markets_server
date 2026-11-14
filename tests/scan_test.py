@@ -108,8 +108,8 @@ def main():
     check("a win is never paired with a draw", S.related(win, draw) is None)
     check("one name inside another's words is not the same outcome",
           S.related(dict(win, title="Who wins?"), dict(draw, title="Who wins?")) is None)
-    check("the same name is", S.related(dict(win, title="Who wins?"),
-                                        dict(win, title="Will Barcelona win?")) is not None)
+    check("the same name is", S.related(dict(win, title="Barcelona vs Villarreal winner: Barcelona"),
+                                        dict(win, title="Will Barcelona win vs Villarreal?")) is not None)
     S.R.relate = real
     from datetime import datetime, timezone
     vague = [{"id": d, "group_id": f"E{d}", "series": "IPH", "kind": "deadline", "subject": None,
@@ -136,6 +136,23 @@ def main():
     check("the same question worded alike is a pair",
           S.related(winq, dict(winq, template="Will ⟨x⟩ win the French presidential election in 2027?")) is not None)
     S.R.relate = real
+    pts = [dict(rows[0], id="NCO", wording="Northern Colorado wins by over 1.5 points", low=1.5),
+           dict(rows[0], id="MTS", wording="Montana St. wins by over 2.5 points", low=2.5)]
+    check("two teams' point margins are not one ladder", S.ladder_order(pts) == {})
+    same = [dict(rows[0], id="A", wording="Will Bitcoin be above $65,000 on Dec 31? | $65,000 or above", low=65000.0),
+            dict(rows[0], id="B", wording="Will Bitcoin be above $70,000 on Dec 31? | $70,000 or above", low=70000.0)]
+    check("the same wording at two levels is", len(S.ladder_order(same)) == 1)
+    check("dates and numbers are blanked alike",
+          S.shape("release before Jan 1, 2027?") == S.shape("release before Apr 1, 2027?"))
+    S.R.relate = lambda a, b: ("same_outcome", "same named outcome, same timing")
+    la = {"kind": "outcome", "entity": "Louisiana", "template": "",
+          "title": "Will Louisiana have the smallest margin of victory in 2026 United States Senate elections?"}
+    lb = {"kind": "outcome", "entity": "Louisiana", "template": "",
+          "title": "Will the Louisiana 2026 Senate race be within 5%?"}
+    check("'smallest margin' is not 'within 5%'", S.related(la, lb) is None)
+    S.R.relate = real
+    big = S.cross(q("kalshi", "K", 0.0, 0.01), q("poly", "0xP", 0.95, 0.98), "identical")
+    check("a huge cross-venue edge is flagged as a likely wrong pair", big and "not the same" in big[0]["note"])
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 
