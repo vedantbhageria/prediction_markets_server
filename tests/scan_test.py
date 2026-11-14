@@ -179,6 +179,7 @@ def main():
           and S.direction("debut in the top 10 of the leaderboard", "less") is None
           and S.direction("Jacksonville: #4 seed or better", "less") is None
           and S.direction("How many launches", "greater") is True
+          and S.direction("Will the US meet its climate goals? | By 2030", "greater") is None
           and S.direction("Bitcoin below $50,000", "less") is False)
     from datetime import timedelta
     soon = (S.now_utc() + timedelta(days=730)).isoformat()

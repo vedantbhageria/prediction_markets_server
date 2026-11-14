@@ -341,7 +341,7 @@ GOES_UP = re.compile(r"\b(above|over|exceeds?|more than|at least|or (more|higher
 GOES_DOWN = re.compile(r"\b(below|under|less than|at most|or (less|fewer|lower|below)|lower than|fewer than|"
                        r"dips?|drops?|falls?)|\(low\)", re.I)
 NOT_A_RUNG = re.compile(r"\b(exactly|between|hit|hits|reach|reaches|touch|touches|top \d+|seed|rank(ed)?|"
-                        r"or better|or worse|place)\b", re.I)
+                        r"or better|or worse|place|by \d{4})\b", re.I)
 # "Ceasefire continues through December": the later date is the harder one.
 LASTING = re.compile(r"\b(continues?|remains?|stays?|still|lasts?|holds?|survives?|through)\b", re.I)
 
