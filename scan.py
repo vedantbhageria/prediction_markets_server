@@ -517,24 +517,32 @@ def ladder_candidates():
 # A round
 # ---------------------------------------------------------------------------
 
-def fresh(kalshi_ids, poly_ids):
+def fresh(kalshi_ids, poly_ids, stop=None):
     """({(venue, id): quote}, [problems]) read from the venues now."""
     quotes, problems = {}, []
+    # A batch at a time: one batch the network drops costs that batch, not
+    # the venue (an hour of prices was once thrown away for one failure).
+    jobs = [("kalshi", "Kalshi", sorted(kalshi_ids), venues.KALSHI_BATCH,
+             lambda b: venues.kalshi_markets(b, timeout=20, attempts=2), kalshi_quote),
+            ("poly", "Polymarket", sorted(poly_ids), venues.GAMMA_BATCH, venues.poly_markets, poly_quote)]
     with ratelimit.using("scan"):
-        if kalshi_ids:
-            try:
-                for m in venues.kalshi_markets(sorted(kalshi_ids), timeout=20, attempts=2):
-                    q = kalshi_quote(m)
-                    quotes[("kalshi", q["id"])] = q
-            except Exception as exc:
-                problems.append(f"Kalshi could not be read ({type(exc).__name__})")
-        if poly_ids:
-            try:
-                for m in venues.poly_markets(sorted(poly_ids)):
-                    q = poly_quote(m)
-                    quotes[("poly", q["id"])] = q
-            except Exception as exc:
-                problems.append(f"Polymarket could not be read ({type(exc).__name__})")
+        for venue, label, ids, size, read, quote in jobs:
+            batches = [ids[i:i + size] for i in range(0, len(ids), size)]
+            failed, why = 0, ""
+            for n, batch in enumerate(batches):
+                if stop is not None and stop.is_set():
+                    break
+                if failed >= 3 and failed == n:      # nothing got through: stop asking
+                    failed = len(batches)
+                    break
+                try:
+                    for m in read(batch):
+                        q = quote(m)
+                        quotes[(venue, q["id"])] = q
+                except Exception as exc:
+                    failed, why = failed + 1, type(exc).__name__
+            if failed:
+                problems.append(f"{label}: {failed} of {len(batches)} price requests failed ({why})")
     return quotes, problems
 
 
@@ -565,20 +573,19 @@ def run_round(stop):
     groups = set_groups()
     ladders = ladder_candidates()
     picked = time.time()
-    want = {"kalshi": set(), "poly": set()}
+    want = {"kalshi": {}, "poly": {}}           # ordered: pairs, then ladders, then sets
     for p in pairs:
-        want["kalshi"].add(p["kalshi_ticker"])
-        want["poly"].add(p["condition_id"])
-    for (venue, _), ids in groups.items():
-        want[venue].update(ids)
+        want["kalshi"][p["kalshi_ticker"]] = want["poly"][p["condition_id"]] = True
     for venue, a, b in ladders:
-        want[venue].update((a, b))
+        want[venue][a] = want[venue][b] = True
+    for (venue, _), ids in groups.items():
+        want[venue].update(dict.fromkeys(ids, True))
     skipped = {v: max(0, len(ids) - MAX_LIVE) for v, ids in want.items()}
     for v in want:
-        want[v] = set(sorted(want[v])[:MAX_LIVE])
+        want[v] = set(list(want[v])[:MAX_LIVE])
     if stop.is_set():
         return None
-    quotes, problems = fresh(want["kalshi"], want["poly"])
+    quotes, problems = fresh(want["kalshi"], want["poly"], stop)
     priced = time.time()
 
     findings, gaps = [], []
@@ -612,8 +619,11 @@ def run_round(stop):
         g["k_title"] = names.get(("kalshi", g["kalshi"]), (g["kalshi"],))[0]
         g["p_title"] = names.get(("poly", g["poly"]), (g["poly"],))[0]
 
-    # A venue that could not be read leaves its findings as they were.
-    save(findings, end_missing=not problems)
+    # What could still be a finding under the rules as they are now.
+    possible = {f"cross:{p['kalshi_ticker']}:{p['condition_id']}" for p in pairs}
+    possible |= {f"set_sell:{v}:{g}" for v, g in groups} | {f"set_buy:{v}:{g}" for v, g in groups}
+    possible |= {f"ladder:{v}:{a}:{b}" for v, a, b in ladders}
+    save(findings, possible, {i for _, i in quotes})
     state = {"round_at": now_utc().isoformat(), "round_seconds": round(time.time() - started),
              "problems": problems, "pairs": len(pairs), "sets_checked": len(groups),
              "ladders_checked": len(ladders), "skipped": skipped,
@@ -635,7 +645,12 @@ def run_round(stop):
     return state
 
 
-def save(findings, end_missing):
+def save(findings, possible, priced):
+    """Store this round's findings and end the ones that are gone: an open
+    finding ends when it is no longer one the rules allow (`possible`, by
+    key without the direction), or when every market in it was priced this
+    round and it did not come up again. One whose prices could not be read
+    stays as it was."""
     keys = [f["key"] for f in findings]
     with db.connection() as conn:
         with conn.cursor() as cur:
@@ -653,9 +668,15 @@ def save(findings, end_missing):
                             (f["kind"], f["key"], f["title"], json.dumps(f["legs"]), f["cost"],
                              f["payout"], f["edge"], f["edge_net"], f["edge_net"], f["size"],
                              f["closes_at"], f.get("note"), f.get("relation")))
-            if end_missing:
-                cur.execute("UPDATE scan_findings SET ended_at = now()"
-                            " WHERE ended_at IS NULL AND NOT (key = ANY(%s))", (keys,))
+            cur.execute("SELECT finding_id, kind, key, legs FROM scan_findings WHERE ended_at IS NULL"
+                        " AND NOT (key = ANY(%s))", (keys,))
+            gone = []
+            for fid, kind, key, legs in cur.fetchall():
+                base = key.rsplit(":", 1)[0] if kind == "cross" else key
+                if base not in possible or all(x["id"] in priced for x in legs):
+                    gone.append(fid)
+            if gone:
+                cur.execute("UPDATE scan_findings SET ended_at = now() WHERE finding_id = ANY(%s)", (gone,))
             cur.execute("DELETE FROM scan_findings WHERE ended_at < now() - %s * interval '1 day'",
                         (KEEP_DAYS,))
 
