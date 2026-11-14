@@ -3580,6 +3580,8 @@ SCAN_PAGE = """<!doctype html>
     <h4>Then</h4>
     <table>
       <tr><td>After fees</td><td><code>edge &minus; &Sigma; fee of each purchase</code></td></tr>
+      <tr><td>Per year</td><td><code>(after fees / cost) &times; 365 / days until it pays out</code> &mdash; the money is tied up until the
+        last market settles, so compare this with what it would earn elsewhere (a 9&cent; edge paid in two years is under 5% a year)</td></tr>
       <tr><td>Size</td><td>the fewest contracts on offer at those prices among the purchases (Kalshi says; Polymarket's listing does not, so its purchases are left out)</td></tr>
       <tr><td>Gap between the venues</td><td><code>|mid<sub>K</sub> &minus; mid<sub>P</sub>|</code>, or <code>|mid<sub>K</sub> &minus; (1 &minus; mid<sub>P</sub>)|</code> for opposite questions; not locked in</td></tr>
     </table>
@@ -3642,7 +3644,7 @@ SCAN_PAGE = """<!doctype html>
 """
 SCAN_TABLE = """<div class="wrapt"><table class="sc">
 <tr><th>kind</th><th>what to buy</th><th class="n">cost</th><th class="n">pays</th><th class="n">edge</th>
-<th class="n">after fees</th><th class="n">size</th><th class="n">pays out</th><th class="n">seen for</th></tr>
+<th class="n">after fees</th><th class="n" title="after fees, per year on the money tied up until it pays out">per year</th><th class="n">size</th><th class="n">pays out</th><th class="n">seen for</th></tr>
 {% for f in rows %}<tr>
   <td><span class="kind k-{{ f.kind }}">{{ KINDS[f.kind] }}</span>{% if f.relation == 'complement' %}<br><span class="kind">opposite</span>{% endif %}</td>
   <td class="legs">{% for x in f.legs %}<div><span class="venue {{ 'v-k' if x.venue == 'kalshi' else 'v-p' }}">{{ 'K' if x.venue == 'kalshi' else 'P' }}</span><span class="side">{{ x.side|upper }}</span>
@@ -3650,6 +3652,7 @@ SCAN_TABLE = """<div class="wrapt"><table class="sc">
       {% if f.note %}<div class="note">{{ f.note }}</div>{% endif %}</td>
   <td class="n">${{ '%.3f'|format(f.cost) }}</td><td class="n">${{ '%g'|format(f.payout) }}</td>
   <td class="n">{{ cents(f.edge) }}</td><td class="n {{ 'pos' if f.edge_net > 0 else 'neg' }}">{{ cents(f.edge_net) }}</td>
+  <td class="n">{{ '%.1f%%'|format(f.yearly * 100) if f.yearly is not none else '&ndash;'|safe }}</td>
   <td class="n">{{ '{:,.0f}'.format(f.size) if f.size is not none else '&ndash;'|safe }}</td>
   <td class="n">{{ f.pays_out }}</td><td class="n">{{ f.seen }}</td></tr>{% endfor %}
 </table></div>"""
@@ -3676,13 +3679,14 @@ def scan_page():
             return None
     state["round_ago"], state["pairs_ago"] = ago(state.get("round_at")), ago(state.get("pairs_at"))
     try:
-        rows = db.query("SELECT * FROM scan_findings WHERE ended_at IS NULL ORDER BY edge_net DESC LIMIT 500")
+        rows = db.query("SELECT * FROM scan_findings WHERE ended_at IS NULL"
+                        " ORDER BY yearly DESC NULLS LAST, edge_net DESC LIMIT 500")
         ended = db.query("SELECT * FROM scan_findings WHERE ended_at > now() - interval '1 day'"
                          " ORDER BY ended_at DESC LIMIT 200")
     except Exception:
         rows, ended = [], []
     for f in rows:
-        for k in ("cost", "payout", "edge", "edge_net", "size", "best_edge_net"):
+        for k in ("cost", "payout", "edge", "edge_net", "size", "best_edge_net", "yearly"):
             f[k] = float(f[k]) if f[k] is not None else None
         f["seen"] = _human_delta(now - f["first_seen"])
         f["pays_out"] = f["closes_at"].strftime("%d %b %Y") if f["closes_at"] else "–"

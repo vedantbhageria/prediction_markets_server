@@ -89,6 +89,7 @@ def main():
     deadlines = [{"id": d, "group_id": f"EV-{d}", "series": "SER", "kind": "deadline", "subject": None,
                   "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
                   "template": "Will X happen by ⟨date⟩?", "bid": b, "ask": b + 0.02,
+                  "wording": "Will X happen by " + {"MAR": "March 31, 2027", "JUN": "June 30, 2027"}[d] + "?",
                   "close_time": __import__("datetime").datetime.fromisoformat(w + "T23:59:00+00:00")}
                  for d, w, b in (("MAR", "2027-03-31", 0.30), ("JUN", "2027-06-30", 0.25))]
     chains = list(S.ladder_order(deadlines).values())
@@ -115,10 +116,11 @@ def main():
     vague = [{"id": d, "group_id": f"E{d}", "series": "IPH", "kind": "deadline", "subject": None,
               "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
               "template": "Will Apple release iPhone 18 before ⟨date⟩?",
+              "wording": "Will Apple release iPhone 18 before " + {"JAN": "Jan 1, 2027", "APR": "Apr 1, 2027"}[d] + "?",
               "close_time": datetime(*c, tzinfo=timezone.utc), "bid": b, "ask": b + 0.02}
              for d, w, c, b in (("JAN", "2027", (2027, 1, 1), 0.02), ("APR", "2027-04", (2027, 4, 1), 0.81))]
     chain = list(S.ladder_order(vague).values())[0]
-    check("deadlines are ordered by when they close, not a year read from the wording",
+    check("deadlines are ordered by the date in their own wording",
           [r["id"] for r in chain] == ["APR", "JAN"], [r["id"] for r in chain])
     check("...so a sensible pair of prices is not a finding", S.best_violation(chain, lambda r: r)[0] < 0)
     teams = [dict(rows[0], id="NIG", template="Niger wins by more than ⟨n⟩ goals?", low=1.5),
@@ -168,12 +170,20 @@ def main():
     check("the same deadline said two ways is a pair",
           S.related(e1, dict(e2, title="Will Ethereum hit $3k by December 31, 2026?")) is not None)
     S.R.relate = real
-    check("direction comes from the wording",
-          S.direction("Will EUR/USD hit 1.00 (Low) in 2026?", "greater") is False
-          and S.direction("Bitcoin above $70,000", "less") is True
+    check("direction is the record's, and the wording can veto it",
+          S.direction("Will EUR/USD hit 1.00 (Low) in 2026?", "greater") is None
+          and S.direction("Bitcoin above $70,000", "greater") is True
+          and S.direction("Bitcoin above $70,000", "less") is None
+          and S.direction("How many will New York lose? | At least 23", "less") is None
           and S.direction("Will exactly 6 Starship launches reach space?", "greater") is None
-          and S.direction("Will Trump's approval rating hit 30%?", "greater") is None
-          and S.direction("How many launches", "greater") is True)
+          and S.direction("debut in the top 10 of the leaderboard", "less") is None
+          and S.direction("Jacksonville: #4 seed or better", "less") is None
+          and S.direction("How many launches", "greater") is True
+          and S.direction("Bitcoin below $50,000", "less") is False)
+    from datetime import timedelta
+    soon = (S.now_utc() + timedelta(days=730)).isoformat()
+    check("9 cents on 91 over two years is under 5% a year", 0.045 < S.yearly(0.09, 0.91, soon) < 0.05)
+    check("no closing date, no yearly figure", S.yearly(0.09, 0.91, None) is None)
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 

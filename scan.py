@@ -336,25 +336,33 @@ def deadline(title):
     return None
 
 
-GOES_UP = re.compile(r"\b(above|over|exceeds?|more than|at least|or (more|better|higher|above)|higher than|"
+GOES_UP = re.compile(r"\b(above|over|exceeds?|more than|at least|or (more|higher|above)|higher than|"
                      r"greater than)|\(high\)|\d\+", re.I)
 GOES_DOWN = re.compile(r"\b(below|under|less than|at most|or (less|fewer|lower|below)|lower than|fewer than|"
                        r"dips?|drops?|falls?)|\(low\)", re.I)
-NOT_A_RUNG = re.compile(r"\b(exactly|between|hit|hits|reach|reaches|touch|touches)\b", re.I)
+NOT_A_RUNG = re.compile(r"\b(exactly|between|hit|hits|reach|reaches|touch|touches|top \d+|seed|rank(ed)?|"
+                        r"or better|or worse|place)\b", re.I)
+# "Ceasefire continues through December": the later date is the harder one.
+LASTING = re.compile(r"\b(continues?|remains?|stays?|still|lasts?|holds?|survives?|through)\b", re.I)
 
 
 def direction(wording, comparator):
     """Which way a threshold question points -- True up, False down -- or
-    None where it cannot be relied on. Read from the wording first: "hit
-    1.00 (Low)" is a fall whatever the record says, "exactly 6" is no rung
-    of a ladder at all, and a bare "hit 30%" could be a rise or a fall."""
+    None where it cannot be relied on. The record's comparator decides, and
+    the wording can only veto it: "hit 1.00 (Low)" recorded as a rise,
+    "at least 23 lost" recorded as "fewer than 100 remain" (the two numbers
+    run opposite ways), "exactly 6", a bare "hit 30%", "top 10" and "#4 seed
+    or better" are all left out rather than guessed at."""
     w = wording or ""
-    up, down = bool(GOES_UP.search(w)), bool(GOES_DOWN.search(w))
-    if up != down:
-        return up
-    if up and down or NOT_A_RUNG.search(w):
+    if NOT_A_RUNG.search(w):
         return None
-    return comparator in UP
+    up, down = bool(GOES_UP.search(w)), bool(GOES_DOWN.search(w))
+    base = comparator in UP
+    if up and down:
+        return None
+    if (up or down) and up != base:
+        return None
+    return base
 
 
 def related(k, p):
@@ -547,11 +555,15 @@ def ladder_order(rows):
             # series ("by March", "by June"), so the series is the ladder. Ordered
             # by when each market closes (its deadline), not by the date read
             # from the wording, which is sometimes only a year ("before 2027").
-            if not r.get("close_time"):
+            # The date in the market's own wording orders the rungs; without
+            # one, nothing is assumed (two markets of one event often share a
+            # closing time, and "before 2027" is not "2027").
+            end = deadline(r.get("wording"))
+            if end is None or LASTING.search(r.get("wording") or ""):
                 continue
             key = ("d", r.get("series") or r["group_id"], r["template"], R.norm(r.get("entity")), shape(r.get("wording")))
-            r["_rank"] = r["close_time"]
-            rank = -r["close_time"].timestamp()
+            r["_rank"] = end
+            rank = -end.toordinal()
         groups.setdefault(key, []).append((rank, r))
     return {k: [r for _, r in sorted(v, key=lambda x: x[0])] for k, v in groups.items() if len(v) > 1}
 
@@ -624,6 +636,18 @@ def fresh(kalshi_ids, poly_ids, stop=None):
     return quotes, problems
 
 
+def yearly(edge_net, cost, closes_at):
+    """What the edge after fees comes to per year on the money tied up,
+    until the last market closes (simple, not compounded), or None."""
+    try:
+        days = (datetime.fromisoformat(closes_at) - now_utc()).total_seconds() / 86400
+    except (TypeError, ValueError):
+        return None
+    if days <= 0 or not cost or cost <= 0:
+        return None
+    return round(edge_net / cost * 365 / max(days, 1), 4)
+
+
 def titles(findings, gaps):
     """Readable names for every market mentioned."""
     k = {x["id"] for f in findings for x in f["legs"] if x["venue"] == "kalshi"} | \
@@ -692,6 +716,7 @@ def run_round(stop):
             x["closes"] = closes.isoformat() if closes else None
         ends = [x["closes"] for x in f["legs"] if x["closes"]]
         f["closes_at"] = max(ends) if ends else None
+        f["yearly"] = yearly(f["edge_net"], f["cost"], f["closes_at"])
         f["title"] = f["legs"][0]["title"]
     for g in gaps:
         g["k_title"] = names.get(("kalshi", g["kalshi"]), (g["kalshi"],))[0]
@@ -736,17 +761,18 @@ def save(findings, possible, priced):
             for f in findings:
                 cur.execute("""
                     INSERT INTO scan_findings (kind, key, title, legs, cost, payout, edge, edge_net,
-                                               best_edge_net, size, closes_at, note, relation)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                               best_edge_net, size, closes_at, note, relation, yearly)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (key) WHERE ended_at IS NULL DO UPDATE SET
                         title = EXCLUDED.title, legs = EXCLUDED.legs, cost = EXCLUDED.cost,
                         payout = EXCLUDED.payout, edge = EXCLUDED.edge, edge_net = EXCLUDED.edge_net,
                         best_edge_net = GREATEST(scan_findings.best_edge_net, EXCLUDED.edge_net),
                         size = EXCLUDED.size, closes_at = EXCLUDED.closes_at, note = EXCLUDED.note,
+                        yearly = EXCLUDED.yearly,
                         last_seen = now()""",
                             (f["kind"], f["key"], f["title"], json.dumps(f["legs"]), f["cost"],
                              f["payout"], f["edge"], f["edge_net"], f["edge_net"], f["size"],
-                             f["closes_at"], f.get("note"), f.get("relation")))
+                             f["closes_at"], f.get("note"), f.get("relation"), f.get("yearly")))
             cur.execute("SELECT finding_id, kind, key, legs FROM scan_findings WHERE ended_at IS NULL"
                         " AND NOT (key = ANY(%s))", (keys,))
             gone = []

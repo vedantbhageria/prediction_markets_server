@@ -543,5 +543,9 @@ CREATE TABLE IF NOT EXISTS scan_findings (
     ended_at       TIMESTAMPTZ
 );
 
+-- edge_net / cost per year until the last market closes: what the money
+-- tied up earns, to hold against simply keeping it in the bank.
+ALTER TABLE scan_findings ADD COLUMN IF NOT EXISTS yearly NUMERIC(12, 4);
+
 CREATE UNIQUE INDEX IF NOT EXISTS scan_findings_open_idx ON scan_findings (key) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS scan_findings_ended_idx ON scan_findings (ended_at);
