@@ -57,7 +57,7 @@ import re
 import signal
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import db
 import paths
@@ -311,6 +311,52 @@ def _abbreviates(a, b):
             and long_[len(short) - 1].startswith(short[-1]))
 
 
+MONTH_NO = {m: i + 1 for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
+DATED = re.compile(r"\b(before|by|until|through|on)\s+(?:the end of\s+)?([a-z]{3})[a-z]*\.?\s+(\d{1,2})"
+                   r"(?:st|nd|rd|th)?,?\s+(\d{4})", re.I)
+YEARED = re.compile(r"\b(before|by|in|during|by the end of|end of)\s+(\d{4})\b", re.I)
+
+
+def deadline(title):
+    """The last day a question's wording says it runs to, or None: "before
+    Jan 1, 2027" and "before 2027" are 31 Dec 2026; "in 2026" is too."""
+    t = title or ""
+    m = DATED.search(t)
+    if m and m.group(2).lower() in MONTH_NO:
+        try:
+            d = date(int(m.group(4)), MONTH_NO[m.group(2).lower()], int(m.group(3)))
+        except ValueError:
+            return None
+        return d - timedelta(days=1) if m.group(1).lower() == "before" else d
+    m = YEARED.search(t)
+    if m:
+        y = int(m.group(2))
+        return date(y - 1, 12, 31) if m.group(1).lower() == "before" else date(y, 12, 31)
+    return None
+
+
+GOES_UP = re.compile(r"\b(above|over|exceeds?|more than|at least|or (more|better|higher|above)|higher than|"
+                     r"greater than)|\(high\)|\d\+", re.I)
+GOES_DOWN = re.compile(r"\b(below|under|less than|at most|or (less|fewer|lower|below)|lower than|fewer than|"
+                       r"dips?|drops?|falls?)|\(low\)", re.I)
+NOT_A_RUNG = re.compile(r"\b(exactly|between|hit|hits|reach|reaches|touch|touches)\b", re.I)
+
+
+def direction(wording, comparator):
+    """Which way a threshold question points -- True up, False down -- or
+    None where it cannot be relied on. Read from the wording first: "hit
+    1.00 (Low)" is a fall whatever the record says, "exactly 6" is no rung
+    of a ladder at all, and a bare "hit 30%" could be a rise or a fall."""
+    w = wording or ""
+    up, down = bool(GOES_UP.search(w)), bool(GOES_DOWN.search(w))
+    if up != down:
+        return up
+    if up and down or NOT_A_RUNG.search(w):
+        return None
+    return comparator in UP
+
+
 def related(k, p):
     """The relation between a Kalshi and a Polymarket record if it is one a
     trade can lean on, else None. Stricter than the title-matching panel: a
@@ -332,6 +378,11 @@ def related(k, p):
     if k.get("template") and p.get("template") and R.question_similarity(k, p)[0] < PAIR_WORDING:
         return None
     if bool(DRAW.search(k.get("title") or "")) != bool(DRAW.search(p.get("title") or "")):
+        return None
+    # The date each question runs to, where its wording gives one: "before
+    # Mar 1, 2028" is not the same question with no date, or with another.
+    da, db_ = deadline(k.get("title")), deadline(p.get("title"))
+    if (da is None) != (db_ is None) or (da and abs((da - db_).days) > 1):
         return None
     if {k.get("kind"), p.get("kind")} <= {"outcome", "matchup"}:
         a, b = R.words(k.get("title") or ""), R.words(p.get("title") or "")
@@ -480,7 +531,9 @@ def ladder_order(rows):
         if r["kind"] == "threshold":
             if r["low"] is None:
                 continue
-            up = r["comparator"] in UP
+            up = direction(r.get("wording"), r["comparator"])
+            if up is None:
+                continue
             # The template too: "Niger wins by more than 1.5 goals" and
             # "Morocco wins by more than 2.5 goals" share a subject but are not
             # one ladder.

@@ -153,6 +153,27 @@ def main():
     S.R.relate = real
     big = S.cross(q("kalshi", "K", 0.0, 0.01), q("poly", "0xP", 0.95, 0.98), "identical")
     check("a huge cross-venue edge is flagged as a likely wrong pair", big and "not the same" in big[0]["note"])
+    D = S.deadline
+    check("deadlines are read from the wording",
+          D("Will X happen before Jan 1, 2027?") == D("Will X happen before 2027?") == D("X by December 31, 2026?")
+          == D("Will X happen in 2026?") and D("Will Trump endorse Vance?") is None
+          and str(D("endorse Vance before Mar 1, 2028?")) == "2028-02-29")
+    S.R.relate = lambda a, b: ("identical", "same")
+    v1 = {"kind": "deadline", "title": "Will Trump endorse Vance in the 2028 presidential election before Mar 1, 2028?"}
+    v2 = {"kind": "deadline", "title": "Will Trump endorse Vance in the 2028 US Presidential election?"}
+    check("a question with a deadline is not the one without", S.related(v1, v2) is None)
+    e1 = {"kind": "threshold", "title": "Will Ethereum exceed $3,000 before 2027?"}
+    e2 = {"kind": "threshold", "title": "Will Ethereum hit $3k by December 31, 2027?"}
+    check("...nor one a year later", S.related(e1, e2) is None)
+    check("the same deadline said two ways is a pair",
+          S.related(e1, dict(e2, title="Will Ethereum hit $3k by December 31, 2026?")) is not None)
+    S.R.relate = real
+    check("direction comes from the wording",
+          S.direction("Will EUR/USD hit 1.00 (Low) in 2026?", "greater") is False
+          and S.direction("Bitcoin above $70,000", "less") is True
+          and S.direction("Will exactly 6 Starship launches reach space?", "greater") is None
+          and S.direction("Will Trump's approval rating hit 30%?", "greater") is None
+          and S.direction("How many launches", "greater") is True)
     check("Kalshi's year-less dates take the closing year",
           S.record({"when_at": "--12-17", "close_time": date(2026, 12, 17)})["when"] == "2026-12-17")
 
