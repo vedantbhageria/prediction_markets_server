@@ -229,6 +229,19 @@ END $$;
 
 CREATE INDEX IF NOT EXISTS poly_candles_ts_idx ON poly_candles (ts);
 
+-- Each market's newest candle, kept by aggregate.py in the statement that
+-- writes the candles. Read from poly_candles it costs a lookup in every daily
+-- chunk: 1.3 s for the 600 markets the viewer's nearby panel ranks. Filled
+-- from poly_candles by aggregate.py when empty -- not here: that takes about
+-- 30 s, and this file is applied in one transaction whose locks would block
+-- readers for as long. fillfactor leaves room on each page so an update can
+-- stay on its page (neither column is indexed).
+CREATE TABLE IF NOT EXISTS poly_last_price (
+    condition_id  TEXT PRIMARY KEY REFERENCES poly_markets (condition_id) ON DELETE CASCADE,
+    ts            TIMESTAMPTZ NOT NULL,
+    close         NUMERIC(12, 6)
+) WITH (fillfactor = 90);
+
 -- Every Polymarket trade, as its taker's order filled: one row per taker
 -- order, so volume is counted once. Kept for the retention window, like the
 -- markets. No foreign key: the feed carries trades for markets discovery has

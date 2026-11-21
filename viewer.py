@@ -2397,6 +2397,10 @@ def manage_purge():
                 cur.execute(f"DELETE FROM poly_candles WHERE condition_id IN {old_poly}",
                             (cutoff,))
                 counts["poly candles"] = cur.rowcount
+                # A market kept without its candles has no last price either
+                # (one deleted with them goes from poly_last_price by cascade).
+                cur.execute(f"DELETE FROM poly_last_price WHERE condition_id IN {old_poly}",
+                            (cutoff,))
                 if not candles_only:
                     cur.execute(f"DELETE FROM poly_trades WHERE condition_id IN {old_poly}",
                                 (cutoff,))
@@ -3951,8 +3955,7 @@ def series_feed():
     if name in POLY:
         a = db.query("""SELECT p.condition_id AS id, p.event_id, e.title AS label,
                                COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
-                               (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
-                                 ORDER BY c.ts DESC LIMIT 1) AS last
+                               (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last
                         FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
                         WHERE p.condition_id = %s""", (ident,))
         if not a or not a[0]["event_id"]:
@@ -3963,8 +3966,7 @@ def series_feed():
             SELECT p.condition_id AS id, p.question AS title, p.raw->>'groupItemTitle' AS sub,
                    NULL AS event_title, COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                    p.volume, NOT COALESCE(p.closed, false) AS open,
-                   COALESCE((SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
-                             ORDER BY c.ts DESC LIMIT 1), NULLIF(p.raw->>'lastTradePrice', '')::numeric) AS last
+                   COALESCE((SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id), NULLIF(p.raw->>'lastTradePrice', '')::numeric) AS last
             FROM poly_markets p WHERE p.event_id = %s
             ORDER BY abs(EXTRACT(EPOCH FROM COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) - %s)) NULLS LAST
             LIMIT {SERIES_ROWS}""", (a["event_id"], a["close"]))
@@ -4076,8 +4078,7 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
         anchor = db.query(
             "SELECT COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS t,"
             " p.question AS title, e.category,"
-            " (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id"
-            "   ORDER BY c.ts DESC LIMIT 1) AS last"
+            " (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last"
             " FROM poly_markets p LEFT JOIN poly_events e USING (event_id)"
             " WHERE p.condition_id = %s", (ident,))
     else:
@@ -4146,8 +4147,7 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
         SELECT p.condition_id AS id, p.question AS title, e.category,
                COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                p.volume, 'Polymarket' AS venue,
-               (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
-                 ORDER BY c.ts DESC LIMIT 1) AS last
+               (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last
         FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
         WHERE {' AND '.join(where_p)}
         ORDER BY p.volume DESC NULLS LAST LIMIT {pool}""", tuple(args_p))

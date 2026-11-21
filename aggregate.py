@@ -83,9 +83,43 @@ WITH d AS (
         close = EXCLUDED.close, volume = EXCLUDED.volume, notional = EXCLUDED.notional,
         trades = EXCLUDED.trades
     RETURNING 1
+), latest AS (
+    -- each market's newest candle in this batch, for poly_last_price; a
+    -- rebuild of an older minute never moves it back
+    INSERT INTO poly_last_price AS lp (condition_id, ts, close)
+    SELECT DISTINCT ON (condition_id) condition_id, minute, cl FROM c
+    ORDER BY condition_id, minute DESC
+    ON CONFLICT (condition_id) DO UPDATE SET ts = EXCLUDED.ts, close = EXCLUDED.close
+    WHERE EXCLUDED.ts >= lp.ts
 )
 SELECT count(*) FROM written
 """
+
+
+FILL_LAST = """
+INSERT INTO poly_last_price AS lp (condition_id, ts, close)
+SELECT DISTINCT ON (condition_id) condition_id, ts, close FROM poly_candles
+ORDER BY condition_id, ts DESC
+ON CONFLICT (condition_id) DO UPDATE SET ts = EXCLUDED.ts, close = EXCLUDED.close
+WHERE EXCLUDED.ts > lp.ts
+"""
+
+
+def fill_last_prices():
+    """poly_last_price from poly_candles, once: while it is empty (new).
+    About 30 s for 400k markets; a failure (a market pruned mid-fill) leaves
+    it empty, and the next start tries again."""
+    if db.query("SELECT 1 FROM poly_last_price LIMIT 1"):
+        return
+    log.info("filling poly_last_price from poly_candles")
+    try:
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(FILL_LAST)
+                n = cur.rowcount
+        log.info("poly_last_price: %s markets", f"{n:,}")
+    except Exception as exc:
+        log.warning("filling poly_last_price failed: %s: %s", type(exc).__name__, exc)
 
 
 def make(limit=BATCH):
@@ -175,6 +209,7 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     store.ensure_schema()
+    fill_last_prices()
     if args.rebuild:
         if not args.since:
             parser.error("--rebuild needs --from")
