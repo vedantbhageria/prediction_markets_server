@@ -112,8 +112,25 @@ def main():
     check("the same name is", S.related(dict(win, title="Barcelona vs Villarreal winner: Barcelona"),
                                         dict(win, title="Will Barcelona win vs Villarreal?")) is not None)
     S.R.relate = real
+    # The November 2026 unemployment buckets, as their records were stored.
+    k_rate = {"kind": "outcome", "subject": None, "comparator": "is", "placeholder": False,
+              "template": "Unemployment rate in ⟨date⟩ 26?", "when": "2026-11-20", "when_kind": "within"}
+    p_rate = dict(k_rate, template="Will the ⟨date⟩ 26 unemployment rate be ⟨x⟩?", when_kind="on")
+    check("'4.1' and '4.1%' are the same outcome",
+          S.R.relate(dict(k_rate, entity="4.1"), dict(p_rate, entity="4.1%"))[0] == "same_outcome")
+    for rng in ("≤3.8%", "3.8% or less", "at most 3.8%"):
+        label, why = S.R.relate(dict(k_rate, entity="3.8"),
+                                dict(p_rate, entity=rng, template="Will the ⟨date⟩ 26 unemployment rate be ≤⟨n⟩?"))
+        check(f"exactly 3.8% is not the same outcome as '{rng}'", label != "same_outcome", (label, why))
+    label, why = S.R.relate(dict(k_rate, entity="4.6"), dict(p_rate, entity="≥4.6%"))
+    check("exactly 4.6% sits inside '≥4.6%': nested, not a pair", label == "nested" and "range" in why,
+          (label, why))
+    check("'4.6%+' is a range", S.R.bound("4.6%+") == "up" and S.R.bound("10+") == "up")
+    check("'≤3.8%' and '≥3.8%' are not the same outcome",
+          S.R.relate(dict(p_rate, entity="≤3.8%"), dict(p_rate, entity="≥3.8%"))[0] != "same_outcome")
+    check("a plain name is not a range", S.R.bound("Javier Milei") is None and S.R.bound("4.1%") is None)
     from datetime import datetime, timezone
-    vague = [{"id": d, "group_id": f"E{d}", "series": "IPH", "kind": "deadline", "subject": None,
+    vague =[{"id": d, "group_id": f"E{d}", "series": "IPH", "kind": "deadline", "subject": None,
               "comparator": None, "low": None, "unit": None, "when_at": w, "when_kind": "by",
               "template": "Will Apple release iPhone 18 before ⟨date⟩?",
               "wording": "Will Apple release iPhone 18 before " + {"JAN": "Jan 1, 2027", "APR": "Apr 1, 2027"}[d] + "?",
