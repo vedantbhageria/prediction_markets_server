@@ -9,6 +9,7 @@ VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
 
 import argparse
 import csv
+import gzip
 import io
 import json
 import hashlib
@@ -323,6 +324,30 @@ def same_site_only():
         ours = {request.host, request.headers.get("X-Forwarded-Host")}
         ok = not origin or urlsplit(origin).netloc in ours
     return None if ok else Response("Refused: this request came from another site.", 403)
+
+
+# Pages run to 200-600 KB of HTML and the viewer is often reached over a slow
+# relay, so whatever compresses well is sent gzipped (8-12x smaller). Streamed
+# responses (the CSV exports) are left alone: they go out row by row.
+GZIP_TYPES = {"text/html", "text/plain", "text/css", "text/csv", "text/javascript",
+              "application/javascript", "application/json", "application/manifest+json",
+              "image/svg+xml"}
+
+
+@app.after_request
+def gzip_response(response):
+    if (response.status_code != 200 or response.is_streamed or response.direct_passthrough
+            or response.mimetype not in GZIP_TYPES or "Content-Encoding" in response.headers):
+        return response
+    response.vary.add("Accept-Encoding")
+    if "gzip" not in request.headers.get("Accept-Encoding", "").lower():
+        return response
+    data = response.get_data()
+    if len(data) < 1024:
+        return response
+    response.set_data(gzip.compress(data, compresslevel=6))
+    response.headers["Content-Encoding"] = "gzip"
+    return response
 
 
 # Polymarket keys on condition_id where Kalshi keys on ticker.
@@ -3703,7 +3728,7 @@ def scan_page():
 
     def table(found):
         return Markup(app.jinja_env.from_string(SCAN_TABLE).render(rows=found, c=c, cents=cents,
-                                                                    KINDS=SCAN_KINDS, WHY=SCAN_WHY))
+                                                                    KINDS=SCAN_KINDS))
     import check as daily
     return render_template_string(
         SCAN_PAGE, state=state, live=[f for f in rows if f["edge_net"] > 0 and f["kind"] != "set_buy"],
@@ -3925,7 +3950,7 @@ def series_feed():
         return int(t.timestamp() * 1000) if t else None
     if name in POLY:
         a = db.query("""SELECT p.condition_id AS id, p.event_id, e.title AS label,
-                               COALESCE(p.stated_date::timestamptz, p.end_date) AS close,
+                               COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                                (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
                                  ORDER BY c.ts DESC LIMIT 1) AS last
                         FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
@@ -3936,12 +3961,12 @@ def series_feed():
         total = db.query("SELECT count(*) AS n FROM poly_markets WHERE event_id = %s", (a["event_id"],))[0]["n"]
         rows = db.query(f"""
             SELECT p.condition_id AS id, p.question AS title, p.raw->>'groupItemTitle' AS sub,
-                   NULL AS event_title, COALESCE(p.stated_date::timestamptz, p.end_date) AS close,
+                   NULL AS event_title, COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                    p.volume, NOT COALESCE(p.closed, false) AS open,
                    COALESCE((SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
                              ORDER BY c.ts DESC LIMIT 1), NULLIF(p.raw->>'lastTradePrice', '')::numeric) AS last
             FROM poly_markets p WHERE p.event_id = %s
-            ORDER BY abs(EXTRACT(EPOCH FROM COALESCE(p.stated_date::timestamptz, p.end_date) - %s)) NULLS LAST
+            ORDER BY abs(EXTRACT(EPOCH FROM COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) - %s)) NULLS LAST
             LIMIT {SERIES_ROWS}""", (a["event_id"], a["close"]))
         kind, label, page = "event", a["label"] or a["event_id"], "/table/poly_candles?ticker="
     else:
@@ -4049,7 +4074,7 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
     """
     if name in POLY:
         anchor = db.query(
-            "SELECT COALESCE(p.stated_date::timestamptz, p.end_date) AS t,"
+            "SELECT COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS t,"
             " p.question AS title, e.category,"
             " (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id"
             "   ORDER BY c.ts DESC LIMIT 1) AS last"
@@ -4084,7 +4109,10 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
     if "time" in wants and a["t"]:
         span = timedelta(hours=hours)
         where_k.append("m.close_time BETWEEN %s AND %s")
-        where_p.append("COALESCE(p.stated_date::timestamptz, p.end_date) BETWEEN %s AND %s")
+        # Same expression as poly_markets_close_idx. stated_date is a DATE and
+        # DATE -> timestamptz depends on the session zone, which Postgres will
+        # not index; naming the zone (the one db.py sets) makes it indexable.
+        where_p.append("COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) BETWEEN %s AND %s")
         args_k += [a["t"] - span, a["t"] + span]
         args_p += [a["t"] - span, a["t"] + span]
     if "price" in wants:
@@ -4116,7 +4144,7 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
 
     poly = db.query(f"""
         SELECT p.condition_id AS id, p.question AS title, e.category,
-               COALESCE(p.stated_date::timestamptz, p.end_date) AS close,
+               COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                p.volume, 'Polymarket' AS venue,
                (SELECT c.close FROM poly_candles c WHERE c.condition_id = p.condition_id
                  ORDER BY c.ts DESC LIMIT 1) AS last

@@ -191,6 +191,12 @@ CREATE TABLE IF NOT EXISTS poly_markets (
 
 CREATE INDEX IF NOT EXISTS poly_markets_event_idx ON poly_markets (event_id);
 CREATE INDEX IF NOT EXISTS poly_markets_end_idx ON poly_markets (end_date);
+-- When a question resolves: the date it names, else end_date. The viewer's
+-- nearby panel filters on this; the zone is spelled out because DATE ->
+-- timestamptz otherwise depends on the session and cannot be indexed. It must
+-- match the viewer's expression exactly to be used.
+CREATE INDEX IF NOT EXISTS poly_markets_close_idx
+    ON poly_markets ((COALESCE((stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), end_date)));
 
 -- One row per market per minute, made by aggregate.py from poly_trades: the
 -- price of the market's first outcome (its yes_token_id -- a trade in the other
