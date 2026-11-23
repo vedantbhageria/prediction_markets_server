@@ -86,6 +86,7 @@ import monitor
 import paths
 import poly
 import ratelimit
+import settings
 import store
 import venues
 
@@ -120,6 +121,8 @@ PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.
             "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
             "match": "match.py", "viewer": "viewer.py", "api": "uvicorn api.main",
             "scan": "scan.py"}
+if not settings.ALWAYS_COLLECT:                 # candles on demand: the collectors stay stopped
+    PROGRAMS = {k: v for k, v in PROGRAMS.items() if k not in settings.COLLECTORS}
 SAMPLE = 12                     # markets re-read per venue
 OK, WARN, FAIL = "ok", "warn", "fail"
 ORDER = {FAIL: 0, WARN: 1, OK: 2}
@@ -486,6 +489,11 @@ CHECKS = [("freshness", check_freshness), ("programs", check_programs),
           ("poly_candles", check_poly_candles), ("sanity", check_sanity),
           ("venue_api", check_venue_api), ("gaps", check_gaps), ("progress", check_progress),
           ("matching", check_matching), ("api", check_api), ("disk", check_disk)]
+# Without always-on collection there is no fresh data, coverage or backfill to
+# check: only what still runs all the time.
+if not settings.ALWAYS_COLLECT:
+    CHECKS = [(n, f) for n, f in CHECKS
+              if n not in ("freshness", "kalshi_sample", "poly_sample", "poly_candles", "gaps", "progress")]
 
 
 # ---------------------------------------------------------------------------
@@ -642,20 +650,21 @@ def watch_problems(ctx):
     k, p = f["kalshi_live_s"], f["poly_feed_s"]
     stuck = f["candles_waiting"] > 50_000 and f["candles_waiting"] >= state.get("waiting", 0)
     state["waiting"] = f["candles_waiting"]
+    collecting = settings.ALWAYS_COLLECT
     problems = {
         "programs": (f"Stopped: {', '.join(missing)}",
                      "Not running for 10 min and not restarted by itself."
                      f" Look at ~/logs/{missing[0]}.log.") if missing else None,
         "kalshi_live": (f"Kalshi data {_span(k)} behind",
                         f"No new Kalshi prices since {_clock(k)}. If the network is blocking"
-                        " Kalshi, the gap fills by itself once it is back.") if k > LATE else None,
+                        " Kalshi, the gap fills by itself once it is back.") if collecting and k > LATE else None,
         "poly_feed": (f"Polymarket data {_span(p)} behind",
                       f"No new Polymarket trades since {_clock(p)}. If the network is blocking"
                       " Polymarket, the gap fills by itself once it is back.")
-                     if p is not None and p > LATE else None,
+                     if collecting and p is not None and p > LATE else None,
         "aggregate": ("Polymarket candles stuck",
                       f"{f['candles_waiting']:,} minutes waiting for their candle and not going"
-                      " down for 30 min. The aggregate program may be stuck.") if stuck else None,
+                      " down for 30 min. The aggregate program may be stuck.") if collecting and stuck else None,
         "disk": (f"Disk {100 - 100 * free / total:.0f}% full",
                  f"{free / 1024 ** 3:.0f} GB free.") if free / total < 0.10 else None,
     }
@@ -746,9 +755,10 @@ def ping_healthcheck(problems, fresh):
     """One ping to HEALTHCHECK_URL if collection is healthy; nothing otherwise,
     so the service notices the silence. Never retried: a ping that cannot get
     out is exactly what the service is there to notice."""
-    if not HEALTHCHECK_URL or fresh is None or problems.get("programs"):
+    if not HEALTHCHECK_URL or problems.get("programs"):
         return
-    if fresh["kalshi_live_s"] > HEALTHY_WITHIN or (fresh["poly_feed_s"] or 0) > HEALTHY_WITHIN:
+    if settings.ALWAYS_COLLECT and (fresh is None or fresh["kalshi_live_s"] > HEALTHY_WITHIN
+                                    or (fresh["poly_feed_s"] or 0) > HEALTHY_WITHIN):
         return
     try:
         requests.get(HEALTHCHECK_URL, timeout=10)

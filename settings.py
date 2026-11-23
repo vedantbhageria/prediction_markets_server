@@ -39,7 +39,15 @@ VPN_RETRY_SECONDS = _num("VPN_RETRY_SECONDS", 300, float)
 # days. Older ones are deleted with their candles on start and every sync, and
 # on start the window is filled with markets that closed while the collector
 # was not running.
-MARKET_RETENTION_DAYS = _num("MARKET_RETENTION_DAYS", 30)
+MARKET_RETENTION_DAYS = _num("MARKET_RETENTION_DAYS", 60)
+
+# Candles and trades are downloaded when asked for (a market's page, the API's
+# backfill), not collected all the time. With this off, the collectors below
+# are not expected to run: the daily check, the watchdog and the viewer stop
+# looking for fresh data, and deploys leave them stopped. ALWAYS_COLLECT=1 in
+# .env brings the old always-on collection back (and they must be started).
+ALWAYS_COLLECT = os.environ.get("ALWAYS_COLLECT", "").strip().lower() in ("1", "true", "yes")
+COLLECTORS = ("activity", "live", "trades", "backfill")
 MARKET_SYNC_MINUTES = _num("MARKET_SYNC_MINUTES", 15, float)
 MARKET_CATEGORIES = _list("MARKET_CATEGORIES")       # Kalshi only; empty = all
 
@@ -73,7 +81,7 @@ NEW_MARKET_HOURS = _num("NEW_MARKET_HOURS", 2, float)
 FETCH_WORKERS = _num("LIVE_FETCH_WORKERS", 4)
 
 # --- backfill ----------------------------------------------------------------
-BACKFILL_DAYS = _num("BACKFILL_DAYS", 30)
+BACKFILL_DAYS = _num("BACKFILL_DAYS", 60)
 
 # --- Polymarket ----------------------------------------------------------------
 # Its own budget, shared the same way as Kalshi's: every Polymarket request

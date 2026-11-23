@@ -44,6 +44,9 @@ PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.
             "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
             "match": "match.py", "check": "check.py", "api": "api/main.py",
             "viewer": "viewer.py", "scan": "scan.py"}
+import settings  # noqa: E402
+if not settings.ALWAYS_COLLECT:                 # candles on demand: these stay stopped
+    PROGRAMS = {k: v for k, v in PROGRAMS.items() if k not in settings.COLLECTORS}
 NEEDS_VENUES = {"discover", "activity", "live", "trades", "backfill"}
 LAYOUT = {"schema.sql", "timescale.sql", "vector.sql"}
 STATE = ROOT / "data" / "state" / "deployed.json"

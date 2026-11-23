@@ -5744,7 +5744,10 @@ def _freshness():
 
 @app.route("/freshness")
 def freshness():
-    """Is collection current? For the line every page shows when it is not."""
+    """Is collection current? For the line every page shows when it is not.
+    With candles on demand there is nothing to be behind."""
+    if not settings.ALWAYS_COLLECT:
+        return jsonify({"stale": False})
     try:
         return jsonify(_cached(("freshness",), 60, _freshness))
     except Exception:

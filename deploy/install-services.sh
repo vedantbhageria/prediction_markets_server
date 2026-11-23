@@ -12,7 +12,9 @@ set -euo pipefail
 
 USER_NAME=theonealpha
 APP=/home/$USER_NAME/prediction_markets_server
-PROGRAMS="discover activity live trades aggregate backfill match check api viewer scan"
+# activity, live, trades and backfill are left out: candles are downloaded on
+# demand (settings.ALWAYS_COLLECT). Add them back here to collect all the time.
+PROGRAMS="discover aggregate match check api viewer scan"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "run it with sudo: sudo bash deploy/install-services.sh" >&2
