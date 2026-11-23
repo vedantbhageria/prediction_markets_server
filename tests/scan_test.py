@@ -41,6 +41,11 @@ def main():
     check("no bid, no NO to buy", S.leg(q("kalshi", "K", None, 0.5), "no") is None)
     check("a closed market cannot be bought", S.leg(dict(k, open=False), "yes") is None)
     check("Kalshi's fee is 0.07 x p x (1 - p)", abs(S.fee(k, 0.5) - 0.0175) < 1e-9)
+    check("...scaled by the series' fee multiplier",
+          abs(S.fee(dict(k, fee_mult=0.5), 0.5) - 0.00875) < 1e-9 and S.fee(dict(k, fee_mult=0), 0.5) == 0)
+    check("...and 1 where the multiplier is not known", abs(S.fee(dict(k, fee_mult=None), 0.5) - 0.0175) < 1e-9)
+    check("a fee-free series says so on the page",
+          S.leg(dict(k, fee_mult=0), "yes")["fee_rule"].startswith("no fee") and S.leg(dict(k, fee_mult=0), "yes")["fee"] == 0)
     check("Polymarket's fee follows the market's schedule",
           abs(S.fee(q("poly", "P", 0, 0, fees={"rate": 0.04, "exponent": 1}), 0.5) - 0.01) < 1e-9
           and S.fee(q("poly", "P", 0, 0), 0.5) == 0)

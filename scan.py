@@ -105,11 +105,11 @@ def _num(x):
 
 
 def kalshi_quote(m):
-    return {"venue": "kalshi", "id": m.get("ticker"),
+    return {"venue": "kalshi", "id": m.get("ticker"), "event": m.get("event_ticker"),
             "bid": _num(m.get("yes_bid_dollars")), "ask": _num(m.get("yes_ask_dollars")),
             "bid_size": _num(m.get("yes_bid_size_fp")), "ask_size": _num(m.get("yes_ask_size_fp")),
             "open": m.get("status") in ("active", "open"), "closes": m.get("close_time"),
-            "fees": None}
+            "fees": None, "fee_mult": None}
 
 
 def poly_quote(m):
@@ -130,10 +130,17 @@ def poly_quote(m):
             "closes": m.get("endDate"), "fees": fees}
 
 
+def kalshi_mult(q):
+    """The series' fee multiplier (0.5 on some, 0 on fee-free ones); 1, the
+    usual, where it is not known."""
+    m = q.get("fee_mult")
+    return 1.0 if m is None else float(m)
+
+
 def fee(q, price):
     """Estimated taker fee for one contract bought at `price`."""
     if q["venue"] == "kalshi":
-        return KALSHI_FEE * price * (1 - price)
+        return KALSHI_FEE * kalshi_mult(q) * price * (1 - price)
     f = q.get("fees")
     if not f:
         return 0.0
@@ -157,7 +164,11 @@ def leg(q, side):
     basis = (f"the best offer to sell YES (ask) is {q['ask']:.4f}" if side == "yes" else
              f"NO costs 1 - the best bid for YES ({q['bid']:.4f}) = {price:.4f}")
     if q["venue"] == "kalshi":
-        rule, rate = f"{KALSHI_FEE} x p x (1 - p)", KALSHI_FEE
+        mult = kalshi_mult(q)
+        rate = KALSHI_FEE * mult
+        rule = (f"{KALSHI_FEE} x p x (1 - p)" if mult == 1 else
+                "no fee on this series (multiplier 0)" if mult == 0 else
+                f"{KALSHI_FEE} x {mult:g} x p x (1 - p) (series fee multiplier {mult:g})")
     elif q.get("fees"):
         f = q["fees"]
         rule, rate = f"{f['rate']} x (p x (1 - p))^{f['exponent']:g}", f["rate"]
@@ -633,7 +644,25 @@ def fresh(kalshi_ids, poly_ids, stop=None):
                     failed, why = failed + 1, type(exc).__name__
             if failed:
                 problems.append(f"{label}: {failed} of {len(batches)} price requests failed ({why})")
+    fee_multipliers(quotes)
     return quotes, problems
+
+
+def fee_multipliers(quotes):
+    """Each Kalshi quote's series fee multiplier, through its event."""
+    events = sorted({q["event"] for q in quotes.values() if q["venue"] == "kalshi" and q.get("event")})
+    if not events:
+        return
+    try:
+        mult = {r["event_ticker"]: r["m"] for r in db.query(
+            "SELECT e.event_ticker, s.fee_multiplier AS m FROM kalshi_events e"
+            " JOIN kalshi_series s USING (series_ticker) WHERE e.event_ticker = ANY(%s)", (events,))}
+    except Exception as exc:                # an unknown multiplier counts as 1, the usual
+        log.warning("fee multipliers not read: %s: %s", type(exc).__name__, exc)
+        return
+    for q in quotes.values():
+        if q["venue"] == "kalshi":
+            q["fee_mult"] = mult.get(q.get("event"))
 
 
 def yearly(edge_net, cost, closes_at):

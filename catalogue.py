@@ -36,7 +36,7 @@ import store
 import venues
 from db import connection
 
-SERIES_COLS = ["series_ticker", "category", "title", "frequency"]
+SERIES_COLS = ["series_ticker", "category", "title", "frequency", "fee_type", "fee_multiplier"]
 EVENT_COLS = ["event_ticker", "series_ticker", "title", "sub_title", "category",
               "mutually_exclusive", "strike_period", "raw"]
 EVENT_WATCH = ["title", "sub_title", "category", "mutually_exclusive", "strike_period"]
@@ -269,12 +269,13 @@ def _ahead(items, stop=None):
 
 def sync_series(stop=None):
     """Kalshi's full series list, which also fills in placeholder series."""
-    rows = [(s["ticker"], s.get("category"), s.get("title"), s.get("frequency"))
-            for s in venues.kalshi_series()]
+    rows = [(s["ticker"], s.get("category"), s.get("title"), s.get("frequency"),
+             s.get("fee_type"), s.get("fee_multiplier")) for s in venues.kalshi_series()]
     with connection() as conn:
         with conn.cursor() as cur:
             return store.upsert(cur, "kalshi_series", SERIES_COLS, rows,
-                                "series_ticker", ["category", "title", "frequency"])
+                                "series_ticker", ["category", "title", "frequency", "fee_type",
+                                                  "fee_multiplier"])
 
 
 def sync_kalshi(stop=None, categories=None, scan=None, progress=None, checkpoint=None):

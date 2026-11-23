@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS kalshi_series (
     title         TEXT,
     frequency     TEXT
 );
+-- How Kalshi charges on the series' markets: fee_type is quadratic (takers
+-- pay 0.07 x C x p x (1-p)) or quadratic_with_maker_fees (makers pay too),
+-- scaled by fee_multiplier -- 0.5 on some, 0 (no fee) on others.
+ALTER TABLE kalshi_series ADD COLUMN IF NOT EXISTS fee_type TEXT;
+ALTER TABLE kalshi_series ADD COLUMN IF NOT EXISTS fee_multiplier DOUBLE PRECISION;
 
 -- One instance of a series, e.g. "Bitcoin price on Oct 26 at 5pm". Dates stay
 -- on the markets: a fifth of events hold markets that close at different times.
