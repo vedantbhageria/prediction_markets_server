@@ -21,6 +21,7 @@ import db
 import poly
 import ratelimit
 import settings
+from api import bars as bar_maker
 from api import candles as candle_reader
 from api import similar as similar_markets
 from api import config, jobs
@@ -639,6 +640,25 @@ def many_candles(tickers: str = Query(description="up to 100, comma-separated"),
     rows, covered, nxt = _candles(names, interval, start, end, fill, limit, page_token)
     return table(rows, ["ticker"] + candle_reader.COLUMNS, format, key="candles", next_token=nxt,
                  meta={"interval": interval, "fill": fill, "coverage": covered})
+
+
+@router.get("/markets/{ticker}/bars", tags=["candles"],
+            summary="Bars of a few seconds, made from trades when asked (not stored)")
+def market_bars(ticker: str = TICKER,
+                seconds: int = Query(5, description="seconds per bar: 1, 5, 10, 15 or 30"),
+                start: str | None = Query(None, description="ISO 8601 or Unix seconds;"
+                                          " default: an hour before end"),
+                end: str | None = END, fill: Literal["forward", "raw"] = FILL,
+                format: Format = FORMAT):
+    """Kalshi's candles stop at a minute, so these are made from the market's
+    trades for this request: a Kalshi market's are downloaded from Kalshi (one
+    request per 1,000 trades), a Polymarket market's are read from the stored
+    trades. Nothing is saved. A window is at most 24 hours and 20,000 bars.
+    Prices are on the candles' scale (Polymarket: its first outcome); volume
+    is contracts on Kalshi, shares on Polymarket; `trades` counts the fills."""
+    rows, meta = bar_maker.bars(ticker, seconds, parse_time(start, "start"),
+                                parse_time(end, "end"), fill)
+    return table(rows, bar_maker.COLUMNS, format, key="bars", meta=meta)
 
 
 LATEST_COLUMNS = ["ticker", "status", "close_time", "volume", "open_interest", "last_trade_ts",

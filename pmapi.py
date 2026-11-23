@@ -13,6 +13,8 @@ parquet (smaller, and the column types arrive intact).
                                                       # DataFrame indexed by ts
     pm.candles(["A", "B"], "1h", fill="raw")          # long: a ticker column
     pm.closes(["A", "B"], "1h")                       # wide: one close column each
+    pm.bars("KXBTCD-26NOV0117-T70000", 5, start="2026-11-06T19:00Z", end="2026-11-06T20:00Z")
+                                                      # 5-second bars, made from trades now
     job = pm.backfill("KXBTCD-26NOV0117-T70000")      # download it again, now
     pm.wait(job)                                      # ...and wait until done
 
@@ -218,6 +220,24 @@ class Client:
             df = pd.DataFrame(columns=columns)
             df["ts"] = pd.to_datetime(df["ts"], utc=True)
         df["filled"] = df["filled"].astype(bool)
+        return df
+
+    def bars(self, ticker, seconds=5, start=None, end=None, fill="forward"):
+        """Bars of 1, 5, 10, 15 or 30 seconds, made from the market's trades
+        when asked and not stored anywhere: a Kalshi market's trades are
+        downloaded from Kalshi for the call (one request per 1,000), a
+        Polymarket market's read from the stored trades. Indexed by ts, with
+        a trades column; df.attrs["meta"] says where they came from. At most
+        24 hours and 20,000 bars a call; default window: the hour before end.
+        """
+        r = self._get(f"/v1/markets/{ticker}/bars", seconds=seconds, start=_time(start),
+                      end=_time(end), fill=fill, format="json")
+        body = r.json()
+        df = pd.DataFrame(body["bars"], columns=["ts", "open", "high", "low", "close", "volume",
+                                                 "trades", "filled"])
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        df = df.set_index("ts")
+        df.attrs["meta"] = {k: v for k, v in body.items() if k not in ("bars", "next_page_token")}
         return df
 
     def coverage(self, ticker, interval="1m", start=None, end=None):
