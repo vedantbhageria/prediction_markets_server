@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS kalshi_series (
 -- scaled by fee_multiplier -- 0.5 on some, 0 (no fee) on others.
 ALTER TABLE kalshi_series ADD COLUMN IF NOT EXISTS fee_type TEXT;
 ALTER TABLE kalshi_series ADD COLUMN IF NOT EXISTS fee_multiplier DOUBLE PRECISION;
+-- Kalshi's finer labels for the series ('Tennis', 'Basketball', 'Fed'), below
+-- its category; the viewer's category panel searches them.
+ALTER TABLE kalshi_series ADD COLUMN IF NOT EXISTS tags TEXT[];
 
 -- One instance of a series, e.g. "Bitcoin price on Oct 26 at 5pm". Dates stay
 -- on the markets: a fifth of events hold markets that close at different times.

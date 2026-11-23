@@ -93,6 +93,7 @@ def _login_ok(auth):
 SESSION_COOKIE, SESSION_DAYS = "pm_session", 30
 SECRET_FILE = paths.state("viewer.secret")
 OPEN_PATHS = {"/login", "/logout", "/manifest.webmanifest", "/favicon.ico",
+              "/static/pm.css", "/static/pm.js",
               "/icon-180.png", "/icon-192.png", "/icon-512.png"}
 
 
@@ -439,18 +440,11 @@ app.jinja_env.globals["topbar"] = topbar
 # stay hidden until asked for (.help, the ? button) and sections that fold
 # (details.fold, remembered per page in the browser). Dark follows the
 # system unless the theme button picked one.
-app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icon-192.png">
-<link rel="apple-touch-icon" href="/icon-180.png">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Markets">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#15171b" media="(prefers-color-scheme: dark)">
-<style>
- :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
+# The look and the shared script of every page live in two files the browser
+# keeps (/static/pm.css, /static/pm.js), named by their content so a change is
+# fetched at once and nothing else ever is. Only the theme stays inline: it has
+# to be set before the page first paints.
+PM_CSS = """ :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
          --soft:#f4f4f4; --soft2:#fafafa; --link:#0645ad; --accent:#2a6099;
          --accent-soft:#f6f9ff; --accent-line:#ccd8ee; --ok:#262; --ok-soft:#e6f6e6;
          --warn:#8a5a00; --warn-soft:#fff4d6; --bad:#a33; --bad-soft:#fff2f2;
@@ -553,15 +547,18 @@ app.jinja_env.globals["THEME"] = """<meta name="viewport" content="width=device-
    .pm-main { padding: 12px 10px 50px; }
    .pm-dot span { display: none; }
  }
-</style>
-<script>
-(function () {
-  try {
-    var t = localStorage.getItem('pm-theme'); if (t) document.documentElement.setAttribute('data-theme', t);
-    if (localStorage.getItem('pm-help') === 'on') document.documentElement.setAttribute('data-help', 'on');
-  } catch (e) {}
-})();
-function pmHelp() {
+ /* Subcategory search on the category panel (see /tags). */
+ .tagfind { margin: 4px 0 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line2); }
+ .tagfind .tagq { width: 100%; }
+ .tagfind .taghits a small, .tagfind > a small { color: var(--faint); }
+ /* Collection behind: one quiet line under the top bar (see /freshness). */
+ .pm-stale { font-size: 12px; line-height: 1.4; padding: 4px 20px; color: var(--bad);
+             background: var(--bad-soft); border-bottom: 1px solid var(--bad-line); }
+ .pm-stale a { color: inherit; text-decoration: underline; }
+ @media (max-width: 700px) { .pm-stale { padding: 4px 10px; } }
+"""
+
+PM_JS = """function pmHelp() {
   var root = document.documentElement, on = root.getAttribute('data-help') === 'on';
   root.setAttribute('data-help', on ? 'off' : 'on');
   try { localStorage.setItem('pm-help', on ? 'off' : 'on'); } catch (e) {}
@@ -664,8 +661,83 @@ function pmTheme() {
   window.dispatchEvent(new Event('themechange'));
   return false;
 }
-</script>
+// Subcategory search on a table's category panel: tags from /tags as you type.
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('.tagq').forEach(function (box) {
+    var hits = box.parentNode.querySelector('.taghits'), timer = null, ctrl = null;
+    function esc(t) { return String(t).replace(/[&<>"]/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
+    function ask() {
+      var q = box.value.trim();
+      if (!q) { hits.innerHTML = ''; return; }
+      if (ctrl) ctrl.abort();
+      ctrl = new AbortController();
+      var table = box.getAttribute('data-table');
+      fetch('/tags?table=' + encodeURIComponent(table) + '&q=' + encodeURIComponent(q), {signal: ctrl.signal})
+        .then(function (r) { return r.json(); })
+        .then(function (rows) {
+          hits.innerHTML = rows.length ? rows.map(function (r) {
+            return '<a href="/table/' + encodeURIComponent(table) + '?dim=tag&asset=' + encodeURIComponent(r.tag) + '">' +
+              esc(r.tag) + ' <small>' + r.n.toLocaleString() + '</small></a>'; }).join('')
+            : '<small style="color:var(--faint)">no subcategory matches</small>';
+        }).catch(function () {});
+    }
+    box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 200); });
+  });
+});
+// When collection has fallen behind, say so in one quiet line under the top bar.
+document.addEventListener('DOMContentLoaded', function () {
+  var top = document.querySelector('.pm-top');
+  if (!top || !window.fetch) return;
+  fetch('/freshness').then(function (r) { return r.ok ? r.json() : null; }).then(function (f) {
+    if (!f || !f.stale) return;
+    var d = document.createElement('div');
+    d.className = 'pm-stale'; d.setAttribute('role', 'status');
+    d.textContent = f.text + ' ';
+    var a = document.createElement('a'); a.href = '/status'; a.textContent = 'Status';
+    d.appendChild(a);
+    top.insertAdjacentElement('afterend', d);
+  }).catch(function () {});
+});
 """
+
+PM_CSS_VERSION = hashlib.sha256(PM_CSS.encode()).hexdigest()[:10]
+PM_JS_VERSION = hashlib.sha256(PM_JS.encode()).hexdigest()[:10]
+
+
+@app.route("/static/pm.css")
+def static_css():
+    return Response(PM_CSS, mimetype="text/css",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@app.route("/static/pm.js")
+def static_js():
+    return Response(PM_JS, mimetype="text/javascript",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+app.jinja_env.globals["THEME"] = ("""<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Markets">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#15171b" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="/static/pm.css?v=""" + PM_CSS_VERSION + """">
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('pm-theme'); if (t) document.documentElement.setAttribute('data-theme', t);
+    if (localStorage.getItem('pm-help') === 'on') document.documentElement.setAttribute('data-help', 'on');
+  } catch (e) {}
+})();
+</script>
+<script src="/static/pm.js?v=""" + PM_JS_VERSION + """"></script>
+""")
 
 
 @lru_cache(maxsize=None)
@@ -910,6 +982,15 @@ PAGE = """
     </div>
     {% endif %}
     <b>{{ p.title }}</b>
+    {% if p.tags_ok %}
+    <div class="tagfind">
+      <input class="tagq" placeholder="subcategory: tennis, NBA, Fed&hellip;" autocomplete="off"
+             aria-label="Search subcategories" data-table="{{ p.table }}">
+      <div class="taghits"></div>
+      {% if p.tag %}<a class="on" href="/table/{{ p.table }}?dim=tag&asset={{ p.tag|urlencode }}">{{ p.tag }}
+        <small>subcategory</small></a><a href="{{ p.all_url }}"><small>clear</small></a>{% endif %}
+    </div>
+    {% endif %}
     <input placeholder="filter..." onkeyup="
       var v = this.value.toUpperCase();
       this.parentNode.querySelectorAll('a').forEach(function (a) {
@@ -3879,11 +3960,64 @@ DIMENSIONS = {
 }
 
 
+# Finer labels than the category: Kalshi's series tags ('Tennis'), Polymarket's
+# event tags ('tennis'). Searched on the category panel, matched without case.
+TAG_TABLES = {"kalshi_markets", "kalshi_candles", "kalshi_events", "kalshi_series",
+              "poly_markets", "poly_candles", "poly_events"}
+
+
+def tag_filter(name):
+    """A query for the keys of table `name` carrying the tag given as its one parameter."""
+    has = "EXISTS (SELECT 1 FROM unnest({}.tags) t WHERE lower(t) = lower(%s))"
+    if name in ("kalshi_markets", "kalshi_candles"):
+        return ("SELECT m.ticker FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)"
+                " JOIN kalshi_series s USING (series_ticker) WHERE " + has.format("s"))
+    if name == "kalshi_events":
+        return ("SELECT e.event_ticker FROM kalshi_events e JOIN kalshi_series s USING (series_ticker)"
+                " WHERE " + has.format("s"))
+    if name == "kalshi_series":
+        return "SELECT s.series_ticker FROM kalshi_series s WHERE " + has.format("s")
+    if name in ("poly_markets", "poly_candles"):
+        return ("SELECT m.condition_id FROM poly_markets m JOIN poly_events e USING (event_id)"
+                " WHERE " + has.format("e"))
+    return "SELECT e.event_id FROM poly_events e WHERE " + has.format("e")
+
+
+def _tag_counts(venue):
+    """[(tag, markets carrying it)] for one venue, one spelling per tag."""
+    if venue == "kalshi":
+        sql = """SELECT max(t) AS tag, count(*) AS n FROM kalshi_markets m
+                 JOIN kalshi_events e USING (event_ticker) JOIN kalshi_series s USING (series_ticker),
+                 unnest(s.tags) t GROUP BY lower(t)"""
+    else:
+        sql = """SELECT max(t) AS tag, count(*) AS n FROM poly_markets m
+                 JOIN poly_events e USING (event_id), unnest(e.tags) t GROUP BY lower(t)"""
+    return [(r["tag"], r["n"]) for r in db.query(sql)]
+
+
+@app.route("/tags")
+def tags_search():
+    """Subcategories matching ?q= for the venue of ?table=, as JSON, busiest first
+    (those starting with the words before those only containing them)."""
+    name = request.args.get("table", "")
+    if name not in TAG_TABLES:
+        return jsonify([])
+    venue = "poly" if name.startswith("poly") else "kalshi"
+    q = (request.args.get("q") or "").strip().lower()
+    rows = _cached(("tags", venue), 600, lambda: _tag_counts(venue), stale=True)
+    hits = [r for r in rows if q in r[0].lower()] if q else list(rows)
+    hits.sort(key=lambda r: (not r[0].lower().startswith(q), -r[1]))
+    return jsonify([{"tag": t, "n": n} for t, n in hits[:30]])
+
+
 def build_panels(name, value, ticker, dim="", limit=200):
     """Left panel: pick a dimension, then a value, then a single market."""
     dims = DIMENSIONS.get(name, [])
     if not dims:
         return []
+    tag = value if dim == "tag" and name in TAG_TABLES else None
+    if tag:
+        dim, value = "category", None
     dim = dim if dim in dims else dims[0]
 
     # Candle tables hold only ids and numbers, so they slice on their
@@ -3896,7 +4030,8 @@ def build_panels(name, value, ticker, dim="", limit=200):
         f" WHERE {col} IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 300"))
     panels = [dict(title=dim.replace("_", " "), dims=dims, dim=dim, table=name,
                    options=[(r["v"], f"{r['n']:,}") for r in rows],
-                   selected=value, url=f"{base}&asset=", all_url=base)]
+                   selected=value, url=f"{base}&asset=", all_url=base,
+                   tags_ok=dim == "category" and name in TAG_TABLES, tag=tag)]
     if not value or name in ("kalshi_series", "poly_events"):
         return panels
 
@@ -4292,6 +4427,8 @@ def _table_query(name, asset, ticker, dim, q):
 
     if ticker:
         where, params = f" WHERE {key} = %s", (ticker,)
+    elif asset and dim == "tag" and name in TAG_TABLES:
+        where, params = f" WHERE {key} IN ({tag_filter(name)})", (asset,)
     elif asset and dim in DIMENSIONS.get(name, []):
         # Through the market and its event, which is where most dimensions live.
         source, col, src_key = dim_source(name, dim)
@@ -4422,7 +4559,9 @@ def table(name):
 
     dims = DIMENSIONS.get(name, [])
     dim = request.args.get("dim") or (dims[0] if dims else "")
-    dim = dim if dim in dims else (dims[0] if dims else "")
+    # "tag" is a subcategory picked on the category panel's search, not a tab of its own.
+    if not (dim == "tag" and name in TAG_TABLES):
+        dim = dim if dim in dims else (dims[0] if dims else "")
     asset = request.args.get("asset")
     ticker = request.args.get("ticker")
 
@@ -4545,28 +4684,44 @@ def table(name):
 VISUALISE_PAGE = """
 <!doctype html>
 {{ THEME|safe }}
-<title>visualise</title>
+<title>Charts</title>
 <style>
- header { display: flex; align-items: baseline; gap: 18px; }
- header h2 { margin: 0 0 10px; }
- header .links a { font-size: 13px; margin-right: 12px; }
- form.pick { margin-bottom: 12px; display: flex; gap: 8px; align-items: center;
-             flex-wrap: wrap; }
- form.pick input[name=ticker] { width: min(420px, 78vw); padding: 5px 8px; font-size: 13px; }
- .find { position: relative; display: inline-block; }
+ :root { --ln-a: var(--accent); --ln-b: #c4621a; }
+ @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; } }
+ :root[data-theme="dark"] { --ln-b: #f0a35e; }
+ .ch-find { position: relative; display: inline-block; }
+ .ch-find input { width: min(440px, 80vw); padding: 5px 8px; font-size: 13px; }
  .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
          max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--line);
          border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.18); margin-top: 3px; }
  .sugg a { display: block; padding: 6px 10px; text-decoration: none; color: var(--ink); font-size: 13px;
            border-bottom: 1px solid var(--line2); }
- .sugg a:hover { background: var(--soft); }
+ .sugg a:hover, .sugg a.on { background: var(--soft); }
  .sugg small { display: block; color: var(--faint); font-size: 11px; margin-left: 20px; }
  .sugg .none { display: block; padding: 8px 10px; color: var(--faint); font-size: 13px; }
- form.pick select, form.pick button { padding: 5px 8px; font-size: 13px; }
- .hint { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
- .wrap { position: relative; border: 1px solid var(--line); border-radius: 4px;
-         padding: 8px; background: var(--bg); }
- canvas { display: block; width: 100%; height: 520px; }
+ .venue { display: inline-block; width: 15px; height: 15px; line-height: 15px; flex: none;
+          text-align: center; border-radius: 3px; font-size: 10px; color: #fff; margin-right: 5px; }
+ .v-k { background: var(--accent); } .v-p { background: #99542a; } .v-x { background: var(--muted); }
+ .tabs { display: flex; gap: 2px; align-items: flex-end; margin-top: 14px; border-bottom: 1px solid var(--line);
+         overflow-x: auto; scrollbar-width: thin; }
+ .tab { display: inline-flex; align-items: center; gap: 2px; max-width: 300px; padding: 6px 6px 6px 10px;
+        border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; background: var(--soft2);
+        color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; flex: none; }
+ .tab .t { overflow: hidden; text-overflow: ellipsis; }
+ .tab.on { background: var(--bg); color: var(--ink); position: relative; top: 1px; }
+ .tab .x { border: 0; background: none; color: var(--faint); cursor: pointer; padding: 0 4px;
+           font-size: 15px; line-height: 1; }
+ .tab .x:hover { color: var(--bad); }
+ .tab.add { color: var(--link); padding-right: 10px; }
+ .panel { border: 1px solid var(--line); border-top: 0; padding: 10px; background: var(--bg); min-width: 0; }
+ .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; margin-bottom: 8px; }
+ .tools select, .tools button, .tools input { padding: 4px 7px; font-size: 13px; }
+ .tools .head { color: var(--muted); flex: 1 1 100%; }
+ .lines { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+ .lines label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+ .sw { display: inline-block; width: 18px; height: 3px; border-radius: 2px; }
+ .wrap { position: relative; }
+ canvas { display: block; width: 100%; height: 480px; }
  #tip { position: absolute; pointer-events: none; display: none; background: var(--bg);
         border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; font-size: 12px;
         box-shadow: 0 1px 4px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
@@ -4575,262 +4730,461 @@ VISUALISE_PAGE = """
  .bar { font-size: 12px; color: var(--muted); margin-top: 8px; }
  .bar b { color: var(--ink); }
  .err { color: var(--bad); }
- .avail { margin-top: 26px; font-size: 13px; }
- .avail table { border-collapse: collapse; font-size: 13px; }
- .avail th, .avail td { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
- .avail th { background: var(--soft); }
- .venue { display: inline-block; width: 15px; height: 15px; line-height: 15px;
-          text-align: center; border-radius: 3px; font-size: 10px; color: #fff;
-          margin-right: 5px; }
- .v-k { background: var(--accent); } .v-p { background: #99542a; }
+ .empty { padding: 14px 4px 4px; color: var(--muted); font-size: 13px; }
+ .top20 { margin-top: 22px; font-size: 13px; }
+ .top20 table { border-collapse: collapse; font-size: 13px; }
+ .top20 th, .top20 td { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
+ .top20 th { background: var(--soft); }
+ .top20 td.n { text-align: right; font-variant-numeric: tabular-nums; }
+ @media (max-width: 700px) { canvas { height: 360px; } }
 </style>
 
 {{ topbar('charts') }}
 <main class="pm-main">
-<div class="pm-head"><h1>Charts</h1><span class="sub">candles for any market that has them</span></div>
-<p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id: matches
-  appear under the box, the ones with candles first. Then pick a bar size; &ldquo;auto&rdquo; chooses one that gives about 400 bars. Hover
-  the chart for a bar's numbers.</p>
+<div class="pm-head"><h1>Charts</h1><span class="sub">one market per tab; merge two tabs to compare them</span></div>
+<p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id and pick a match:
+  it opens in a new tab. On a market's tab, <b>Merge with</b> another open tab draws both as lines on one chart, on
+  one time axis; tick <b>1 &minus; p</b> on a line to turn it round (a Polymarket match is often priced as the other
+  player). Merged tabs can also use 5-second bars, made from the trades when asked. Tabs are kept in this browser.</p>
 
-<form class="pick" method="get" action="/visualise">
-  <span class="find">
-    <input name="ticker" id="find" value="{{ typed or '' }}"
-           placeholder="title, ticker or condition id" autocomplete="off">
-    <span class="sugg" id="sugg"></span>
-  </span>
-  <select name="interval">
-    {% for v, label in intervals %}
-      <option value="{{ v }}" {{ 'selected' if v == interval else '' }}>{{ label }}</option>
+<span class="ch-find">
+  <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
+  <span class="sugg" id="sugg"></span>
+</span>
+
+<nav class="tabs" id="tabs" aria-label="Open charts"></nav>
+<section class="panel" id="panel"></section>
+
+<div class="top20">
+  <b>Markets with the most candles stored</b>
+  <table>
+    <tr><th>market</th><th>candles</th><th>from</th><th>to</th></tr>
+    {% for a in top %}
+      <tr><td><a href="/visualise?ticker={{ a.id|urlencode }}" data-open="{{ a.id }}" data-venue="{{ a.venue }}"
+              data-title="{{ a.title or a.id }}"><span class="venue {{ 'v-p' if a.venue == 'poly' else 'v-k' }}">{{
+              'P' if a.venue == 'poly' else 'K' }}</span>{{ (a.title or a.id)[:90] }}</a></td>
+          <td class="n">{{ '{:,}'.format(a.n) }}</td><td>{{ a.first }}</td><td>{{ a.last }}</td></tr>
+    {% else %}
+      <tr><td colspan="4">nothing downloaded yet &mdash; use <a href="/manage">manage</a> to fetch a market</td></tr>
     {% endfor %}
-  </select>
-  <button type="submit">plot</button>
-</form>
+  </table>
+</div>
+</main>
 
 <script>
-// Suggestions as you type: markets whose title has the words, or whose ticker
-// or condition id starts with them; the ones with candles first.
+var BOOT = {{ boot|tojson }};
 (function () {
-  var box = document.getElementById('find'), list = document.getElementById('sugg');
-  var timer = null, ctrl = null, interval = document.querySelector('form.pick select[name=interval]');
-  function esc(t) { return (t || '').replace(/[&<>"]/g, function (c) {
-    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
-  function hide() { list.style.display = 'none'; }
+  var KEY = 'pm-chart-tabs-v1';
+  var STEPS = BOOT.steps;                    // [value, label], finest first after "auto"
+  var S = load();
+  var memo = {}, current = null;
+  var tabsEl = document.getElementById('tabs'), panel = document.getElementById('panel');
+
+  function load() {
+    try { var s = JSON.parse(localStorage.getItem(KEY)); if (s && Array.isArray(s.tabs)) return s; } catch (e) {}
+    return {tabs: [], active: null, n: 0};
+  }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+  function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) {
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
+  function byId(id) { for (var i = 0; i < S.tabs.length; i++) if (S.tabs[i].id === id) return S.tabs[i]; return null; }
+  function badge(v) { return '<span class="venue ' + (v === 'poly' ? 'v-p">P' : v === 'x' ? 'v-x">&#8644;' : 'v-k">K') + '</span>'; }
+  function short(t, n) { t = t || ''; return t.length > n ? t.slice(0, n - 1) + '\\u2026' : t; }
+  function C(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  // ---- tabs -------------------------------------------------------------
+  function openMarket(m) {
+    for (var i = 0; i < S.tabs.length; i++) {
+      if (S.tabs[i].type === 'm' && S.tabs[i].ticker === m.id) { activate(S.tabs[i].id); return; }
+    }
+    var title = m.title || m.id, sub = m.sub || '';
+    if (sub && title.toLowerCase().indexOf(sub.toLowerCase()) >= 0) sub = '';   // "Carlos Alcaraz wins" says it already
+    var t = {id: 't' + (++S.n), type: 'm', ticker: m.id, venue: m.venue, title: title, sub: sub, interval: 'auto'};
+    S.tabs.push(t); activate(t.id);
+  }
+  function merge(aId, bId) {
+    var a = byId(aId), b = byId(bId);
+    if (!a || !b) return;
+    var item = function (t) { return {ticker: t.ticker, venue: t.venue, title: t.title, sub: t.sub, invert: false}; };
+    var t = {id: 't' + (++S.n), type: 'x', items: [item(a), item(b)], interval: 'auto', start: null, end: null};
+    S.tabs.push(t); activate(t.id);
+  }
+  function closeTab(id) {
+    var i = S.tabs.findIndex(function (t) { return t.id === id; });
+    if (i < 0) return;
+    S.tabs.splice(i, 1);
+    if (S.active === id) S.active = S.tabs.length ? S.tabs[Math.max(0, i - 1)].id : null;
+    save(); render();
+  }
+  function activate(id) { S.active = id; save(); render(); }
+  function label(t) {
+    if (t.type === 'm') return badge(t.venue) + '<span class="t">' + esc(short(t.sub ? t.title + ' \\u2014 ' + t.sub : t.title, 46)) + '</span>';
+    return badge('x') + '<span class="t">' + esc(short(t.items[0].title, 20)) + ' &amp; ' + esc(short(t.items[1].title, 20)) + '</span>';
+  }
+
+  function render() {
+    tabsEl.innerHTML = S.tabs.map(function (t) {
+      return '<span class="tab' + (t.id === S.active ? ' on' : '') + '" data-id="' + t.id + '" role="tab" tabindex="0"' +
+        ' title="' + esc(t.type === 'm' ? t.title + (t.sub ? ' \\u2014 ' + t.sub : '') + ' (' + t.ticker + ')' :
+                     t.items[0].title + ' & ' + t.items[1].title) + '">' + label(t) +
+        '<button class="x" data-close="' + t.id + '" aria-label="Close tab">&times;</button></span>';
+    }).join('') + '<span class="tab add" id="addtab" role="button" tabindex="0">+ open a market</span>';
+    var t = byId(S.active);
+    if (!t) {
+      panel.innerHTML = '<div class="empty">No chart open. Find a market above, or open one from the list below.</div>';
+      current = null; return;
+    }
+    if (t.type === 'm') renderMarket(t); else renderMerged(t);
+  }
+
+  tabsEl.addEventListener('click', function (e) {
+    var x = e.target.closest('[data-close]');
+    if (x) { e.stopPropagation(); closeTab(x.getAttribute('data-close')); return; }
+    if (e.target.closest('#addtab')) { document.getElementById('find').focus(); return; }
+    var tab = e.target.closest('[data-id]');
+    if (tab) activate(tab.getAttribute('data-id'));
+  });
+  tabsEl.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var tab = e.target.closest('[data-id]');
+    if (tab) { e.preventDefault(); activate(tab.getAttribute('data-id')); }
+    else if (e.target.closest('#addtab')) { e.preventDefault(); document.getElementById('find').focus(); }
+  });
+
+  // ---- data -------------------------------------------------------------
+  function candles(ticker, interval) {
+    var k = ticker + '|' + interval;
+    if (!memo[k]) memo[k] = fetch('/visualise/data?ticker=' + encodeURIComponent(ticker) + '&interval=' +
+        encodeURIComponent(interval)).then(function (r) { return r.json(); })
+      .then(function (d) { if (d.error) { delete memo[k]; throw new Error(d.error); } return d; },
+            function (e) { delete memo[k]; throw e; });
+    return memo[k];
+  }
+  function seconds(ticker, step, a, b) {
+    return fetch('/visualise/bars?ticker=' + encodeURIComponent(ticker) + '&seconds=' + step +
+                 '&start=' + Math.floor(a / 1000) + '&end=' + Math.floor(b / 1000))
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d.error) throw new Error(d.error); return d; });
+  }
+  function rank(v) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i][0] === v) return i; return -1; }
+  function labelOf(v) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i][0] === v) return STEPS[i][1]; return v; }
+
+  // ---- formatting ---------------------------------------------------------
+  function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
+  function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n)); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function day(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function clock(d, sec) { return pad(d.getHours()) + ':' + pad(d.getMinutes()) + (sec ? ':' + pad(d.getSeconds()) : ''); }
+  function stamp(ms, short, sec) { var d = new Date(ms); return short ? day(d) : day(d) + ' ' + clock(d, sec); }
+  function localInput(ms) { var d = new Date(ms); return day(d) + 'T' + clock(d); }
+
+  // ---- one market: candles --------------------------------------------------
+  function renderMarket(t) {
+    var others = S.tabs.filter(function (o) { return o.type === 'm' && o.id !== t.id; });
+    panel.innerHTML =
+      '<div class="tools"><span class="head">' + badge(t.venue) + esc(t.title) + (t.sub ? ' &mdash; ' + esc(t.sub) : '') +
+      ' &middot; <a href="/table/' + (t.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(t.ticker) +
+      '">market page</a></span>' +
+      '<label>Bars <select id="iv">' + STEPS.map(function (s) {
+        return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
+      '</select></label>' +
+      '<label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
+      (others.length ? 'another tab\\u2026' : 'open another market first') + '</option>' +
+      others.map(function (o) { return '<option value="' + o.id + '">' + esc(short(o.sub ? o.title + ' \\u2014 ' + o.sub : o.title, 70)) +
+        ' (' + (o.venue === 'poly' ? 'Polymarket' : 'Kalshi') + ')</option>'; }).join('') + '</select></label></div>' +
+      '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+    document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
+    document.getElementById('mergewith').addEventListener('change', function (e) { if (e.target.value) merge(t.id, e.target.value); });
+    var status = document.getElementById('status');
+    candles(t.ticker, t.interval).then(function (d) {
+      if (byId(S.active) !== t) return;
+      if (!d.bars.length) { status.textContent = 'no candles stored for this market'; return; }
+      current = candleChart(document.getElementById('cv'), document.getElementById('tip'), d.bars);
+      status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' + d.interval_label + '</b> from <b>' +
+        d.source.toLocaleString() + '</b> stored candles &middot; <b>' + d.traded.toLocaleString() + '</b> bars had a trade &middot; ' +
+        stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]);
+    }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+  }
+
+  function candleChart(cv, tip, bars) {
+    var ctx = cv.getContext('2d'), geom = null, PADL = 54, PADR = 14, PADT = 12, PADB = 26, VOL = 70;
+    var lo = Math.min.apply(null, bars.map(function (b) { return b[3]; }));
+    var hi = Math.max.apply(null, bars.map(function (b) { return b[2]; }));
+    var padv = (hi - lo) * 0.08 || 0.01;
+    lo = Math.max(0, lo - padv); hi = Math.min(1, hi + padv);
+    if (hi - lo < 0.02) { var c = (hi + lo) / 2; lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02); }
+    var vmax = Math.max.apply(null, bars.map(function (b) { return b[5]; }));
+    function layout() {
+      var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+      cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      var priceH = h - PADT - PADB - VOL - 10;
+      geom = {w: w, h: h, top: PADT, priceH: priceH, volTop: PADT + priceH + 10, left: PADL, plotW: w - PADL - PADR};
+    }
+    function y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.priceH; }
+    function x(i) { return geom.left + (i + 0.5) * (geom.plotW / bars.length); }
+    function draw() {
+      layout(); ctx.clearRect(0, 0, geom.w, geom.h);
+      var bw = geom.plotW / bars.length, body = Math.max(1, Math.min(bw * 0.7, 14));
+      ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.font = '11px system-ui'; ctx.textAlign = 'right';
+      for (var g = 0; g <= 4; g++) {
+        var v = lo + (hi - lo) * g / 4, py = Math.round(y(v)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
+        ctx.fillText(P(v), geom.left - 6, py + 3);
+      }
+      for (var i = 0; i < bars.length; i++) {
+        var b = bars[i], cx = x(i), up = b[4] > b[1], flat = b[4] === b[1];
+        ctx.strokeStyle = ctx.fillStyle = flat ? C('--faint') : (up ? '#1a9c5b' : '#cc3d3d');
+        ctx.beginPath(); ctx.moveTo(Math.round(cx) + 0.5, y(b[2])); ctx.lineTo(Math.round(cx) + 0.5, y(b[3])); ctx.stroke();
+        var top = y(Math.max(b[1], b[4])), bot = y(Math.min(b[1], b[4]));
+        ctx.fillRect(cx - body / 2, top, body, Math.max(1, bot - top));
+      }
+      if (vmax > 0) {
+        ctx.fillStyle = C('--accent-line');
+        for (var j = 0; j < bars.length; j++) {
+          var vh = bars[j][5] / vmax * VOL;
+          if (vh > 0) ctx.fillRect(x(j) - body / 2, geom.volTop + VOL - vh, body, vh);
+        }
+        ctx.fillStyle = C('--faint'); ctx.textAlign = 'right'; ctx.fillText(fmt(vmax), geom.left - 6, geom.volTop + 10);
+      }
+      ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
+      var step = Math.max(1, Math.floor(bars.length / 5));
+      for (var k = 0; k < bars.length; k += step) ctx.fillText(stamp(bars[k][0], true), x(k), geom.h - 8);
+    }
+    cv.addEventListener('mousemove', function (e) {
+      var r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left - geom.left) / (geom.plotW / bars.length));
+      if (i < 0 || i >= bars.length) { tip.style.display = 'none'; draw(); return; }
+      var b = bars[i]; draw();
+      ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
+      ctx.moveTo(Math.round(x(i)) + 0.5, geom.top); ctx.lineTo(Math.round(x(i)) + 0.5, geom.top + geom.priceH); ctx.stroke(); ctx.setLineDash([]);
+      tip.innerHTML = '<b>' + stamp(b[0]) + '</b>O <span>' + P(b[1]) + '</span>  H <span>' + P(b[2]) + '</span><br>L <span>' +
+        P(b[3]) + '</span>  C <span>' + P(b[4]) + '</span><br>vol <span>' + fmt(b[5]) + '</span>';
+      place(tip, e, r, geom.w);
+    });
+    cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
+    draw();
+    return {draw: draw};
+  }
+
+  function place(tip, e, r, w) {
+    tip.style.display = 'block';
+    var tx = e.clientX - r.left + 14;
+    if (tx + tip.offsetWidth > w) tx = e.clientX - r.left - tip.offsetWidth - 14;
+    tip.style.left = tx + 'px'; tip.style.top = Math.max(0, e.clientY - r.top - 10) + 'px';
+  }
+
+  // ---- two markets: lines ---------------------------------------------------
+  function renderMerged(t) {
+    var five = t.interval === '5s';
+    panel.innerHTML =
+      '<div class="tools"><div class="lines">' + t.items.map(function (it, i) {
+        return '<label title="' + esc(it.ticker) + '"><span class="sw" style="background:var(' + (i ? '--ln-b' : '--ln-a') + ')"></span>' +
+          badge(it.venue) + esc(short(it.sub ? it.title + ' \\u2014 ' + it.sub : it.title, 60)) +
+          ' <input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') +
+          ' aria-label="Turn this line round: 1 minus the price"> 1 &minus; p</label>'; }).join('') +
+      '</div></div><div class="tools"><label>Bars <select id="iv">' +
+      STEPS.concat([['5s', '5 seconds (made from trades)']]).map(function (s) {
+        return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
+      '</select></label>' + (five ?
+        '<label>From <input type="datetime-local" id="from"></label><label>to <input type="datetime-local" id="to"></label>' +
+        '<button id="go">Load</button>' : '') + '</div>' +
+      '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+    document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
+    panel.querySelectorAll('[data-inv]').forEach(function (box) {
+      box.addEventListener('change', function () { t.items[+box.getAttribute('data-inv')].invert = box.checked; save();
+        if (current && current.series) current.redraw(t); });
+    });
+    var status = document.getElementById('status');
+    if (!five) { drawMinutes(t, status); return; }
+    // 5-second bars: a window inside the stretch both markets traded, the last 3 hours of it by default.
+    Promise.all(t.items.map(function (it) { return candles(it.ticker, 'auto'); })).then(function (ds) {
+      var first = Math.max(ds[0].bars[0][0], ds[1].bars[0][0]);
+      var last = Math.min(ds[0].bars[ds[0].bars.length - 1][0], ds[1].bars[ds[1].bars.length - 1][0]);
+      if (last <= first) { status.innerHTML = '<span class="err">These two markets never traded at the same time.</span>'; return; }
+      var from = document.getElementById('from'), to = document.getElementById('to');
+      from.value = localInput(t.start || Math.max(first, last - 3 * 3600e3));
+      to.value = localInput(t.end || last + 60e3);
+      status.textContent = 'Pick a window of up to 24 hours (they traded together ' + stamp(first) + ' \\u2192 ' + stamp(last) +
+        '), then Load. A Kalshi market\\'s trades are downloaded for this: a busy match takes about a minute per 3 hours.';
+      document.getElementById('go').addEventListener('click', function () {
+        t.start = new Date(from.value).getTime(); t.end = new Date(to.value).getTime(); save();
+        status.textContent = 'loading 5-second bars\\u2026';
+        Promise.all(t.items.map(function (it) { return seconds(it.ticker, 5, t.start, t.end); })).then(function (rs) {
+          if (byId(S.active) !== t) return;
+          current = lineChart(document.getElementById('cv'), document.getElementById('tip'), t,
+                              rs.map(function (r) { return r.bars; }), true);
+          status.innerHTML = rs.map(function (r, i) { return '<b>' + esc(short(t.items[i].title, 30)) + '</b> ' +
+            r.trades.toLocaleString() + ' trades &rarr; ' + r.bars.length.toLocaleString() + ' bars (' + esc(r.source) + ')'; }).join(' &middot; ');
+        }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+      });
+    }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+  }
+
+  function drawMinutes(t, status) {
+    // One bar size for both: the coarser of the two that "auto" picks, or the one chosen.
+    var pick = t.interval === 'auto'
+      ? Promise.all(t.items.map(function (it) { return candles(it.ticker, 'auto'); })).then(function (ds) {
+          return rank(ds[0].interval) >= rank(ds[1].interval) ? ds[0].interval : ds[1].interval; })
+      : Promise.resolve(t.interval);
+    pick.then(function (iv) {
+      return Promise.all(t.items.map(function (it) { return candles(it.ticker, iv); })).then(function (ds) {
+        if (byId(S.active) !== t) return;
+        current = lineChart(document.getElementById('cv'), document.getElementById('tip'), t,
+                            ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); }), false);
+        status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; ' + ds.map(function (d, i) {
+          return esc(short(t.items[i].title, 30)) + ' ' + d.bars.length.toLocaleString() + ' bars'; }).join(' &middot; ') +
+          ' &middot; hover for both values at one moment';
+      });
+    }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+  }
+
+  function lineChart(cv, tip, t, raw, seconds) {
+    var ctx = cv.getContext('2d'), geom = null, series = [], x0, x1, lo, hi;
+    var COL = ['--ln-a', '--ln-b'];
+    function build() {
+      series = raw.map(function (pts, i) {
+        var inv = t.items[i].invert;
+        return pts.map(function (p) { return [p[0], inv ? 1 - p[1] : p[1]]; });
+      });
+      x0 = Math.min(series[0][0][0], series[1][0][0]);
+      x1 = Math.max(series[0][series[0].length - 1][0], series[1][series[1].length - 1][0]);
+      lo = 1; hi = 0;
+      series.forEach(function (s) { s.forEach(function (p) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }); });
+      var padv = (hi - lo) * 0.08 || 0.01;
+      lo = Math.max(0, lo - padv); hi = Math.min(1, hi + padv);
+      if (hi - lo < 0.02) { var c = (hi + lo) / 2; lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02); }
+    }
+    function layout() {
+      var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+      cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      geom = {w: w, h: h, top: 12, plotH: h - 12 - 30, left: 54, plotW: w - 54 - 14};
+    }
+    function X(ms) { return geom.left + (ms - x0) / ((x1 - x0) || 1) * geom.plotW; }
+    function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.plotH; }
+    function at(s, ms) {                         // the last point at or before ms
+      var a = 0, b = s.length - 1;
+      if (ms < s[0][0]) return null;
+      while (a < b) { var m = (a + b + 1) >> 1; if (s[m][0] <= ms) a = m; else b = m - 1; }
+      return s[a];
+    }
+    function draw(cross) {
+      layout(); ctx.clearRect(0, 0, geom.w, geom.h);
+      ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.font = '11px system-ui'; ctx.textAlign = 'right';
+      for (var g = 0; g <= 4; g++) {
+        var v = lo + (hi - lo) * g / 4, py = Math.round(Y(v)) + 0.5;
+        ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
+        ctx.fillText(P(v), geom.left - 6, py + 3);
+      }
+      ctx.textAlign = 'center';
+      var span = x1 - x0;
+      for (var k = 0; k <= 5; k++) {
+        var ms = x0 + span * k / 5, d = new Date(ms);
+        ctx.fillText(span <= 36 * 3600e3 ? clock(d, seconds && span < 3600e3) : day(d), X(ms), geom.h - 10);
+      }
+      series.forEach(function (s, i) {
+        ctx.strokeStyle = C(COL[i]); ctx.lineWidth = 1.4; ctx.beginPath();
+        for (var j = 0; j < s.length; j++) {          // steps: a price holds until the next one
+          var px = X(s[j][0]), py = Y(s[j][1]);
+          if (j === 0) ctx.moveTo(px, py); else { ctx.lineTo(px, Y(s[j - 1][1])); ctx.lineTo(px, py); }
+        }
+        ctx.stroke(); ctx.lineWidth = 1;
+      });
+      if (cross != null) {
+        ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
+        ctx.moveTo(Math.round(X(cross)) + 0.5, geom.top); ctx.lineTo(Math.round(X(cross)) + 0.5, geom.top + geom.plotH);
+        ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
+    cv.addEventListener('mousemove', function (e) {
+      var r = cv.getBoundingClientRect(), px = e.clientX - r.left;
+      if (px < geom.left || px > geom.left + geom.plotW) { tip.style.display = 'none'; draw(); return; }
+      var ms = x0 + (px - geom.left) / geom.plotW * (x1 - x0);
+      draw(ms);
+      tip.innerHTML = '<b>' + stamp(ms, false, seconds) + '</b>' + series.map(function (s, i) {
+        var p = at(s, ms);
+        return '<span class="sw" style="background:var(' + COL[i] + ')"></span> ' + esc(short(t.items[i].title, 34)) +
+          (t.items[i].invert ? ' (1 &minus; p)' : '') + ' <span>' + (p ? P(p[1]) : '&ndash;') + '</span>'; }).join('<br>');
+      place(tip, e, r, geom.w);
+    });
+    cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
+    build(); draw();
+    return {series: true, draw: function () { draw(); }, redraw: function (tt) { t = tt; build(); draw(); }};
+  }
+
+  window.addEventListener('resize', function () { if (current) current.draw(); });
+  window.addEventListener('themechange', function () { if (current) current.draw(); });
+
+  // ---- finding markets --------------------------------------------------------
+  var box = document.getElementById('find'), list = document.getElementById('sugg'), timer = null, ctrl = null, rows = [], at = -1;
+  var enterWaiting = false, asked = '';
+  function hide() { list.style.display = 'none'; at = -1; }
+  function mark(i) {
+    var a = list.querySelectorAll('a'); if (!a.length) return;
+    at = (i + a.length) % a.length;
+    a.forEach(function (el, k) { el.classList.toggle('on', k === at); });
+  }
+  function choose(m) {
+    hide(); box.value = '';
+    if (m.n) openMarket(m); else location.href = m.page;
+  }
   function ask() {
     var q = box.value.trim();
     if (q.length < 2) { hide(); return; }
     if (ctrl) ctrl.abort();
     ctrl = new AbortController();
+    asked = q;
     fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal})
       .then(function (r) { return r.json(); })
-      .then(function (rows) {
-        if (!rows.length) { list.innerHTML = '<span class="none">nothing matches</span>'; }
-        else list.innerHTML = rows.map(function (m) {
-          var href = m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) + '&interval=' + encodeURIComponent(interval.value)
-                         : m.page;
-          return '<a href="' + href + '"><span class="venue ' + (m.venue === 'poly' ? 'v-p">P' : 'v-k">K') +
-            '</span>' + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) +
-            ' &middot; ' + (m.n ? m.n.toLocaleString() + ' candles' : 'no candles yet') + '</small></a>';
+      .then(function (found) {
+        rows = found; at = -1; asked = '';
+        if (enterWaiting) {
+          enterWaiting = false;
+          var first = rows.filter(function (r) { return r.n; })[0];
+          if (first) { choose(first); return; }
+        }
+        list.setAttribute('data-q', q);
+        list.innerHTML = !rows.length ? '<span class="none">nothing matches</span>' : rows.map(function (m, i) {
+          return '<a href="' + (m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) : m.page) + '" data-i="' + i + '">' +
+            badge(m.venue) + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) +
+            ' &middot; ' + (m.n ? m.n.toLocaleString() + ' candles: opens in a new tab' : 'no candles yet: opens its page') + '</small></a>';
         }).join('');
         list.style.display = 'block';
-      }).catch(function () {});
+      }).catch(function (e) { if (!e || e.name !== 'AbortError') { asked = ''; enterWaiting = false; } });
   }
   box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
-  box.addEventListener('focus', function () { if (list.innerHTML && box.value.trim().length >= 2) list.style.display = 'block'; });
-  box.addEventListener('keydown', function (e) { if (e.key === 'Escape') hide(); });
-  document.addEventListener('click', function (e) { if (!e.target.closest('.find')) hide(); });
+  box.addEventListener('focus', function () { if (rows.length && box.value.trim().length >= 2) list.style.display = 'block'; });
+  box.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown') { e.preventDefault(); mark(at + 1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); mark(at - 1); }
+    else if (e.key === 'Enter') {
+      e.preventDefault();
+      // Still typing-to-answer: the matches shown are for older words, or none yet.
+      if (asked || box.value.trim() !== (list.getAttribute('data-q') || '')) {
+        enterWaiting = true; if (!asked) { clearTimeout(timer); ask(); } return;
+      }
+      var m = at >= 0 ? rows[at] : rows.filter(function (r) { return r.n; })[0];
+      if (m) choose(m);
+    } else if (e.key === 'Escape') hide();
+  });
+  list.addEventListener('click', function (e) {
+    var a = e.target.closest('a[data-i]'); if (!a) return;
+    e.preventDefault(); choose(rows[+a.getAttribute('data-i')]);
+  });
+  document.addEventListener('click', function (e) { if (!e.target.closest('.ch-find')) hide(); });
+  document.querySelector('.top20').addEventListener('click', function (e) {
+    var a = e.target.closest('a[data-open]'); if (!a) return;
+    e.preventDefault();
+    openMarket({id: a.getAttribute('data-open'), venue: a.getAttribute('data-venue'), title: a.getAttribute('data-title')});
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  });
+
+  // ---- start ----------------------------------------------------------------
+  // A link to /visualise?ticker=... opens that market as a tab; words go to the search box.
+  if (BOOT.open) openMarket(BOOT.open);
+  else if (BOOT.q) { box.value = BOOT.q; ask(); render(); }
+  else render();
+  if (BOOT.open || BOOT.q) history.replaceState(null, '', '/visualise');
 })();
 </script>
-
-{% if error %}<p class="err">{{ error }}</p>{% endif %}
-
-{% if matches %}
-<div class="avail" style="margin-top:0">
-  <b>{{ matches|length }} markets match &ldquo;{{ typed }}&rdquo;</b>
-  <table>
-    <tr><th>market</th><th>id</th><th>candles</th></tr>
-    {% for m in matches %}
-      <tr><td><span class="venue {{ 'v-p' if m.venue == 'poly' else 'v-k' }}">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{% if m.n
-            %}<a href="/visualise?ticker={{ m.id|urlencode }}&interval={{ interval|urlencode }}">{{ m.title }}</a>{% else
-            %}<a href="{{ m.page }}">{{ m.title }}</a>{% endif %}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}</td>
-          <td>{{ m.id[:46] }}</td>
-          <td>{% if m.n %}{{ '{:,}'.format(m.n) }}{% else %}<span style="color:var(--faint)">none yet</span>{% endif %}</td></tr>
-    {% endfor %}
-  </table>
-  <p class="help">A market with candles opens its chart. One without opens its page, where the
-    &ldquo;download candles&rdquo; button fetches them.</p>
-</div>
-{% endif %}
-
-{% if ticker and not error %}
-  <div class="hint">{{ head }}</div>
-  <div class="wrap">
-    <canvas id="chart"></canvas>
-    <div id="tip"></div>
-  </div>
-  <div class="bar" id="status">loading&hellip;</div>
-  <script>
-  (function () {
-    var cv = document.getElementById('chart'), tip = document.getElementById('tip');
-    var C = function (name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); };
-    var status = document.getElementById('status'), ctx = cv.getContext('2d');
-    var bars = [], lo = 0, hi = 1, vmax = 1, geom = null;
-    var PAD = {l: 54, r: 14, t: 12, b: 26}, VOL = 70;
-
-    function layout() {
-      var dpr = window.devicePixelRatio || 1;
-      var w = cv.clientWidth, h = cv.clientHeight;
-      cv.width = w * dpr; cv.height = h * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      var priceH = h - PAD.t - PAD.b - VOL - 10;
-      geom = {w: w, h: h, priceTop: PAD.t, priceH: priceH,
-              volTop: PAD.t + priceH + 10, volH: VOL,
-              left: PAD.l, plotW: w - PAD.l - PAD.r};
-    }
-    function y(v) { return geom.priceTop + (hi - v) / (hi - lo || 1) * geom.priceH; }
-    // Percent with as many decimals as the price needs (0.15%, not 0.1%).
-    function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
-    function x(i) { return geom.left + (i + 0.5) * (geom.plotW / bars.length); }
-
-    function draw() {
-      layout();
-      ctx.clearRect(0, 0, geom.w, geom.h);
-      if (!bars.length) return;
-      var bw = geom.plotW / bars.length, body = Math.max(1, Math.min(bw * 0.7, 14));
-
-      ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint');
-      ctx.font = '11px system-ui'; ctx.textAlign = 'right';
-      for (var g = 0; g <= 4; g++) {
-        var v = lo + (hi - lo) * g / 4, py = Math.round(y(v)) + 0.5;
-        ctx.beginPath(); ctx.moveTo(geom.left, py);
-        ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
-        ctx.fillText(P(v), geom.left - 6, py + 3);
-      }
-
-      for (var i = 0; i < bars.length; i++) {
-        var b = bars[i], cx = x(i);
-        // Most minutes here are a quoted mid with no trade, so open == close is
-        // the common case -- draw those as a flat tick rather than a body.
-        var up = b[4] > b[1], flat = b[4] === b[1];
-        ctx.strokeStyle = ctx.fillStyle = flat ? C('--faint') : (up ? '#1a9c5b' : '#cc3d3d');
-        ctx.beginPath();
-        ctx.moveTo(Math.round(cx) + 0.5, y(b[2]));
-        ctx.lineTo(Math.round(cx) + 0.5, y(b[3]));
-        ctx.stroke();
-        var top = y(Math.max(b[1], b[4])), bot = y(Math.min(b[1], b[4]));
-        if (bot - top < 1) ctx.fillRect(cx - body / 2, top, body, 1);
-        else ctx.fillRect(cx - body / 2, top, body, bot - top);
-      }
-
-      if (vmax > 0) {
-        ctx.fillStyle = C('--accent-line');
-        for (var j = 0; j < bars.length; j++) {
-          var vh = bars[j][5] / vmax * geom.volH;
-          if (vh > 0) ctx.fillRect(x(j) - body / 2, geom.volTop + geom.volH - vh, body, vh);
-        }
-        ctx.strokeStyle = C('--line2'); ctx.beginPath();
-        ctx.moveTo(geom.left, geom.volTop + geom.volH + 0.5);
-        ctx.lineTo(geom.left + geom.plotW, geom.volTop + geom.volH + 0.5); ctx.stroke();
-        ctx.fillStyle = C('--faint'); ctx.textAlign = 'right';
-        ctx.fillText(fmt(vmax), geom.left - 6, geom.volTop + 10);
-      }
-
-      // Labels come from the bars themselves: the series is irregular, so evenly
-      // spaced ticks would imply a regular spacing that is not there.
-      ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
-      var step = Math.max(1, Math.floor(bars.length / 5));
-      for (var k = 0; k < bars.length; k += step) {
-        ctx.fillText(stamp(bars[k][0], true), x(k), geom.h - 8);
-      }
-    }
-
-    function fmt(n) {
-      return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M'
-           : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
-    }
-    function stamp(ms, short) {
-      var d = new Date(ms);
-      var p = function (n) { return (n < 10 ? '0' : '') + n; };
-      var day = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-      return short ? day : day + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
-    }
-
-    cv.addEventListener('mousemove', function (e) {
-      if (!bars.length || !geom) return;
-      var r = cv.getBoundingClientRect();
-      var i = Math.floor((e.clientX - r.left - geom.left) / (geom.plotW / bars.length));
-      if (i < 0 || i >= bars.length) { tip.style.display = 'none'; draw(); return; }
-      var b = bars[i];
-      draw();
-      ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
-      ctx.moveTo(Math.round(x(i)) + 0.5, geom.priceTop);
-      ctx.lineTo(Math.round(x(i)) + 0.5, geom.priceTop + geom.priceH);
-      ctx.stroke(); ctx.setLineDash([]);
-      tip.innerHTML = '<b>' + stamp(b[0]) + '</b>' +
-        'O <span>' + P(b[1]) + '</span>  ' +
-        'H <span>' + P(b[2]) + '</span><br>' +
-        'L <span>' + P(b[3]) + '</span>  ' +
-        'C <span>' + P(b[4]) + '</span><br>' +
-        'vol <span>' + fmt(b[5]) + '</span>' +
-        (b[5] ? '' : ' <span>(quote only)</span>');
-      tip.style.display = 'block';
-      var tx = e.clientX - r.left + 14;
-      if (tx + tip.offsetWidth > geom.w) tx = e.clientX - r.left - tip.offsetWidth - 14;
-      tip.style.left = tx + 'px';
-      tip.style.top = Math.max(0, e.clientY - r.top - 10) + 'px';
-    });
-    cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
-    window.addEventListener('resize', draw);
-    window.addEventListener('themechange', draw);
-
-    fetch('/visualise/data?ticker={{ ticker|urlencode }}&interval={{ interval|urlencode }}')
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (d.error) { status.innerHTML = '<span class="err">' + d.error + '</span>'; return; }
-        bars = d.bars;
-        if (!bars.length) { status.textContent = 'no candles stored for this market'; return; }
-        lo = Math.min.apply(null, bars.map(function (b) { return b[3]; }));
-        hi = Math.max.apply(null, bars.map(function (b) { return b[2]; }));
-        var pad = (hi - lo) * 0.08 || 0.01;
-        lo = Math.max(0, lo - pad); hi = Math.min(1, hi + pad);
-        // At least 2 points of height: Polymarket moves in 0.1-cent steps, so a
-        // long shot trading between 0.1 and 0.2 cents would otherwise fill the
-        // chart with one-step flicker.
-        if (hi - lo < 0.02) {
-          var c = (hi + lo) / 2;
-          lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02);
-        }
-        vmax = Math.max.apply(null, bars.map(function (b) { return b[5]; }));
-        draw();
-        status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' +
-          d.interval_label + '</b> from <b>' + d.source.toLocaleString() +
-          '</b> stored candles &middot; <b>' + d.traded.toLocaleString() +
-          '</b> bars had a trade &middot; ' + stamp(bars[0][0]) + ' &rarr; ' +
-          stamp(bars[bars.length - 1][0]);
-      })
-      .catch(function () { status.innerHTML = '<span class="err">failed to load</span>'; });
-  })();
-  </script>
-{% endif %}
-
-<div class="avail">
-  <b>markets with the most candles stored</b>
-  <table>
-    <tr><th>market</th><th>candles</th><th>from</th><th>to</th></tr>
-    {% for a in available %}
-      <tr>
-        <td><a href="/visualise?ticker={{ a.id|urlencode }}&interval={{ interval|urlencode }}"><span
-            class="venue {{ 'v-p' if a.venue == 'poly' else 'v-k' }}">{{ 'P' if a.venue == 'poly' else 'K' }}</span>{{ a.id }}</a></td>
-        <td>{{ '{:,}'.format(a.n) }}</td>
-        <td>{{ a.first }}</td>
-        <td>{{ a.last }}</td>
-      </tr>
-    {% else %}
-      <tr><td colspan="4">nothing downloaded yet &mdash; use
-        <a href="/manage">manage</a> to fetch a market</td></tr>
-    {% endfor %}
-  </table>
-</div>
-</main>
 """
 
 
@@ -4947,35 +5301,43 @@ def visualise_search():
 
 @app.route("/visualise")
 def visualise():
-    ticker = typed = (request.args.get("ticker") or "").strip()
-    interval = request.args.get("interval", "auto")
-    if interval not in STEP_MINUTES and interval != "auto":
-        interval = "auto"
-    error = head = None
-    matches = []
-    if ticker:
-        table, _, venue = candle_source(ticker)
-        if not table and db.query("SELECT 1 FROM kalshi_markets WHERE ticker = %s UNION ALL"
-                                  " SELECT 1 FROM poly_markets WHERE condition_id = %s",
-                                  (ticker, ticker)):
-            error = (f"no candles stored for {ticker} \u2014 download them from the "
-                     "market page first")
-        elif not table:
-            # Not an id: words from a title. Show what matches instead of a chart.
-            matches = find_markets(ticker, 40)
-            if not matches:
-                error = f"nothing matches \u201c{ticker}\u201d"
-            ticker = ""
+    """Charts, one market per tab. ?ticker= opens that market as a tab (old
+    links keep working); words that are not a market go to the search box."""
+    typed = (request.args.get("ticker") or "").strip()
+    boot = {"steps": INTERVALS, "open": None, "q": None}
+    if typed:
+        found = db.query("""
+            SELECT m.ticker AS id, 'kalshi' AS venue, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub
+            FROM kalshi_markets m WHERE m.ticker = %s
+            UNION ALL
+            SELECT condition_id, 'poly', question, '' FROM poly_markets WHERE condition_id = %s""",
+                         (typed, typed))
+        if found:
+            m = dict(found[0])
+            if m["sub"].lower() in ("yes", "no"):
+                m["sub"] = ""
+            boot["open"] = m
         else:
-            label = {"kalshi": "Kalshi", "poly": "Polymarket"}[venue]
-            found = db.query(
-                "SELECT title FROM kalshi_markets WHERE ticker = %s" if venue == "kalshi"
-                else "SELECT question AS title FROM poly_markets WHERE condition_id = %s",
-                (ticker,))
-            head = f"{label} \u00b7 {found[0]['title']}" if found else label
-    return render_template_string(VISUALISE_PAGE, ticker=ticker, typed=typed, interval=interval,
-                                  intervals=INTERVALS, error=error, head=head, matches=matches,
-                                  available=plottable())
+            boot["q"] = typed
+    return render_template_string(VISUALISE_PAGE, boot=boot, top=plottable()[:20])
+
+
+@app.route("/visualise/bars")
+def visualise_bars():
+    """Bars of a few seconds for a merged chart: the API's /bars, made from the
+    trades for this request and not stored (Kalshi's downloaded from Kalshi)."""
+    from api import bars as bar_maker
+    from api.common import ApiError
+    try:
+        rows, meta = bar_maker.bars((request.args.get("ticker") or "").strip(),
+                                    int(request.args.get("seconds", 5)),
+                                    float(request.args["start"]), float(request.args["end"]), "forward")
+    except ApiError as exc:
+        return jsonify({"error": exc.message})
+    except (KeyError, ValueError):
+        return jsonify({"error": "start and end are needed, as Unix seconds"})
+    return jsonify({"bars": [[int(r["ts"].timestamp() * 1000), r["close"]] for r in rows],
+                    "trades": meta["trades"], "source": meta["source"], "complete": meta["complete"]})
 
 
 @app.route("/visualise/data")
@@ -5013,6 +5375,48 @@ def visualise_data():
                     "interval_label": dict(INTERVALS).get(interval, interval),
                     "source": span["n"],
                     "traded": sum(1 for b in bars if b[5] > 0)})
+
+
+STALE_SECONDS = 15 * 60       # data this far behind puts a line under the top bar
+
+
+def _behind(s):
+    s = int(s)
+    if s < 3600:
+        return f"{max(s // 60, 1)} min"
+    if s < 86400:
+        return f"{s // 3600} h {s % 3600 // 60} min"
+    return f"{s // 86400} d {s % 86400 // 3600} h"
+
+
+def _freshness():
+    """How far behind Kalshi's live candles and the Polymarket feed are, in seconds."""
+    kalshi = None
+    try:
+        live = ratelimit.client().get(ratelimit.KEY + "live")
+        if live:
+            kalshi = time.time() - json.loads(live)["minute"]
+    except Exception:
+        pass
+    if kalshi is None:
+        r = db.query("SELECT EXTRACT(EPOCH FROM now() - max(ts)) AS s FROM kalshi_candles"
+                     " WHERE ts > now() - interval '7 days'")
+        kalshi = float(r[0]["s"]) if r and r[0]["s"] is not None else 7 * 86400
+    r = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
+    poly = float(r[0]["s"]) if r and r[0]["s"] is not None else None
+    late = [f"{name} {_behind(v)}" for name, v in (("Kalshi", kalshi), ("Polymarket", poly))
+            if v is not None and v > STALE_SECONDS]
+    return {"kalshi_s": round(kalshi), "poly_s": None if poly is None else round(poly),
+            "stale": bool(late), "text": "Data is behind: " + ", ".join(late) + "." if late else ""}
+
+
+@app.route("/freshness")
+def freshness():
+    """Is collection current? For the line every page shows when it is not."""
+    try:
+        return jsonify(_cached(("freshness",), 60, _freshness))
+    except Exception:
+        return jsonify({"stale": False})
 
 
 @app.route("/query")

@@ -103,6 +103,15 @@ WATCH_SECONDS = 300
 REMIND_SECONDS = 24 * 3600      # a problem that lasts is pushed again once a day
 SAY_AGAIN = 24 * 3600           # the same one-off notice at most once a day
 LATE = 2 * 3600                 # Kalshi or Polymarket data this far behind is pushed
+# A dead man's switch outside this server (healthchecks.io, HEALTHCHECK_URL in
+# .env): pinged every round while collection is healthy. When the pings stop --
+# the server off, its connection down, the data behind -- the service raises the
+# alarm itself, which no push from here can do when the connection is the
+# problem. Set its period to 5 minutes and its grace to an hour there, so a
+# short network block never alerts: one message when it goes down, one when it
+# comes back.
+HEALTHCHECK_URL = os.environ.get("HEALTHCHECK_URL", "").strip()
+HEALTHY_WITHIN = 30 * 60        # both venues' data at most this far behind counts as healthy
 CONFIRM = {"programs": 2, "aggregate": 6}   # rounds a problem must last first (else 1)
 CRASHES = 3                     # crashes of one program within an hour that are pushed
 LOCAL_TZ = ZoneInfo(os.environ.get("PGTIMEZONE", "Asia/Kolkata"))
@@ -627,6 +636,7 @@ def watch_problems(ctx):
     right now."""
     state = ctx["state"]
     f = freshness()
+    ctx["fresh"] = f
     missing = not_running()
     total, _, free = shutil.disk_usage("/")
     k, p = f["kalshi_live_s"], f["poly_feed_s"]
@@ -732,6 +742,20 @@ def _push_once(title, body, priority, tag=None):
         return False
 
 
+def ping_healthcheck(problems, fresh):
+    """One ping to HEALTHCHECK_URL if collection is healthy; nothing otherwise,
+    so the service notices the silence. Never retried: a ping that cannot get
+    out is exactly what the service is there to notice."""
+    if not HEALTHCHECK_URL or fresh is None or problems.get("programs"):
+        return
+    if fresh["kalshi_live_s"] > HEALTHY_WITHIN or (fresh["poly_feed_s"] or 0) > HEALTHY_WITHIN:
+        return
+    try:
+        requests.get(HEALTHCHECK_URL, timeout=10)
+    except requests.RequestException:
+        pass
+
+
 def watch(stop):
     """The watchdog loop (a thread of the service). Pushes that fail -- the
     network blocked -- are kept and sent on a later round."""
@@ -741,13 +765,15 @@ def watch(stop):
     pending = []
     while not stop.wait(WATCH_SECONDS):
         try:
-            problems, events = watch_problems({"state": state})
+            ctx = {"state": state}
+            problems, events = watch_problems(ctx)
             for found in problems.values():
                 if found:
                     log.warning("watch: %s", found[0])
             for _, title, body in events:
                 log.warning("watch: %s: %s", title, body)
             pending += watch_round(state, problems, events, time.time())
+            ping_healthcheck(problems, ctx.get("fresh"))
             WATCH_STATE.write_text(json.dumps(state))
             pending = [m for m in pending if not _push_once(*m)][-20:]
         except Exception as exc:
