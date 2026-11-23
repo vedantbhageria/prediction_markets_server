@@ -56,7 +56,22 @@ checks for this and refuses unless given `--force`.
 
 ## Collection
 
-**discover.py** lists every open market every `MARKET_SYNC_MINUTES` (15),
+**Candles on demand** (the default; `ALWAYS_COLLECT=1` brings back the
+collectors below). Nothing downloads candles or trades in the background. A
+market is downloaded when something asks for it: opening it on the Charts page
+(also in a merged tab) or its market page, or a candle request to the API
+(`/v1/markets/{ticker}/candles`, `/v1/candles`, and so `pmapi`). The first time,
+its whole history inside `BACKFILL_DAYS` (60); after that, for a market still
+open, only what is new (at most every 2 minutes from the viewer, 30 s from the
+API). Polymarket's candles are made from its trades straight after. The
+catalogue keeps every open market, and closed ones for `MARKET_RETENTION_DAYS`
+(60): each venue's open list is read again `OPEN_SYNC_SECONDS` (60) after the
+last read began, each on its own thread (Kalshi's takes ~75 s, Polymarket's a
+few minutes), closed markets every 15 minutes, expired ones pruned hourly.
+A dropped connection is retried three times at once before the host is
+treated as down (which pauses requests to it for the next 30 s check).
+
+**discover.py** (with `ALWAYS_COLLECT=1`) lists every open market every `MARKET_SYNC_MINUTES` (15),
 imports markets that closed since the last pass, and deletes markets that
 closed more than `MARKET_RETENTION_DAYS` (30) ago, candles included. Each pass
 is also a scan: every market's volume, and when it was read, goes to
@@ -191,10 +206,16 @@ is taken over by another process.
   trade tape, or two markets as lines on one axis (`?with=`). Nothing is stored:
   `livetrades.py` follows a market while a page asks for it, keeps its trades two
   hours in Redis (`pm:live:*`) and drops them. Kalshi's come from its trade list
-  every 2 s (at most 3 markets, from the shared budget); Polymarket's from its
+  every 2 s (at most 2 markets, from the shared budget); Polymarket's from its
   market WebSocket, which the networks here cut, so it goes through Cloudflare
   WARP's local proxy (`POLY_WS_PROXY`, `warp-cli` in proxy mode on port 40000,
-  MASQUE tunnel). Polymarket's REST trade list runs ~7 minutes behind.
+  MASQUE tunnel). Polymarket's REST trade list runs ~7 minutes behind; the 15
+  minutes before a Polymarket market is opened are read from it (not stored),
+  again every ~20 s until it reaches the opening. Each market also has its
+  **order book** (YES side): Kalshi's order book endpoint every 2 s,
+  Polymarket's book and price_change events from the WebSocket; changes of the
+  best bid and ask are kept beside the trades (`pm:live:q:*`) and drawn as
+  dashed lines on the chart.
 - **`/status`**: one page for everything happening now -- live ingestion,
   backfill progress, the Kalshi budget, discovery, the database and the API. Its history is one JSON line
   a minute in `data/state/monitor/`, kept 30 days.
