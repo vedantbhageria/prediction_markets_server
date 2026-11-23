@@ -5193,6 +5193,7 @@ LIVE_PAGE = """
  .lv-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
  .wrap { position: relative; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
  canvas { display: block; width: 100%; height: 440px; }
+ canvas.two { height: 560px; }
  #tip { position: absolute; pointer-events: none; display: none; background: var(--bg);
         border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; font-size: 12px;
         box-shadow: 0 1px 4px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
@@ -5295,6 +5296,7 @@ LIVE_PAGE = """
 
   // ---- the feeds: one per market ----
   var COL = ['--ln-a', '--ln-b'], two = MS.length > 1;
+  if (two) document.getElementById('cv').classList.add('two');
   MS.forEach(function (m) { m.trades = []; m.last = 0; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = ''; });
   var step = 5, win = 900, cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   var tip = document.getElementById('tip'), geom = null, seen = false;
@@ -5374,7 +5376,8 @@ LIVE_PAGE = """
     var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
     cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var volH = two ? 0 : 50;
-    geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? 0 : 60), volTop: h - 26 - 54, from: from, to: to};
+    var SUMH = two ? 110 : 0;                       // the sum panel under the two lines
+    geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? SUMH + 14 : 60), volTop: h - 26 - 54, from: from, to: to};
     cur = {sets: sets};
     ctx.clearRect(0, 0, w, h);
     ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
@@ -5410,6 +5413,34 @@ LIVE_PAGE = """
         ctx.lineTo(X(bs[bs.length - 1][0] + step), Y(bs[bs.length - 1][4]));
         ctx.stroke(); ctx.lineWidth = 1;
       });
+      // The sum: both lines' latest closes added at every bar either has, as a percentage.
+      var keys = {}, sums = [];
+      sets.forEach(function (bs) { bs.forEach(function (b) { keys[b[0]] = 1; }); });
+      Object.keys(keys).map(Number).sort(function (a, b) { return a - b; }).forEach(function (k) {
+        var a = lastAt(sets[0], k), b = lastAt(sets[1], k);
+        if (a && b) sums.push([k, (a[4] + b[4]) * 100]);
+      });
+      cur.sums = sums;
+      var sTop = geom.top + geom.priceH + 14, sMax = Math.max(110, Math.ceil(Math.max.apply(null, sums.map(function (x) { return x[1]; }).concat([0])) + 1));
+      function SY(v) { return sTop + (sMax - Math.max(90, Math.min(sMax, v))) / (sMax - 90) * SUMH; }
+      ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.textAlign = 'right';
+      [90, 100, sMax].forEach(function (v) {
+        var py = Math.round(SY(v)) + 0.5;
+        ctx.setLineDash(v === 100 ? [3, 3] : []); ctx.strokeStyle = v === 100 ? C('--muted') : C('--line2');
+        ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
+        ctx.fillText(String(v), geom.left - 6, py + 3);
+      });
+      ctx.setLineDash([]);
+      ctx.textAlign = 'left'; ctx.fillText('sum', geom.left + 4, sTop + 11);
+      if (sums.length) {
+        ctx.strokeStyle = C('--ink'); ctx.beginPath();
+        sums.forEach(function (x, j) {
+          if (j === 0) ctx.moveTo(X(x[0]), SY(x[1]));
+          else { ctx.lineTo(X(x[0]), SY(sums[j - 1][1])); ctx.lineTo(X(x[0]), SY(x[1])); }
+        });
+        ctx.lineTo(X(Math.min(to, sums[sums.length - 1][0] + step)), SY(sums[sums.length - 1][1]));
+        ctx.stroke();
+      }
     }
     ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
     for (var k = 0; k <= 5; k++) { var s = from + (to - from) * k / 5; ctx.fillText(clock(s * 1000), X(s), h - 8); }
@@ -5436,7 +5467,9 @@ LIVE_PAGE = """
       tip.innerHTML = '<b>' + clock(k * 1000) + '</b>' + MS.map(function (m, i) {
         var b = lastAt(cur.sets[i], k);
         return '<br><span class="sw" style="background:var(' + COL[i] + ')"></span>' + esc(m.title.slice(0, 34)) +
-          (m.inv ? ' (1 &minus; p)' : '') + ' <span>' + (b ? P(b[4]) : '&ndash;') + '</span>'; }).join('');
+          (m.inv ? ' (1 &minus; p)' : '') + ' <span>' + (b ? P(b[4]) : '&ndash;') + '</span>'; }).join('') +
+        (function () { var a = lastAt(cur.sets[0], k), b = lastAt(cur.sets[1], k);
+          return a && b ? '<br>sum <span>' + ((a[4] + b[4]) * 100).toFixed(1) + '</span>' : ''; })();
     }
     tip.style.display = 'block';
     var tx = e.clientX - r.left + 14; if (tx + tip.offsetWidth > geom.w) tx = e.clientX - r.left - tip.offsetWidth - 14;

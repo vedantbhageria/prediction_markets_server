@@ -9,6 +9,12 @@ kept a short while in Redis, never written to the database.
                  and mobile networks here cut that connection, so it goes
                  through POLY_WS_PROXY (Cloudflare WARP's local proxy) when set.
 
+A Polymarket market's live feed starts when it is first opened, so the
+stretch before that is filled from the trades the collector stores (which
+arrive ~7 minutes late): the START_BACK before opening at once, and the rest
+as the store catches up. Stored and live trades never overlap -- the stored
+ones are only taken from before the market was opened here.
+
 A market is watched while a page has asked for it in the last IDLE seconds;
 then it is dropped. Each trade is a member of a sorted set keyed by market,
 scored by its time, trimmed to the last KEEP seconds and expiring with them:
@@ -91,6 +97,7 @@ def watch(venue, ident):
                 return False, "no such market"
             w["tokens"] = json.loads(row[0]["tokens"] or "[]")
             w["yes"] = row[0]["yes_token_id"] or (w["tokens"][0] if w["tokens"] else None)
+            w["filled_to"] = now - START_BACK     # stored trades copied up to here
         else:
             w["from"] = now - START_BACK
         _watch[(venue, ident)] = w
@@ -161,11 +168,35 @@ def _kalshi_round():
             w["error"] = f"Kalshi did not answer ({type(exc).__name__}); trying again"
 
 
+def _poly_fill():
+    """Stored trades from before each Polymarket market was opened here."""
+    with _lock:
+        todo = [(ident, w) for (v, ident), w in _watch.items() if v == "poly" and w["filled_to"] < w["since"]]
+    for ident, w in todo:
+        try:
+            rows = db.query("""SELECT EXTRACT(EPOCH FROM ts) AS t, token_id, price, size, side, trade_id
+                               FROM poly_trades WHERE condition_id = %s
+                                 AND ts > to_timestamp(%s) AND ts < to_timestamp(%s) ORDER BY ts""",
+                            (ident, w["filled_to"], w["since"]))
+        except Exception:
+            continue
+        _store("poly", ident, [{"t": float(r["t"]), "p": float(r["price"]) if r["token_id"] == w["yes"]
+                                else round(1 - float(r["price"]), 6), "s": float(r["size"]),
+                                "side": r["side"], "id": r["trade_id"]} for r in rows])
+        covered = db.query("SELECT EXTRACT(EPOCH FROM covered_to) AS s FROM poly_feed")
+        if covered and covered[0]["s"] is not None:
+            w["filled_to"] = min(float(covered[0]["s"]), w["since"])
+
+
 def _kalshi_loop():
+    rounds = 0
     while True:
         started = time.time()
         _drop_idle()
         _kalshi_round()
+        if rounds % 10 == 0:                         # every ~20 s
+            _poly_fill()
+        rounds += 1
         time.sleep(max(0.2, KALSHI_EVERY - (time.time() - started)))
 
 
