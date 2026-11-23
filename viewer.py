@@ -4333,9 +4333,8 @@ def fetch_candles(name, ident):
         # makes the candles from the trades.
         if not db.query("SELECT 1 FROM poly_tracking WHERE condition_id = %s", (ident,)):
             return 0, "market not tracked yet: discovery adds it on its next pass"
-        h = db.query("SELECT EXTRACT(EPOCH FROM history_from) AS h FROM poly_tracking"
-                     " WHERE condition_id = %s", (ident,))[0]["h"]
-        got = poly.fetch_market(ident, since=float(h) - 60)
+        # From where its stored trades end (its whole history the first time).
+        got = poly.fetch_market(ident)
         if got is None:
             return 0, "Polymarket did not answer; try again"
         return got, None if got else "no new trades: everything listed is already stored"
@@ -4352,6 +4351,13 @@ def fetch_candles(name, ident):
     hi = (min(int(row["close_time"].timestamp()) + 120, now)
           if row["close_time"] else now)
     hi = candle_fetch.minute(hi - settings.SETTLE_SECONDS)
+    # Only what is missing: if the stored stretch already starts at the
+    # beginning, carry on from where it ends (a couple of minutes back).
+    have = db.query("SELECT EXTRACT(EPOCH FROM candles_fetched_from) AS f,"
+                    " EXTRACT(EPOCH FROM candles_fetched_to) AS t FROM kalshi_tracking"
+                    " WHERE ticker = %s", (ident,))
+    if have and have[0]["f"] is not None and float(have[0]["f"]) <= lo + 60 < float(have[0]["t"]):
+        lo = max(lo, candle_fetch.minute(int(float(have[0]["t"]))) - 120)
     if hi <= lo:
         return 0, "market has no elapsed time yet"
     total = 0
@@ -4380,7 +4386,52 @@ def _run_fetch(job_id, name, ident):
     except Exception as exc:
         state = ("error", f"{type(exc).__name__}: {exc}")
     with JOBS_LOCK:
-        JOBS[job_id] = {"state": state[0], "message": state[1]}
+        JOBS[job_id] = {"state": state[0], "message": state[1], "at": time.time()}
+
+
+def start_fetch(name, ident):
+    """Start downloading this market unless that is already happening."""
+    job_id = f"{name}:{ident}"
+    with JOBS_LOCK:
+        if JOBS.get(job_id, {}).get("state") == "running":
+            return
+        JOBS[job_id] = {"state": "running", "message": "downloading...", "at": time.time()}
+    threading.Thread(target=_run_fetch, args=(job_id, name, ident), daemon=True).start()
+
+
+REFRESH_SECONDS = 120         # an open market is downloaded again at most this often
+
+
+def market_venue(ident):
+    """("kalshi_candles" | "poly_candles", still open?) for a market, or (None, None)."""
+    r = db.query("""SELECT 'kalshi_candles' AS t, (close_time IS NULL OR close_time > now()) AS open
+                    FROM kalshi_markets WHERE ticker = %s
+                    UNION ALL
+                    SELECT 'poly_candles', NOT COALESCE(closed, false) AND (end_date IS NULL OR end_date > now())
+                    FROM poly_markets WHERE condition_id = %s LIMIT 1""", (ident, ident))
+    return (r[0]["t"], bool(r[0]["open"])) if r else (None, None)
+
+
+def auto_fetch(ident, have):
+    """Candles on demand: when a chart or market page opens a market, download
+    what it is missing -- everything if nothing is stored, else (if it is
+    still open) what is new since. Returns the job's state for this market:
+    "running", "done" (just finished) or None."""
+    if settings.ALWAYS_COLLECT or not ident:
+        return None
+    name, is_open = market_venue(ident)
+    if not name:
+        return None
+    job_id = f"{name}:{ident}"
+    with JOBS_LOCK:
+        job = dict(JOBS.get(job_id) or {})
+    if job.get("state") == "running":
+        return "running"
+    recent = time.time() - job.get("at", 0) < REFRESH_SECONDS
+    if not recent and (not have or is_open):
+        start_fetch(name, ident)
+        return "running"
+    return job.get("state") if recent else None
 
 
 @app.route("/job")
@@ -4398,13 +4449,7 @@ def fetch():
     ident = request.args.get("ticker", "")
     job_id = f"{name}:{ident}"
 
-    with JOBS_LOCK:
-        running = JOBS.get(job_id, {}).get("state") == "running"
-        if not running:
-            JOBS[job_id] = {"state": "running", "message": "downloading..."}
-    if not running:
-        threading.Thread(target=_run_fetch, args=(job_id, name, ident),
-                         daemon=True).start()
+    start_fetch(name, ident)
 
     return redirect(f"/table/{name}?dim={request.args.get('dim', '')}"
                     f"&asset={request.args.get('asset', '')}&ticker={ident}&job=1")
@@ -4650,12 +4695,14 @@ def table(name):
                               else f"{seconds/60:.0f} min")
             fetch_estimate += f", {mins/1440:.0f} days of history" if mins > 2880 else ""
     job = None
-    if ticker and request.args.get("job"):
+    # Opening a market's candles downloads what it is missing (candles on demand).
+    auto = (auto_fetch(ticker, bool(rows))
+            if ticker and name in ("kalshi_candles", "poly_candles") else None)
+    if ticker and (request.args.get("job") or auto):
         with JOBS_LOCK:
-            job = JOBS.get(f"{name}:{ticker}")
+            job = dict(JOBS.get(f"{name}:{ticker}") or {}) or None
         if job and job["state"] == "done" and rows:
-            with JOBS_LOCK:
-                JOBS.pop(f"{name}:{ticker}", None)
+            job = None          # its rows are on the page; the record stays, so no re-download at once
         if job and job["state"] == "running":
             fetchable = False
 
@@ -4852,12 +4899,36 @@ var BOOT = {{ boot|tojson }};
   });
 
   // ---- data -------------------------------------------------------------
+  // Candles are downloaded when a market is first opened: while that runs the
+  // server says "pending" and this asks again; a market whose newest stretch
+  // is still downloading is drawn now and redrawn once the rest is in.
+  function load(ticker, interval) {
+    return fetch('/visualise/data?ticker=' + encodeURIComponent(ticker) + '&interval=' +
+        encodeURIComponent(interval)).then(function (r) { return r.json(); });
+  }
   function candles(ticker, interval) {
     var k = ticker + '|' + interval;
-    if (!memo[k]) memo[k] = fetch('/visualise/data?ticker=' + encodeURIComponent(ticker) + '&interval=' +
-        encodeURIComponent(interval)).then(function (r) { return r.json(); })
-      .then(function (d) { if (d.error) { delete memo[k]; throw new Error(d.error); } return d; },
-            function (e) { delete memo[k]; throw e; });
+    if (memo[k]) return memo[k];
+    memo[k] = (function attempt(tries) {
+      return load(ticker, interval).then(function (d) {
+        if (d.error) throw new Error(d.error);
+        if (d.pending) {
+          var st = document.getElementById('status');
+          if (st) st.textContent = d.message + ' (' + tries * 3 + 's)';
+          if (tries > 200) throw new Error('the download is taking too long; try again later');
+          return new Promise(function (ok) { setTimeout(ok, 3000); }).then(function () { return attempt(tries + 1); });
+        }
+        if (d.updating) setTimeout(function again() {
+          load(ticker, interval).then(function (n) {
+            if (n.updating || n.pending) { setTimeout(again, 4000); return; }
+            if (n.error) return;
+            memo[k] = Promise.resolve(n);
+            render();
+          }).catch(function () {});
+        }, 4000);
+        return d;
+      });
+    })(1).catch(function (e) { delete memo[k]; throw e; });
     return memo[k];
   }
   function rank(v) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i][0] === v) return i; return -1; }
@@ -4896,7 +4967,8 @@ var BOOT = {{ boot|tojson }};
       current = candleChart(document.getElementById('cv'), document.getElementById('tip'), d.bars);
       status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' + d.interval_label + '</b> from <b>' +
         d.source.toLocaleString() + '</b> stored candles &middot; <b>' + d.traded.toLocaleString() + '</b> bars had a trade &middot; ' +
-        stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]);
+        stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]) +
+        (d.updating ? ' &middot; downloading the newest trades&hellip;' : '');
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
   }
 
@@ -5681,8 +5753,16 @@ def visualise_data():
     """
     ident = (request.args.get("ticker") or "").strip()
     table, key, _ = candle_source(ident)
+    job = auto_fetch(ident, bool(table))
     if not table:
-        return jsonify({"error": "no candles stored for this market", "bars": []})
+        if job == "running" or (job == "done" and ident.startswith("0x")):
+            # Polymarket's candles are made from its trades a few seconds after.
+            return jsonify({"pending": True, "bars": [],
+                            "message": "downloading this market’s history…"})
+        with JOBS_LOCK:
+            j = JOBS.get(f"{market_venue(ident)[0]}:{ident}") or {}
+        return jsonify({"error": j.get("message") if j.get("state") == "error"
+                        else "no trades in this market’s history", "bars": []})
 
     interval = request.args.get("interval", "auto")
     span = db.query(f"SELECT count(*) n, min(ts) f, max(ts) l FROM {table}"
@@ -5703,7 +5783,7 @@ def visualise_data():
 
     bars = [[int(r["bucket"].timestamp() * 1000), float(r["open"]), float(r["high"]),
              float(r["low"]), float(r["close"]), float(r["volume"])] for r in rows]
-    return jsonify({"bars": bars, "interval": interval,
+    return jsonify({"bars": bars, "interval": interval, "updating": job == "running",
                     "interval_label": dict(INTERVALS).get(interval, interval),
                     "source": span["n"],
                     "traded": sum(1 for b in bars if b[5] > 0)})

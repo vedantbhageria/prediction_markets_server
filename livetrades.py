@@ -10,8 +10,8 @@ kept a short while in Redis, never written to the database.
                  through POLY_WS_PROXY (Cloudflare WARP's local proxy) when set.
 
 A Polymarket market's live feed starts when it is first opened, so the
-stretch before that is filled from the trades the collector stores (which
-arrive ~7 minutes late): the START_BACK before opening at once, and the rest
+stretch before that is filled from stored trades (downloaded for it then,
+when nothing collects in the background; either way they arrive ~7 minutes late): the START_BACK before opening at once, and the rest
 as the store catches up. Stored and live trades never overlap -- the stored
 ones are only taken from before the market was opened here.
 
@@ -37,6 +37,7 @@ from datetime import datetime
 import requests
 
 import db
+import poly
 import ratelimit
 import settings
 import venues
@@ -173,6 +174,14 @@ def _poly_fill():
     with _lock:
         todo = [(ident, w) for (v, ident), w in _watch.items() if v == "poly" and w["filled_to"] < w["since"]]
     for ident, w in todo:
+        if not settings.ALWAYS_COLLECT:
+            # Nothing collects its trades in the background: read what is
+            # missing from the venue's list now (it runs ~7 minutes behind,
+            # so this repeats until it reaches the moment the page opened).
+            try:
+                poly.fetch_market(ident)
+            except Exception:
+                continue
         try:
             rows = db.query("""SELECT EXTRACT(EPOCH FROM ts) AS t, token_id, price, size, side, trade_id
                                FROM poly_trades WHERE condition_id = %s
@@ -183,7 +192,10 @@ def _poly_fill():
         _store("poly", ident, [{"t": float(r["t"]), "p": float(r["price"]) if r["token_id"] == w["yes"]
                                 else round(1 - float(r["price"]), 6), "s": float(r["size"]),
                                 "side": r["side"], "id": r["trade_id"]} for r in rows])
-        covered = db.query("SELECT EXTRACT(EPOCH FROM covered_to) AS s FROM poly_feed")
+        covered = (db.query("SELECT EXTRACT(EPOCH FROM covered_to) AS s FROM poly_feed")
+                   if settings.ALWAYS_COLLECT else
+                   db.query("SELECT EXTRACT(EPOCH FROM poly_covered_to(trades_to)) AS s FROM poly_tracking"
+                            " WHERE condition_id = %s", (ident,)))
         if covered and covered[0]["s"] is not None:
             w["filled_to"] = min(float(covered[0]["s"]), w["since"])
 
