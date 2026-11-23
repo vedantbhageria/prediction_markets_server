@@ -4745,7 +4745,7 @@ VISUALISE_PAGE = """
 <p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id and pick a match:
   it opens in a new tab. On a market's tab, <b>Merge with</b> another open tab draws both as lines on one chart, on
   one time axis; tick <b>1 &minus; p</b> on a line to turn it round (a Polymarket match is often priced as the other
-  player). Merged tabs can also use 5-second bars, made from the trades when asked. Tabs are kept in this browser.</p>
+  player). Merged tabs use the stored candles. Tabs are kept in this browser.</p>
 
 <span class="ch-find">
   <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
@@ -4860,12 +4860,6 @@ var BOOT = {{ boot|tojson }};
             function (e) { delete memo[k]; throw e; });
     return memo[k];
   }
-  function seconds(ticker, step, a, b) {
-    return fetch('/visualise/bars?ticker=' + encodeURIComponent(ticker) + '&seconds=' + step +
-                 '&start=' + Math.floor(a / 1000) + '&end=' + Math.floor(b / 1000))
-      .then(function (r) { return r.json(); })
-      .then(function (d) { if (d.error) throw new Error(d.error); return d; });
-  }
   function rank(v) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i][0] === v) return i; return -1; }
   function labelOf(v) { for (var i = 0; i < STEPS.length; i++) if (STEPS[i][0] === v) return STEPS[i][1]; return v; }
 
@@ -4876,7 +4870,7 @@ var BOOT = {{ boot|tojson }};
   function day(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function clock(d, sec) { return pad(d.getHours()) + ':' + pad(d.getMinutes()) + (sec ? ':' + pad(d.getSeconds()) : ''); }
   function stamp(ms, short, sec) { var d = new Date(ms); return short ? day(d) : day(d) + ' ' + clock(d, sec); }
-  function localInput(ms) { var d = new Date(ms); return day(d) + 'T' + clock(d); }
+
 
   // ---- one market: candles --------------------------------------------------
   function renderMarket(t) {
@@ -4974,7 +4968,7 @@ var BOOT = {{ boot|tojson }};
 
   // ---- two markets: lines ---------------------------------------------------
   function renderMerged(t) {
-    var five = t.interval === '5s';
+    if (t.interval === '5s') t.interval = 'auto';     // tabs saved before 5-second bars were taken out
     panel.innerHTML =
       '<div class="tools"><div class="lines">' + t.items.map(function (it, i) {
         return '<label title="' + esc(it.ticker) + '"><span class="sw" style="background:var(' + (i ? '--ln-b' : '--ln-a') + ')"></span>' +
@@ -4982,11 +4976,9 @@ var BOOT = {{ boot|tojson }};
           ' <input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') +
           ' aria-label="Turn this line round: 1 minus the price"> 1 &minus; p</label>'; }).join('') +
       '</div></div><div class="tools"><label>Bars <select id="iv">' +
-      STEPS.concat([['5s', '5 seconds (made from trades)']]).map(function (s) {
+      STEPS.map(function (s) {
         return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
-      '</select></label>' + (five ?
-        '<label>From <input type="datetime-local" id="from"></label><label>to <input type="datetime-local" id="to"></label>' +
-        '<button id="go">Load</button>' : '') + '</div>' +
+      '</select></label></div>' +
       '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
     document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
     panel.querySelectorAll('[data-inv]').forEach(function (box) {
@@ -4994,29 +4986,7 @@ var BOOT = {{ boot|tojson }};
         if (current && current.series) current.redraw(t); });
     });
     var status = document.getElementById('status');
-    if (!five) { drawMinutes(t, status); return; }
-    // 5-second bars: a window inside the stretch both markets traded, the last 3 hours of it by default.
-    Promise.all(t.items.map(function (it) { return candles(it.ticker, 'auto'); })).then(function (ds) {
-      var first = Math.max(ds[0].bars[0][0], ds[1].bars[0][0]);
-      var last = Math.min(ds[0].bars[ds[0].bars.length - 1][0], ds[1].bars[ds[1].bars.length - 1][0]);
-      if (last <= first) { status.innerHTML = '<span class="err">These two markets never traded at the same time.</span>'; return; }
-      var from = document.getElementById('from'), to = document.getElementById('to');
-      from.value = localInput(t.start || Math.max(first, last - 3 * 3600e3));
-      to.value = localInput(t.end || last + 60e3);
-      status.textContent = 'Pick a window of up to 24 hours (they traded together ' + stamp(first) + ' \\u2192 ' + stamp(last) +
-        '), then Load. A Kalshi market\\'s trades are downloaded for this: a busy match takes about a minute per 3 hours.';
-      document.getElementById('go').addEventListener('click', function () {
-        t.start = new Date(from.value).getTime(); t.end = new Date(to.value).getTime(); save();
-        status.textContent = 'loading 5-second bars\\u2026';
-        Promise.all(t.items.map(function (it) { return seconds(it.ticker, 5, t.start, t.end); })).then(function (rs) {
-          if (byId(S.active) !== t) return;
-          current = lineChart(document.getElementById('cv'), document.getElementById('tip'), t,
-                              rs.map(function (r) { return r.bars; }), true);
-          status.innerHTML = rs.map(function (r, i) { return '<b>' + esc(short(t.items[i].title, 30)) + '</b> ' +
-            r.trades.toLocaleString() + ' trades &rarr; ' + r.bars.length.toLocaleString() + ' bars (' + esc(r.source) + ')'; }).join(' &middot; ');
-        }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
-      });
-    }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+    drawMinutes(t, status);
   }
 
   function drawMinutes(t, status) {
@@ -5029,7 +4999,7 @@ var BOOT = {{ boot|tojson }};
       return Promise.all(t.items.map(function (it) { return candles(it.ticker, iv); })).then(function (ds) {
         if (byId(S.active) !== t) return;
         current = lineChart(document.getElementById('cv'), document.getElementById('tip'), t,
-                            ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); }), false);
+                            ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); }));
         status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; ' + ds.map(function (d, i) {
           return esc(short(t.items[i].title, 30)) + ' ' + d.bars.length.toLocaleString() + ' bars'; }).join(' &middot; ') +
           ' &middot; hover for both values at one moment';
@@ -5037,7 +5007,7 @@ var BOOT = {{ boot|tojson }};
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
   }
 
-  function lineChart(cv, tip, t, raw, seconds) {
+  function lineChart(cv, tip, t, raw) {
     var ctx = cv.getContext('2d'), geom = null, series = [], x0, x1, lo, hi;
     var COL = ['--ln-a', '--ln-b'];
     function build() {
@@ -5078,7 +5048,7 @@ var BOOT = {{ boot|tojson }};
       var span = x1 - x0;
       for (var k = 0; k <= 5; k++) {
         var ms = x0 + span * k / 5, d = new Date(ms);
-        ctx.fillText(span <= 36 * 3600e3 ? clock(d, seconds && span < 3600e3) : day(d), X(ms), geom.h - 10);
+        ctx.fillText(span <= 36 * 3600e3 ? clock(d) : day(d), X(ms), geom.h - 10);
       }
       series.forEach(function (s, i) {
         ctx.strokeStyle = C(COL[i]); ctx.lineWidth = 1.4; ctx.beginPath();
@@ -5099,7 +5069,7 @@ var BOOT = {{ boot|tojson }};
       if (px < geom.left || px > geom.left + geom.plotW) { tip.style.display = 'none'; draw(); return; }
       var ms = x0 + (px - geom.left) / geom.plotW * (x1 - x0);
       draw(ms);
-      tip.innerHTML = '<b>' + stamp(ms, false, seconds) + '</b>' + series.map(function (s, i) {
+      tip.innerHTML = '<b>' + stamp(ms) + '</b>' + series.map(function (s, i) {
         var p = at(s, ms);
         return '<span class="sw" style="background:var(' + COL[i] + ')"></span> ' + esc(short(t.items[i].title, 34)) +
           (t.items[i].invert ? ' (1 &minus; p)' : '') + ' <span>' + (p ? P(p[1]) : '&ndash;') + '</span>'; }).join('<br>');
@@ -5320,24 +5290,6 @@ def visualise():
         else:
             boot["q"] = typed
     return render_template_string(VISUALISE_PAGE, boot=boot, top=plottable()[:20])
-
-
-@app.route("/visualise/bars")
-def visualise_bars():
-    """Bars of a few seconds for a merged chart: the API's /bars, made from the
-    trades for this request and not stored (Kalshi's downloaded from Kalshi)."""
-    from api import bars as bar_maker
-    from api.common import ApiError
-    try:
-        rows, meta = bar_maker.bars((request.args.get("ticker") or "").strip(),
-                                    int(request.args.get("seconds", 5)),
-                                    float(request.args["start"]), float(request.args["end"]), "forward")
-    except ApiError as exc:
-        return jsonify({"error": exc.message})
-    except (KeyError, ValueError):
-        return jsonify({"error": "start and end are needed, as Unix seconds"})
-    return jsonify({"bars": [[int(r["ts"].timestamp() * 1000), r["close"]] for r in rows],
-                    "trades": meta["trades"], "source": meta["source"], "complete": meta["complete"]})
 
 
 @app.route("/visualise/data")
