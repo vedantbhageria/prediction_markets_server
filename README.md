@@ -71,6 +71,27 @@ few minutes), closed markets every 15 minutes, expired ones pruned hourly.
 A dropped connection is retried three times at once before the host is
 treated as down (which pauses requests to it for the next 30 s check).
 
+**The same market on both venues** (`links.py`, run by the scanner every 5
+minutes, into `market_links`). Each link is a Kalshi market and the
+Polymarket outcome that pays exactly when its YES pays (`poly_index`; for a
+Yes/No market, 1 is "the opposite side"). Matchers, strongest first:
+**sports** (league, date and teams from Polymarket's slug and Kalshi's event
+ticker -- codes where the venues share them, names otherwise; winner with the
+draw, spreads and totals at the same line), **crypto** (BTC/ETH/SOL/XRP
+"above" strikes at the same moment and level), **fed** (meeting and move), and
+**general** (nearest wordings by embedding, relate.py's rules, then a
+word-for-word check of what is asked). Each says how it settles: `same`,
+`differs` (crypto: CF Benchmarks against Binance; "above 65" against "at
+least 65") with a note, or `unknown` (general: read both rules). A pair whose
+tight books disagree by more than 25 cents (outside a game in play) is marked
+"check the pair" and left out of the scanner until a person confirms it.
+Reviews (`confirmed` / `rejected`) are kept for good; a pair no matcher finds
+for a day is dropped unless reviewed. Shown on the viewer's **Pairs** page
+(both venues' bid/ask, gap, edge; confirm / reject; chart or live both), on
+every market page, and in the API: `GET /v1/links`, `GET
+/v1/markets/{ticker}/linked`, `linked` in `GET /v1/markets/{ticker}`;
+`pmapi.links()`, `pmapi.linked()`.
+
 **discover.py** (with `ALWAYS_COLLECT=1`) lists every open market every `MARKET_SYNC_MINUTES` (15),
 imports markets that closed since the last pass, and deletes markets that
 closed more than `MARKET_RETENTION_DAYS` (30) ago, candles included. Each pass

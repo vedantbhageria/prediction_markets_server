@@ -550,6 +550,26 @@ CREATE TABLE IF NOT EXISTS scan_pairs (
     PRIMARY KEY (kalshi_ticker, condition_id)
 );
 
+-- The same market on both venues (links.py): which Polymarket outcome pays
+-- exactly when the Kalshi market's YES pays. status is a person's review
+-- (auto, confirmed, rejected), which the matchers never change.
+CREATE TABLE IF NOT EXISTS market_links (
+    kalshi_ticker  TEXT NOT NULL,
+    condition_id   TEXT NOT NULL,
+    poly_index     SMALLINT NOT NULL,   -- 0: Polymarket's first outcome, 1: its second
+    method         TEXT NOT NULL,       -- sports, crypto, fed, general
+    confidence     REAL NOT NULL,
+    settles        TEXT NOT NULL,       -- same, differs, unknown
+    why            TEXT,
+    note           TEXT,
+    status         TEXT NOT NULL DEFAULT 'auto',
+    reviewed_at    TIMESTAMPTZ,
+    first_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (kalshi_ticker, condition_id)
+);
+CREATE INDEX IF NOT EXISTS market_links_poly_idx ON market_links (condition_id);
+
 CREATE TABLE IF NOT EXISTS scan_findings (
     finding_id     BIGSERIAL PRIMARY KEY,
     kind           TEXT NOT NULL,       -- cross, set_sell, set_buy, ladder

@@ -274,6 +274,25 @@ class Client:
                       w_opposite=w_opposite, w_name=w_name, format=_WIRE)
         return self._frame(r, "markets")
 
+    def links(self, status=None, method=None, settles=None, q=None, category=None,
+              include_closed=False, sort="gap", limit=5000):
+        """The same market on both venues, one row per link, as a DataFrame:
+        the Kalshi ticker and the Polymarket outcome that pays exactly when
+        its YES pays (relation "opposite": Polymarket's No), how each venue
+        settles it (settles: same / differs / unknown, with a note), the
+        review status (auto / confirmed / rejected), both venues' listed
+        best bid and ask in Kalshi-YES terms, their gap and the edge left of
+        a dollar by buying the cheaper side on each venue, before fees."""
+        r = self._get("/v1/links", status=status, method=method, settles=settles, q=q,
+                      category=category, include_closed=include_closed, sort=sort, limit=limit,
+                      format=_WIRE)
+        return self._frame(r, "links")
+
+    def linked(self, ticker):
+        """The same market on the other venue: a list of links (dicts), best
+        first. `ticker` is a Kalshi ticker or a Polymarket condition id."""
+        return self._get(f"/v1/markets/{ticker}/linked").json()["linked"]
+
     def trades(self, condition_id, start=None, end=None, max_rows=None, limit=None):
         """Every stored trade of one Polymarket market, oldest first: price in
         the token traded and as the first outcome's price (yes_price), size

@@ -6,14 +6,13 @@ not add up within a venue. It only reports; nothing is ever traded.
 
 Two kinds of work:
 
-  Pair search (every PAIR_SECONDS, and at start). For every open Kalshi
-  question, the nearest open Polymarket questions by template vector (the
-  same vectors as /similar), then relate.py's rules decide whether two
-  markets ask the same thing:
-      identical      one pays exactly when the other does
-      complement     one pays exactly when the other does not
-      same_outcome   the same named outcome of the same question, same timing
-  The pairs go into scan_pairs.
+  Links (every LINK_SECONDS, and at start): links.py finds the same market
+  on both venues -- sports by league, date, teams and line; crypto strikes
+  by coin, level and moment; Fed decisions by meeting and move; the rest by
+  wording (search_pairs below: nearest template vectors, then relate.py's
+  rules and a word-for-word check of what is asked) -- into market_links.
+  A link a person rejected, or one whose prices disagree too far to be the
+  same market (until a person confirms it), is not priced.
 
   Price check (every ROUND_SECONDS). Fresh prices are read from the venues
   for every paired market and for every candidate below, and each is
@@ -68,7 +67,7 @@ import venues
 
 log = logging.getLogger("scan")
 
-PAIR_SECONDS = 3600         # how often the pairs are searched for again
+LINK_SECONDS = 300          # how often links.py looks for the same markets again
 ROUND_SECONDS = 300         # how often prices are checked
 NEAREST = 20                # Polymarket templates read per Kalshi template
 MAX_COSINE = 0.22           # template distance beyond which nothing is compared
@@ -264,7 +263,7 @@ def ladder(venue, likelier, less):
 # ---------------------------------------------------------------------------
 
 KALSHI_RECORDS = """
-    SELECT p.*, m.title, m.close_time FROM propositions p
+    SELECT p.*, m.title, m.raw->>'yes_sub_title' AS sub, m.close_time FROM propositions p
     JOIN kalshi_markets m ON m.ticker = p.market_id
     WHERE p.venue = 'kalshi' AND NOT p.placeholder AND m.close_time > now()
       AND p.template = ANY(%s)"""
@@ -411,10 +410,61 @@ def related(k, p):
         a, b = k.get("entity") or "", p.get("entity") or ""
         if R.norm(a) != R.norm(b) and not _abbreviates(a, b):
             return None
+    extra = asked_differently(k, p)
+    if extra:
+        return None
     return label, why
 
 
-def find_pairs(stop):
+# Words that never change what is asked, beyond relate.py's stop words.
+FILLER = {"announced", "officially", "formally", "publicly", "again", "yet", "ever", "anyone",
+          "official", "market", "question", "resolve", "yes", "no", "outcome", "happen", "occur",
+          "reach", "hit", "above", "below", "over", "under", "least", "most", "more", "less",
+          "than", "or", "higher", "lower", "greater", "fewer", "exactly", "between"}
+SAME_WORD = {"win": "win", "wins": "win", "won": "win", "winner": "win", "victory": "win",
+             "nominee": "nominat", "nominated": "nominat", "nomination": "nominat",
+             "elected": "win", "release": "releas", "released": "releas", "releases": "releas",
+             "launch": "releas", "launches": "releas", "launched": "releas",
+             "democrats": "democrat", "democratic": "democrat", "republicans": "republican",
+             "presidential": "president", "president": "president", "us": "united states"}
+
+
+def _asked(r, names):
+    """The words of what a question asks: its title and outcome, less the
+    named outcome, numbers, dates, months and words that change nothing."""
+    text = " ".join(x for x in (r.get("title"), r.get("sub")) if x)
+    out = set()
+    for w in R.words(text):
+        w = SAME_WORD.get(w, w)
+        if (w in FILLER or w in names or R.norm(w) in deadline_words or len(w) <= 2
+                or re.fullmatch(r"\d.*", w)):
+            continue
+        out.add(w[:6])
+    return out
+
+
+deadline_words = {"jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun",
+                  "june", "jul", "july", "aug", "august", "sep", "sept", "september", "oct", "october",
+                  "nov", "november", "dec", "december", "end", "before", "after", "by", "until",
+                  "through", "et", "edt", "est", "pm", "am"}
+
+
+def asked_differently(k, p):
+    """The content words one question has and the other has not ("qualify
+    for the runoff" against "win"), or an empty set. The named outcome and
+    the subject are left out: those are compared on their own."""
+    names = R.words(" ".join(x for x in (k.get("entity"), p.get("entity"), k.get("subject"),
+                                         p.get("subject")) if x))
+    a, b = _asked(k, names), _asked(p, names)
+    diff = a ^ b
+    # A word one side has that the other only abbreviates is the same word.
+    diff = {w for w in diff if not any((x.startswith(w) or w.startswith(x)) and x != w for x in a | b)}
+    return diff if len(diff) > 1 or any(w.startswith(c) for w in diff for c in R.CRITICAL) else set()
+
+
+def search_pairs(stop):
+    """{(ticker, condition id): (label, why, text distance)} -- the general
+    matcher behind links.py -- or None if it could not run."""
     started = time.time()
     with db.cursor() as cur:
         cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
@@ -459,15 +509,9 @@ def find_pairs(stop):
                     if found:
                         pairs[(k["market_id"], p["market_id"])] = (
                             found[0], found[1], near[k["template"]][p["template"]])
-    with db.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM scan_pairs")
-            for (kt, cid), (label, why, d) in pairs.items():
-                cur.execute("INSERT INTO scan_pairs (kalshi_ticker, condition_id, relation, why,"
-                            " text_distance) VALUES (%s, %s, %s, %s, %s)", (kt, cid, label, why, d))
     log.info("pair search: %s pairs from %s Kalshi templates (%s compared) in %.0fs",
              f"{len(pairs):,}", f"{len(templates):,}", f"{compared:,}", time.time() - started)
-    return len(pairs)
+    return pairs
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +744,12 @@ def titles(findings, gaps):
 
 def run_round(stop):
     started = time.time()
-    pairs = db.query("SELECT kalshi_ticker, condition_id, relation FROM scan_pairs")
+    # Every link not rejected; a link whose YES is Polymarket's second
+    # outcome is priced as the complement of its first.
+    pairs = db.query("""SELECT kalshi_ticker, condition_id, settles, status,
+                               CASE WHEN poly_index = 1 THEN 'complement' ELSE 'identical' END AS relation
+                        FROM market_links
+                        WHERE status = 'confirmed' OR (status = 'auto' AND confidence >= 0.5)""")
     groups = set_groups()
     ladders = ladder_candidates()
     picked = time.time()
@@ -724,7 +773,13 @@ def run_round(stop):
         k, q = quotes.get(("kalshi", p["kalshi_ticker"])), quotes.get(("poly", p["condition_id"]))
         if not (k and q and k["open"] and q["open"]):
             continue
-        findings += cross(k, q, p["relation"])
+        for f in cross(k, q, p["relation"]):
+            if p["settles"] == "differs":
+                f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+                    "the two venues settle this from different sources"
+            elif p["status"] != "confirmed":
+                f.setdefault("unreviewed", True)
+            findings.append(f)
         g = gap(k, q, p["relation"])
         if g is not None and g >= GAP_MIN:
             gaps.append({"kalshi": k["id"], "poly": q["id"], "relation": p["relation"], "gap": round(g, 4),
@@ -841,10 +896,11 @@ def main():
         signal.signal(sig, lambda *_: stop.set())
     last_pairs = 0.0
     log.info("scanner starting")
+    import links
     while not stop.is_set():
         try:
-            if time.time() - last_pairs >= PAIR_SECONDS:
-                n = find_pairs(stop)
+            if time.time() - last_pairs >= LINK_SECONDS:
+                n = links.run(stop)
                 if n is not None:
                     last_pairs = time.time()
                     state = _load_state()

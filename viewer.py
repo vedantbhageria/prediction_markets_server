@@ -38,6 +38,7 @@ import paths
 from db import connection
 import aggregate
 import fetch as candle_fetch
+import linkview
 import logbook
 import poly
 import ratelimit
@@ -358,7 +359,8 @@ POLY = {"poly_events", "poly_markets", "poly_candles"}
 # The bar at the top of every page: where you are, and everywhere else.
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
-             ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("scanner", "Scanner", "/scan"),
+             ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("pairs", "Pairs", "/pairs"),
+             ("scanner", "Scanner", "/scan"),
              ("coverage", "Coverage", "/stats"),
              ("status", "Status", "/status"), ("manage", "Manage", "/manage"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
@@ -445,7 +447,15 @@ app.jinja_env.globals["topbar"] = topbar
 # keeps (/static/pm.css, /static/pm.js), named by their content so a change is
 # fetched at once and nothing else ever is. Only the theme stays inline: it has
 # to be set before the page first paints.
-PM_CSS = """ :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
+PM_CSS = """ .linkbox { line-height: 1.6; }
+ .linkbox .btn { margin-right: 4px; }
+ .lk { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--soft);
+       color: var(--muted); margin-left: 4px; white-space: nowrap; }
+ .lk-opp { background: var(--accent-soft); color: var(--accent); }
+ .lk-warn { background: var(--warn-soft); color: var(--warn); }
+ .lk-confirmed { background: var(--ok-soft); color: var(--ok); }
+ .lk-rejected { background: var(--bad-soft, var(--soft)); color: var(--bad); }
+ :root { --bg:#fff; --ink:#222; --muted:#666; --faint:#999; --line:#ddd; --line2:#eee;
          --soft:#f4f4f4; --soft2:#fafafa; --link:#0645ad; --accent:#2a6099;
          --accent-soft:#f6f9ff; --accent-line:#ccd8ee; --ok:#262; --ok-soft:#e6f6e6;
          --warn:#8a5a00; --warn-soft:#fff4d6; --bad:#a33; --bad-soft:#fff2f2;
@@ -1044,6 +1054,36 @@ PAGE = """
         &middot; ~{{ fetch_estimate }}{% endif %}</span>
     </div>
   {% endif %}
+  {% for l in linked %}{% set other = l.poly if selection == l.kalshi.ticker else l.kalshi %}
+    <div class="msg linkbox">
+      <b>Same market on {{ 'Polymarket' if other is sameas l.poly else 'Kalshi' }}</b>
+      {% if l.relation == 'opposite' %}<span class="lk lk-opp" title="this market's YES is the other's NO">opposite side</span>{% endif %}
+      <span class="lk">{{ l.method }}</span>
+      {% if l.settles == 'differs' %}<span class="lk lk-warn" title="{{ l.note or '' }}">settles differently</span>
+      {% elif l.settles == 'unknown' %}<span class="lk" title="matched on wording: read both rules">check the rules</span>{% endif %}
+      <span class="lk lk-{{ l.status }}">{{ 'unreviewed' if l.status == 'auto' else l.status }}</span><br>
+      <a href="/table/{{ 'poly' if other is sameas l.poly else 'kalshi' }}_candles?ticker={{ (other.condition_id if other is sameas l.poly else other.ticker)|urlencode }}">{{ other.title }}</a>
+      {% if other is sameas l.poly %}&rarr; <b>{{ l.poly.outcome }}</b>{% elif l.kalshi.yes %}&mdash; {{ l.kalshi.yes }}{% endif %}
+      <br><small>Kalshi {{ '%.1f'|format(l.kalshi.bid * 100) if l.kalshi.bid is not none else '&ndash;'|safe }} /
+        {{ '%.1f'|format(l.kalshi.ask * 100) if l.kalshi.ask is not none else '&ndash;'|safe }}
+        &middot; Polymarket {{ '%.1f'|format(l.poly.bid * 100) if l.poly.bid is not none else '&ndash;'|safe }} /
+        {{ '%.1f'|format(l.poly.ask * 100) if l.poly.ask is not none else '&ndash;'|safe }} (bid / ask, in this market's YES)
+        {% if l.note %}&middot; {{ l.note }}{% endif %}</small><br>
+      <a class="btn" href="/visualise?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}">chart both</a>
+      <a class="btn" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}">live both</a>
+      <button class="btn" data-review="confirmed" data-k="{{ l.kalshi.ticker }}" data-c="{{ l.poly.condition_id }}">confirm</button>
+      <button class="btn" data-review="rejected" data-k="{{ l.kalshi.ticker }}" data-c="{{ l.poly.condition_id }}">not the same</button>
+    </div>
+  {% endfor %}
+  {% if linked %}<script>
+    document.querySelectorAll('[data-review]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        fetch('/links/review', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({k: b.getAttribute('data-k'), c: b.getAttribute('data-c'), status: b.getAttribute('data-review')})})
+          .then(function (r) { if (r.ok) location.reload(); });
+      });
+    });
+  </script>{% endif %}
   {% if detail %}
     <div class="detail">
       <b>{{ detail.title }}</b>{% if detail.yes_sub_title %} &mdash; {{ detail.yes_sub_title }}{% endif %}<br>
@@ -4729,6 +4769,7 @@ def table(name):
                   candle_table=candle_table, detail=detail, near=near,
                   matching=matching,
                   msg=request.args.get("msg"), fetchable=fetchable, job=job,
+                  linked=(linkview.linked(ticker) if ticker and name in LINKABLE else []),
                   fetch_estimate=fetch_estimate,
                   q=q, limit=cap, table_more=table_more, table_qs=table_qs,
                   dim=dim, asset_value=asset or "", ticker_value=ticker or "",
@@ -4956,7 +4997,7 @@ var BOOT = {{ boot|tojson }};
     panel.innerHTML =
       '<div class="tools"><span class="head">' + badge(t.venue) + esc(t.title) + (t.sub ? ' &mdash; ' + esc(t.sub) : '') +
       ' &middot; <a href="/table/' + (t.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(t.ticker) +
-      '">market page</a></span>' +
+      '">market page</a><span id="partner"></span></span>' +
       '<label>Bars <select id="iv">' + STEPS.map(function (s) {
         return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
       '</select></label>' +
@@ -4967,6 +5008,18 @@ var BOOT = {{ boot|tojson }};
       '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
     document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
     document.getElementById('mergewith').addEventListener('change', function (e) { if (e.target.value) merge(t.id, e.target.value); });
+    // The same market on the other venue, if one is linked: one click charts both.
+    fetch('/links/of?id=' + encodeURIComponent(t.ticker)).then(function (r) { return r.json(); }).then(function (ls) {
+      var box = document.getElementById('partner');
+      if (!box || byId(S.active) !== t || !ls.length) return;
+      box.innerHTML = ls.slice(0, 3).map(function (l) {
+        var mine = t.venue === 'poly' ? l.poly.condition_id : l.kalshi.ticker;
+        var href = '/visualise?ticker=' + encodeURIComponent(l.kalshi.ticker) + '&with=' + encodeURIComponent(l.poly.condition_id) +
+          (l.poly.outcome_index === 1 ? '&inv=1' : '');
+        return ' &middot; <a href="' + href + '" title="' + esc(t.venue === 'poly' ? l.kalshi.title : l.poly.title) + '">chart with ' +
+          (t.venue === 'poly' ? 'Kalshi' : 'Polymarket') + (l.relation === 'opposite' ? ' (opposite side)' : '') + '</a>';
+      }).join('');
+    }).catch(function () {});
     var status = document.getElementById('status');
     candles(t.ticker, t.interval).then(function (d) {
       if (byId(S.active) !== t) return;
@@ -5228,7 +5281,16 @@ var BOOT = {{ boot|tojson }};
 
   // ---- start ----------------------------------------------------------------
   // A link to /visualise?ticker=... opens that market as a tab; words go to the search box.
-  if (BOOT.open) openMarket(BOOT.open);
+  if (BOOT.open) {
+    openMarket(BOOT.open);
+    if (BOOT.with) {                    // ?with=: both markets, merged into one tab
+      var first = S.active;
+      openMarket(BOOT.with);
+      merge(first, S.active);
+      var mt = byId(S.active);
+      if (mt && BOOT.inv) { mt.items[1].invert = true; save(); render(); }
+    }
+  }
   else if (BOOT.q) { box.value = BOOT.q; ask(); render(); }
   else render();
   if (BOOT.open || BOOT.q) history.replaceState(null, '', '/visualise');
@@ -5337,6 +5399,8 @@ LIVE_PAGE = """
     {% for m in ms %}<label><input type="checkbox" class="inv" data-i="{{ loop.index0 }}"
       aria-label="Turn {{ m.title }} round: 1 minus the price"><span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>1 &minus; p</label>{% endfor %}
   {% else %}
+  {% for l in partner %}<a class="btn" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
+    title="{{ l.poly.title if ms[0].venue == 'kalshi' else l.kalshi.title }}">with the same market on {{ 'Polymarket' if ms[0].venue == 'kalshi' else 'Kalshi' }}</a>{% endfor %}
   <span class="lv-find">Compare with <input id="find2" placeholder="a second market" autocomplete="off"
     aria-label="Compare with a second market" style="width:min(300px,60vw)"><span class="sugg" id="sugg2"></span></span>
   {% endif %}
@@ -5358,7 +5422,7 @@ LIVE_PAGE = """
 (function () {
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) {
     return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
-  var MS = {{ ms|tojson }};
+  var MS = {{ ms|tojson }}, INV = {{ 'true' if inv else 'false' }};
 
   // ---- finding a market: any market, candles or not ----
   function finder(box, list, href) {
@@ -5652,6 +5716,10 @@ LIVE_PAGE = """
   }
   seg('step', function (v) { step = v; });
   seg('win', function (v) { win = v; });
+  if (INV && MS.length > 1) {                 // ?inv=1: the second market is the opposite side
+    MS[1].inv = true;
+    var ib = document.querySelector('.inv[data-i="1"]'); if (ib) ib.checked = true;
+  }
   document.querySelectorAll('.inv').forEach(function (box) {
     box.addEventListener('change', function () { MS[+box.getAttribute('data-i')].inv = box.checked; books(); stats(); draw(); });
   });
@@ -5684,7 +5752,55 @@ def live_page():
             if m["sub"].lower() in ("yes", "no") or m["sub"].lower() in (m["title"] or "").lower():
                 m["sub"] = ""
             ms.append(m)
-    return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST)
+    partner = linkview.linked(ms[0]["id"])[:1] if len(ms) == 1 else []
+    return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST,
+                                  inv=request.args.get("inv") == "1", partner=partner)
+
+
+LINKABLE = ("kalshi_candles", "poly_candles", "kalshi_markets", "poly_markets")
+
+
+@app.route("/links/of")
+def links_of():
+    """The same market on the other venue, as JSON, for the chart page."""
+    ident = (request.args.get("id") or "").strip()
+    return jsonify(linkview.linked(ident) if ident else [])
+
+
+@app.route("/links/review", methods=["POST"])
+def links_review():
+    body = request.get_json(silent=True) or {}
+    try:
+        linkview.review(body.get("k", ""), body.get("c", ""), body.get("status", ""))
+    except ValueError:
+        return jsonify({"ok": False}), 400
+    return jsonify({"ok": True})
+
+
+@app.route("/pairs")
+def pairs_page():
+    """Every market listed on both venues: both prices, the gap, a review."""
+    a = request.args
+    status = a.get("status", "open")
+    statuses = {"open": None, "unreviewed": ["auto"], "confirmed": ["confirmed"],
+                "rejected": ["rejected"], "all": ["auto", "confirmed", "rejected"]}.get(status)
+    method = a.get("method") or ""
+    settles = a.get("settles") or ""
+    sort = a.get("sort") if a.get("sort") in ("gap", "edge", "closes", "volume") else "gap"
+    q = (a.get("q") or "").strip()
+    try:
+        page = max(0, int(a.get("page") or 0))
+    except ValueError:
+        page = 0
+    rows, total = linkview.pairs(status=statuses, method=[method] if method else None,
+                                 settles=[settles] if settles else None, q=q or None,
+                                 sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE)
+    counts = {}
+    for r in linkview.counts():
+        counts[r["method"]] = counts.get(r["method"], 0) + (r["n"] if r["status"] != "rejected" else 0)
+    args = {"status": status, "method": method, "settles": settles, "sort": sort, "q": q}
+    return render_template_string(PAIRS_PAGE_HTML, rows=rows, total=total, counts=counts, args=args,
+                                  page=page, per=PAIRS_PAGE, qs=lambda **kw: urlencode({**args, **kw}))
 
 
 @app.route("/live/feed")
@@ -5709,6 +5825,99 @@ def live_feed():
                     "book": livetrades.book(venue, ident),
                     "quotes": livetrades.quotes_since(venue, ident, qsince)[-5000:],
                     "watching_since": st["watching_since"], "error": st["error"]})
+
+
+PAIRS_PAGE = 200
+PAIRS_PAGE_HTML = """<!doctype html>
+{{ THEME|safe }}
+<title>Pairs</title>
+<style>
+ .filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; margin: 8px 0 12px; }
+ .filters input[name=q] { width: min(320px, 70vw); padding: 4px 8px; }
+ .chips a { display: inline-block; padding: 2px 9px; border-radius: 10px; background: var(--soft); color: var(--muted);
+            text-decoration: none; margin-right: 3px; font-size: 12px; }
+ .chips a.on { background: var(--accent-soft); color: var(--ink); }
+ table.pr { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+ table.pr th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line);
+               padding: 5px 6px; white-space: nowrap; position: sticky; top: 0; background: var(--bg); }
+ table.pr td { border-bottom: 1px solid var(--line2); padding: 5px 6px; vertical-align: top; }
+ table.pr td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+ .side { max-width: 380px; }
+ .side a { text-decoration: none; color: var(--ink); }
+ .side small { color: var(--muted); }
+ .venue { display: inline-block; width: 14px; height: 14px; line-height: 14px; text-align: center; border-radius: 2px;
+          font-size: 9px; font-weight: 700; color: #fff; margin-right: 4px; vertical-align: 1px; }
+ .v-k { background: var(--accent); } .v-p { background: #99542a; }
+ .pos { color: var(--ok); font-weight: 700; } .neg { color: var(--faint); }
+ .acts a, .acts button { font-size: 11.5px; margin: 0 3px 2px 0; padding: 1px 6px; }
+ .wrapt { overflow-x: auto; }
+ tr.rejected td { opacity: .45; }
+</style>
+{{ topbar('pairs') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Pairs</h1><span class="sub">the same market on Kalshi and Polymarket, with both prices</span></div>
+<p class="help">Each row is one Kalshi market and the Polymarket outcome that pays exactly when its YES pays
+  (<b>opposite side</b>: Polymarket's No). Prices are each venue's best bid / ask as last listed (about a minute old),
+  in the Kalshi market's YES terms; <b>gap</b> is how far apart the middles are, <b>edge</b> what buying the cheaper side
+  on each venue leaves of a dollar before fees. <b>Settles differently</b>: the same question settled from different
+  sources (hover for how). Matched by <b>sports</b> (league, date, teams, line), <b>crypto</b> (coin, strike, moment),
+  <b>fed</b> (meeting, move) or <b>general</b> (wording: read both rules). Confirm or reject a pair: the scanner and the
+  API keep your answer.</p>
+<form class="filters" method="get">
+  <input name="q" value="{{ args.q }}" placeholder="search either title or a ticker">
+  <input type="hidden" name="status" value="{{ args.status }}"><input type="hidden" name="method" value="{{ args.method }}">
+  <input type="hidden" name="settles" value="{{ args.settles }}"><input type="hidden" name="sort" value="{{ args.sort }}">
+  <span class="chips">{% for m, label in [('', 'all'), ('sports', 'sports'), ('crypto', 'crypto'), ('fed', 'fed'), ('general', 'general')] %}<a
+    class="{{ 'on' if args.method == m else '' }}" href="?{{ qs(method=m, page=0) }}">{{ label }}{% if m %} {{ '{:,}'.format(counts.get(m, 0)) }}{% endif %}</a>{% endfor %}</span>
+  <span class="chips">{% for st in ['open', 'unreviewed', 'confirmed', 'rejected'] %}<a class="{{ 'on' if args.status == st else '' }}"
+    href="?{{ qs(status=st, page=0) }}">{{ 'all' if st == 'open' else st }}</a>{% endfor %}</span>
+  <span class="chips">{% for se, label in [('', 'any settlement'), ('same', 'settles the same'), ('differs', 'settles differently')] %}<a
+    class="{{ 'on' if args.settles == se else '' }}" href="?{{ qs(settles=se, page=0) }}">{{ label }}</a>{% endfor %}</span>
+  <span class="chips">sort {% for so in ['gap', 'edge', 'closes', 'volume'] %}<a class="{{ 'on' if args.sort == so else '' }}"
+    href="?{{ qs(sort=so, page=0) }}">{{ so }}</a>{% endfor %}</span>
+</form>
+<p class="help" style="margin:0 0 6px">{{ '{:,}'.format(total) }} pairs{% if total > per %}, {{ page * per + 1 }}&ndash;{{ [total, (page + 1) * per]|min }} shown{% endif %}</p>
+<div class="wrapt"><table class="pr">
+<tr><th>Kalshi</th><th>Polymarket</th><th></th><th class="n">Kalshi bid / ask</th><th class="n">Poly bid / ask</th>
+  <th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
+{% for l in rows %}
+<tr class="{{ l.status }}">
+  <td class="side"><span class="venue v-k">K</span><a href="/table/kalshi_candles?ticker={{ l.kalshi.ticker|urlencode }}">{{ l.kalshi.title }}</a>
+    {% if l.kalshi.yes and l.kalshi.yes|lower not in l.kalshi.title|lower %}<br><small>{{ l.kalshi.yes }}</small>{% endif %}</td>
+  <td class="side"><span class="venue v-p">P</span><a href="/table/poly_candles?ticker={{ l.poly.condition_id|urlencode }}">{{ l.poly.title }}</a>
+    <br><small>&rarr; {{ l.poly.outcome }}</small></td>
+  <td>{% if l.relation == 'opposite' %}<span class="lk lk-opp">opposite side</span>{% endif %}<span class="lk">{{ l.method }}</span>
+    {% if l.settles == 'differs' %}<span class="lk lk-warn" title="{{ l.note or '' }}">settles differently</span>
+    {% elif l.settles == 'unknown' %}<span class="lk" title="matched on wording: read both rules">check rules</span>{% endif %}
+    {% if l.status != 'auto' %}<span class="lk lk-{{ l.status }}">{{ l.status }}</span>{% endif %}</td>
+  <td class="n">{{ '%.1f'|format(l.kalshi.bid * 100) if l.kalshi.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.kalshi.ask * 100) if l.kalshi.ask is not none else '&ndash;'|safe }}</td>
+  <td class="n">{{ '%.1f'|format(l.poly.bid * 100) if l.poly.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.poly.ask * 100) if l.poly.ask is not none else '&ndash;'|safe }}</td>
+  <td class="n">{{ '%.1f'|format(l.gap * 100) if l.gap is not none else '' }}</td>
+  <td class="n {{ 'pos' if l.edge is not none and l.edge > 0 else 'neg' }}">{{ '%+.1f'|format(l.edge * 100) if l.edge is not none else '' }}</td>
+  <td style="white-space:nowrap">{{ l.kalshi.close_time.strftime('%b %d %H:%M') if l.kalshi.close_time else '' }}</td>
+  <td class="acts" style="white-space:nowrap">
+    <a class="btn" href="/visualise?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}">chart</a>
+    <a class="btn" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}">live</a>
+    {% if l.status != 'confirmed' %}<button class="btn" data-review="confirmed" data-k="{{ l.kalshi.ticker }}" data-c="{{ l.poly.condition_id }}" title="the same market">&#10003;</button>{% endif %}
+    {% if l.status != 'rejected' %}<button class="btn" data-review="rejected" data-k="{{ l.kalshi.ticker }}" data-c="{{ l.poly.condition_id }}" title="not the same market">&#10007;</button>{% endif %}
+    {% if l.status != 'auto' %}<button class="btn" data-review="auto" data-k="{{ l.kalshi.ticker }}" data-c="{{ l.poly.condition_id }}" title="undo the review">undo</button>{% endif %}
+  </td>
+</tr>
+{% endfor %}
+</table></div>
+{% if total > (page + 1) * per or page > 0 %}<p>{% if page > 0 %}<a href="?{{ qs(page=page - 1) }}">&larr; previous</a> {% endif %}
+  {% if total > (page + 1) * per %}<a href="?{{ qs(page=page + 1) }}">next &rarr;</a>{% endif %}</p>{% endif %}
+</main>
+<script>
+document.querySelectorAll('[data-review]').forEach(function (b) {
+  b.addEventListener('click', function () {
+    fetch('/links/review', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({k: b.getAttribute('data-k'), c: b.getAttribute('data-c'), status: b.getAttribute('data-review')})})
+      .then(function (r) { if (r.ok) location.reload(); });
+  });
+});
+</script>
+"""
 
 
 # Bucket widths offered on the chart. "auto" picks one so the whole life of the
@@ -5827,7 +6036,20 @@ def visualise():
     """Charts, one market per tab. ?ticker= opens that market as a tab (old
     links keep working); words that are not a market go to the search box."""
     typed = (request.args.get("ticker") or "").strip()
-    boot = {"steps": INTERVALS, "open": None, "q": None}
+    boot = {"steps": INTERVALS, "open": None, "q": None, "with": None,
+            "inv": request.args.get("inv") == "1"}
+    partner = (request.args.get("with") or "").strip()
+    if partner:
+        found = db.query("""
+            SELECT m.ticker AS id, 'kalshi' AS venue, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub
+            FROM kalshi_markets m WHERE m.ticker = %s
+            UNION ALL
+            SELECT condition_id, 'poly', question, '' FROM poly_markets WHERE condition_id = %s""",
+                         (partner, partner))
+        if found:
+            boot["with"] = dict(found[0])
+            if boot["with"]["sub"].lower() in ("yes", "no"):
+                boot["with"]["sub"] = ""
     if typed:
         found = db.query("""
             SELECT m.ticker AS id, 'kalshi' AS venue, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub

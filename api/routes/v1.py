@@ -18,6 +18,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, Depends, Path, Query, Request
 
 import db
+import linkview
 import poly
 import ratelimit
 import settings
@@ -303,6 +304,7 @@ def _poly_market(cid, include_raw):
            "proposition": proposition}
     if include_raw:
         out["raw"] = raw
+    out["linked"] = linkview.linked(cid)
     return json_response(out)
 
 
@@ -344,6 +346,7 @@ def market(ticker: str = TICKER,
                      "volume_measured_at": r["volume_measured_at"]},
         "candles": {"from": r["candles_fetched_from"], "to": r["candles_fetched_to"]},
         "proposition": proposition,
+        "linked": linkview.linked(ticker),
     })
     if include_raw:
         out["raw"] = raw
@@ -725,6 +728,54 @@ def latest(tickers: str = Query(description="up to 1,000, comma-separated"),
     if missing:
         raise ApiError(404, "not_found", "not in the store: " + ", ".join(missing[:20]))
     return table(rows, LATEST_COLUMNS, format, key="latest")
+
+
+LINK_COLUMNS = ["kalshi_ticker", "kalshi_title", "kalshi_yes", "poly_condition_id", "poly_title",
+                "poly_outcome", "poly_outcome_index", "relation", "method", "confidence", "settles",
+                "note", "status", "kalshi_bid", "kalshi_ask", "poly_bid", "poly_ask", "gap", "edge",
+                "kalshi_close_time", "poly_close_time", "category"]
+
+
+def _flat(l):
+    k, p = l["kalshi"], l["poly"]
+    return {"kalshi_ticker": k["ticker"], "kalshi_title": k["title"], "kalshi_yes": k["yes"],
+            "poly_condition_id": p["condition_id"], "poly_title": p["title"], "poly_outcome": p["outcome"],
+            "poly_outcome_index": p["outcome_index"], "relation": l["relation"], "method": l["method"],
+            "confidence": l["confidence"], "settles": l["settles"], "note": l["note"], "status": l["status"],
+            "kalshi_bid": k["bid"], "kalshi_ask": k["ask"], "poly_bid": p["bid"], "poly_ask": p["ask"],
+            "gap": l["gap"], "edge": l["edge"], "kalshi_close_time": k["close_time"],
+            "poly_close_time": p["close_time"], "category": k["category"]}
+
+
+@router.get("/links", tags=["links"], summary="The same market on both venues")
+def links_list(status: str | None = Query(None, description="auto, confirmed, rejected (comma-separated);"
+                                                            " default: all but rejected"),
+               method: str | None = Query(None, description="sports, crypto, fed, general"),
+               settles: str | None = Query(None, description="same, differs, unknown"),
+               q: str | None = Query(None, description="words in either title, or a Kalshi ticker"),
+               category: str | None = None,
+               include_closed: bool = Query(False, description="also links whose markets have closed"),
+               sort: Literal["gap", "edge", "closes", "volume"] = Query("gap"),
+               limit: int = Query(500, ge=1, le=20000), offset: int = Query(0, ge=0),
+               format: Format = FORMAT):
+    """Each link: a Kalshi market and the Polymarket outcome that pays exactly
+    when its YES pays (`relation` opposite: Polymarket's No), how it settles on
+    each venue, a person's review, and both venues' listed best bid and ask in
+    Kalshi-YES terms. `edge` is what buying the cheaper side on each venue
+    leaves of a dollar before fees (negative: no arbitrage)."""
+    rows, total = linkview.pairs(
+        status=_names(status) if status else None, method=_names(method) if method else None,
+        settles=_names(settles) if settles else None, q=q, category=category,
+        open_only=not include_closed, sort=sort, limit=limit, offset=offset)
+    if format == "json":
+        return json_response({"total": total, "links": rows})
+    return table([_flat(l) for l in rows], LINK_COLUMNS, format, key="links")
+
+
+@router.get("/markets/{ticker}/linked", tags=["links"],
+            summary="The same market on the other venue")
+def market_linked(ticker: str = TICKER):
+    return json_response({"ticker": ticker, "linked": linkview.linked(ticker)})
 
 
 @router.get("/markets/{ticker}/similar", tags=["markets"],
