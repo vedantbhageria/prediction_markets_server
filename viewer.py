@@ -357,7 +357,7 @@ POLY = {"poly_events", "poly_markets", "poly_candles"}
 # The bar at the top of every page: where you are, and everywhere else.
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
-             ("charts", "Charts", "/visualise"), ("scanner", "Scanner", "/scan"),
+             ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("scanner", "Scanner", "/scan"),
              ("coverage", "Coverage", "/stats"),
              ("status", "Status", "/status"), ("manage", "Manage", "/manage"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
@@ -5156,6 +5156,353 @@ var BOOT = {{ boot|tojson }};
 })();
 </script>
 """
+
+
+LIVE_PAGE = """
+<!doctype html>
+{{ THEME|safe }}
+<title>Live</title>
+<style>
+ :root { --ln-a: var(--accent); --ln-b: #c4621a; }
+ @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; } }
+ :root[data-theme="dark"] { --ln-b: #f0a35e; }
+ .lv-find { position: relative; display: inline-block; }
+ .lv-find input { width: min(440px, 80vw); padding: 5px 8px; font-size: 13px; }
+ .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
+         max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--line);
+         border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.18); margin-top: 3px; }
+ .sugg a { display: block; padding: 6px 10px; text-decoration: none; color: var(--ink); font-size: 13px;
+           border-bottom: 1px solid var(--line2); }
+ .sugg a:hover { background: var(--soft); }
+ .sugg small { display: block; color: var(--faint); font-size: 11px; margin-left: 20px; }
+ .venue { display: inline-block; width: 15px; height: 15px; line-height: 15px; text-align: center;
+          border-radius: 3px; font-size: 10px; color: #fff; margin-right: 5px; }
+ .v-k { background: var(--accent); } .v-p { background: #99542a; }
+ .sw { display: inline-block; width: 16px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+ .lv-head { margin: 14px 0 4px; font-size: 15px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+ .lv-head small { color: var(--faint); }
+ .lv-head .rm { font-size: 12px; }
+ .lv-stats { display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: 13px; color: var(--muted); margin: 6px 0 8px; }
+ .lv-stats div { display: flex; flex-wrap: wrap; gap: 4px 18px; flex: 1 1 100%; }
+ .lv-stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
+ .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; margin-bottom: 8px; }
+ .tools label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+ .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+ .seg button { border: 0; background: var(--bg); color: var(--muted); padding: 4px 10px; font-size: 13px; cursor: pointer; }
+ .seg button.on { background: var(--accent-soft); color: var(--ink); }
+ .lv-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
+ .wrap { position: relative; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+ canvas { display: block; width: 100%; height: 440px; }
+ #tip { position: absolute; pointer-events: none; display: none; background: var(--bg);
+        border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; font-size: 12px;
+        box-shadow: 0 1px 4px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
+ #tip span { color: var(--muted); }
+ .tape { border: 1px solid var(--line); border-radius: 6px; max-height: 452px; overflow-y: auto; font-size: 12px; }
+ .tape table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+ .tape th { position: sticky; top: 0; background: var(--soft); text-align: right; padding: 4px 8px; font-weight: 500; }
+ .tape td { text-align: right; padding: 2px 8px; border-top: 1px solid var(--line2); }
+ .tape th:first-child, .tape td:first-child { text-align: left; }
+ .tape .buy { color: var(--ok); } .tape .sell { color: var(--bad); }
+ .tape tr.new td { background: var(--accent-soft); }
+ .bar { font-size: 12px; color: var(--muted); margin-top: 8px; }
+ .err { color: var(--bad); }
+ .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: middle; }
+ .live-dot.on { background: var(--ok); }
+ @media (max-width: 900px) { .lv-grid { grid-template-columns: 1fr; } .tape { max-height: 300px; } canvas { height: 340px; } }
+</style>
+
+{{ topbar('live') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Live</h1><span class="sub">trades as they happen; kept two hours in memory, never stored</span></div>
+<p class="help">Pick a market: its trades stream in every 2 seconds, drawn as 1- or 5-second bars, with each trade
+  on the right. <b>Compare with</b> a second market draws both as lines on one time axis; tick <b>1 &minus; p</b> to
+  turn a line round (a Polymarket match is often priced as the other player). Kalshi's trades are read from its trade
+  list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
+  A market is followed while this page is open and for two minutes after; its trades are kept for two hours and then
+  dropped. Prices are the YES side (Polymarket: the market's first outcome).</p>
+
+<span class="lv-find">
+  <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
+  <span class="sugg" id="sugg"></span>
+</span>
+
+{% if ms %}
+{% for m in ms %}
+<div class="lv-head">{% if ms|length > 1 %}<span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>{% endif %}<span
+  class="venue {{ 'v-p' if m.venue == 'poly' else 'v-k' }}">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{{ m.title }}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}
+  <small>{{ m.id }}</small>
+  <a href="/table/{{ 'poly' if m.venue == 'poly' else 'kalshi' }}_candles?ticker={{ m.id|urlencode }}">market page</a>
+  {% if ms|length > 1 %}<a class="rm" href="/live?ticker={{ ms[1 - loop.index0].id|urlencode }}">remove</a>{% endif %}</div>
+{% endfor %}
+<div class="lv-stats" id="stats"></div>
+<div class="tools">
+  <span>Bars <span class="seg" id="step"><button data-v="1">1 s</button><button data-v="5" class="on">5 s</button></span></span>
+  <span>Last <span class="seg" id="win"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">60 min</button></span></span>
+  {% if ms|length > 1 %}
+    {% for m in ms %}<label><input type="checkbox" class="inv" data-i="{{ loop.index0 }}"
+      aria-label="Turn {{ m.title }} round: 1 minus the price"><span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>1 &minus; p</label>{% endfor %}
+  {% else %}
+  <span class="lv-find">Compare with <input id="find2" placeholder="a second market" autocomplete="off"
+    aria-label="Compare with a second market" style="width:min(300px,60vw)"><span class="sugg" id="sugg2"></span></span>
+  {% endif %}
+</div>
+<div class="lv-grid">
+  <div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div>
+  <div class="tape"><table><thead><tr><th>time</th><th>side</th><th>price</th><th>size</th></tr></thead><tbody id="tape"></tbody></table></div>
+</div>
+<div class="bar" id="note"></div>
+{% else %}
+<p class="help" style="margin-top:14px">No market picked yet.</p>
+{% endif %}
+</main>
+
+<script>
+(function () {
+  function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) {
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
+  var MS = {{ ms|tojson }};
+
+  // ---- finding a market: any market, candles or not ----
+  function finder(box, list, href) {
+    if (!box) return;
+    var timer = null, ctrl = null;
+    function ask() {
+      var q = box.value.trim();
+      if (q.length < 2) { list.style.display = 'none'; return; }
+      if (ctrl) ctrl.abort();
+      ctrl = new AbortController();
+      fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal}).then(function (r) { return r.json(); })
+        .then(function (rows) {
+          list.innerHTML = !rows.length ? '<span style="display:block;padding:8px 10px;color:var(--faint)">nothing matches</span>' :
+            rows.map(function (m) {
+              return '<a href="' + href(m.id) + '"><span class="venue ' + (m.venue === 'poly' ? 'v-p">P' : 'v-k">K') +
+                '</span>' + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) + '</small></a>'; }).join('');
+          list.style.display = 'block';
+        }).catch(function () {});
+    }
+    box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
+    box.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { var a = list.querySelector('a'); if (a) location.href = a.href; }
+      if (e.key === 'Escape') list.style.display = 'none';
+    });
+    document.addEventListener('click', function (e) { if (!box.parentNode.contains(e.target)) list.style.display = 'none'; });
+  }
+  finder(document.getElementById('find'), document.getElementById('sugg'),
+         function (id) { return '/live?ticker=' + encodeURIComponent(id); });
+  if (MS) finder(document.getElementById('find2'), document.getElementById('sugg2'),
+         function (id) { return '/live?ticker=' + encodeURIComponent(MS[0].id) + '&with=' + encodeURIComponent(id); });
+  if (!MS) return;
+
+  // ---- the feeds: one per market ----
+  var COL = ['--ln-a', '--ln-b'], two = MS.length > 1;
+  MS.forEach(function (m) { m.trades = []; m.last = 0; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = ''; });
+  var step = 5, win = 900, cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  var tip = document.getElementById('tip'), geom = null, seen = false;
+  function C(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function clock(ms) { var d = new Date(ms); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
+  function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
+  function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n.toFixed(n < 10 ? 2 : 0); }
+  function price(m, p) { return m.inv ? 1 - p : p; }
+
+  function poll() {
+    Promise.all(MS.map(function (m) {
+      return fetch('/live/feed?ticker=' + encodeURIComponent(m.id) + '&since=' + m.last).then(function (r) { return r.json(); })
+        .then(function (d) {
+          m.ok = d.ok; m.msg = d.message || ''; m.error = d.error || ''; m.since = d.watching_since;
+          if (!d.ok || !d.trades.length) return [];
+          m.trades = m.trades.concat(d.trades);
+          m.last = d.trades[d.trades.length - 1].t;
+          var cut = Date.now() / 1000 - 3600;
+          if (m.trades[0].t < cut) m.trades = m.trades.filter(function (t) { return t.t >= cut; });
+          return d.trades.map(function (t) { return {m: m, t: t}; });
+        }).catch(function () { m.ok = false; m.msg = 'the viewer did not answer; trying again'; return []; });
+    })).then(function (fresh) {
+      var all = [].concat.apply([], fresh).sort(function (a, b) { return a.t.t - b.t.t; });
+      if (all.length) tape(all);
+      stats(); draw();
+      if (!seen) { seen = true; note(); }
+    });
+  }
+  function note() {
+    var kinds = MS.map(function (m) { return m.venue; });
+    document.getElementById('note').textContent =
+      (kinds.indexOf('kalshi') >= 0 ? 'Kalshi: read from its trade list every 2 seconds, starting 15 minutes back. ' : '') +
+      (kinds.indexOf('poly') >= 0 ? 'Polymarket: pushed over its live feed as trades happen, from when the market was first opened here.' : '');
+  }
+  function stats() {
+    var now = Date.now() / 1000;
+    document.getElementById('stats').innerHTML = MS.map(function (m, i) {
+      var minute = m.trades.filter(function (t) { return t.t > now - 60; }), lt = m.trades[m.trades.length - 1];
+      var vol = minute.reduce(function (a, t) { return a + t.s; }, 0);
+      var state = !m.ok ? '<span class="err">' + esc(m.msg) + '</span>' : m.error ? '<span class="err">' + esc(m.error) + '</span>' :
+        (m.since ? 'following since ' + clock(m.since * 1000) : 'connecting\\u2026');
+      return '<div>' + (two ? '<span><span class="sw" style="background:var(' + COL[i] + ')"></span></span>' : '') +
+        '<span><span class="live-dot' + (m.ok && !m.error && m.since ? ' on' : '') + '"></span>' + state + '</span>' +
+        '<span>last <b>' + (lt ? P(price(m, lt.p)) : '&ndash;') + '</b>' + (lt ? ' at ' + clock(lt.t * 1000) : '') + '</span>' +
+        '<span>last minute <b>' + minute.length + '</b> trades, <b>' + fmt(vol) + '</b> ' + (m.venue === 'poly' ? 'shares' : 'contracts') + '</span>' +
+        '<span>held here <b>' + m.trades.length.toLocaleString() + '</b></span></div>';
+    }).join('');
+  }
+  function tape(fresh) {
+    var body = document.getElementById('tape');
+    body.querySelectorAll('tr.new').forEach(function (r) { r.className = ''; });
+    body.insertAdjacentHTML('afterbegin', fresh.slice(-80).reverse().map(function (x) {
+      var t = x.t, side = (t.side || '').toLowerCase(), cls = side === 'buy' || side === 'yes' ? 'buy' : side === 'sell' || side === 'no' ? 'sell' : '';
+      var i = MS.indexOf(x.m);
+      return '<tr class="new"><td>' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + clock(t.t * 1000) +
+        '</td><td class="' + cls + '">' + esc(side) + '</td><td>' + P(price(x.m, t.p)) + '</td><td>' + fmt(t.s) + '</td></tr>'; }).join(''));
+    while (body.rows.length > 300) body.deleteRow(body.rows.length - 1);
+  }
+
+  // ---- bars of `step` seconds over the last `win` seconds ----
+  function barsOf(m, from) {
+    var by = {};
+    m.trades.forEach(function (t) {
+      if (t.t < from) return;
+      var k = Math.floor(t.t / step) * step, p = price(m, t.p), b = by[k];
+      if (!b) by[k] = [k, p, p, p, p, t.s, 1];
+      else { b[2] = Math.max(b[2], p); b[3] = Math.min(b[3], p); b[4] = p; b[5] += t.s; b[6] += 1; }
+    });
+    return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return a[0] - b[0]; });
+  }
+  var cur = null;
+  function draw(cross) {
+    var now = Date.now() / 1000, from = Math.floor((now - win) / step) * step, to = Math.ceil(now / step) * step;
+    var sets = MS.map(function (m) { return barsOf(m, from); }), lo = 1, hi = 0;
+    sets.forEach(function (bs) { bs.forEach(function (b) { lo = Math.min(lo, b[3]); hi = Math.max(hi, b[2]); }); });
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var volH = two ? 0 : 50;
+    geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? 0 : 60), volTop: h - 26 - 54, from: from, to: to};
+    cur = {sets: sets};
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
+    if (hi < lo) { ctx.textAlign = 'center'; ctx.fillText('waiting for trades\\u2026', w / 2, h / 2); return; }
+    var pd = Math.max((hi - lo) * 0.1, 0.005); lo = Math.max(0, lo - pd); hi = Math.min(1, hi + pd);
+    function X(sec) { return geom.left + (sec - from) / (to - from) * geom.plotW; }
+    function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.priceH; }
+    for (var g = 0; g <= 4; g++) {
+      var v = lo + (hi - lo) * g / 4, py = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
+      ctx.fillText(P(v), geom.left - 6, py + 3);
+    }
+    if (!two) {                                     // one market: candles and volume
+      var bars = sets[0], bw = Math.max(1, geom.plotW * step / (to - from) * 0.7);
+      var vmax = Math.max.apply(null, bars.map(function (b) { return b[5]; }));
+      bars.forEach(function (b) {
+        var cx = X(b[0] + step / 2), up = b[4] > b[1], flat = b[4] === b[1];
+        ctx.strokeStyle = ctx.fillStyle = flat ? C('--faint') : (up ? '#1a9c5b' : '#cc3d3d');
+        ctx.beginPath(); ctx.moveTo(Math.round(cx) + 0.5, Y(b[2])); ctx.lineTo(Math.round(cx) + 0.5, Y(b[3])); ctx.stroke();
+        var top = Y(Math.max(b[1], b[4])), bot = Y(Math.min(b[1], b[4]));
+        ctx.fillRect(cx - bw / 2, top, bw, Math.max(1, bot - top));
+        ctx.fillStyle = C('--accent-line');
+        var vh = b[5] / vmax * volH; ctx.fillRect(cx - bw / 2, geom.volTop + volH - vh, bw, vh);
+      });
+    } else {                                        // two markets: each bar's close, held until the next
+      sets.forEach(function (bs, i) {
+        if (!bs.length) return;
+        ctx.strokeStyle = C(COL[i]); ctx.lineWidth = 1.5; ctx.beginPath();
+        bs.forEach(function (b, j) {
+          if (j === 0) ctx.moveTo(X(b[0]), Y(b[4]));
+          else { ctx.lineTo(X(b[0]), Y(bs[j - 1][4])); ctx.lineTo(X(b[0]), Y(b[4])); }
+        });
+        ctx.lineTo(X(bs[bs.length - 1][0] + step), Y(bs[bs.length - 1][4]));
+        ctx.stroke(); ctx.lineWidth = 1;
+      });
+    }
+    ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
+    for (var k = 0; k <= 5; k++) { var s = from + (to - from) * k / 5; ctx.fillText(clock(s * 1000), X(s), h - 8); }
+    if (cross != null) {
+      ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
+      ctx.moveTo(Math.round(X(cross)) + 0.5, geom.top); ctx.lineTo(Math.round(X(cross)) + 0.5, geom.top + geom.priceH);
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+  function lastAt(bs, sec) { var b = null; for (var i = 0; i < bs.length && bs[i][0] <= sec; i++) b = bs[i]; return b; }
+  cv.addEventListener('mousemove', function (e) {
+    if (!geom || !cur) return;
+    var r = cv.getBoundingClientRect(), sec = geom.from + (e.clientX - r.left - geom.left) / geom.plotW * (geom.to - geom.from);
+    if (sec < geom.from || sec > geom.to) { tip.style.display = 'none'; draw(); return; }
+    var k = Math.floor(sec / step) * step;
+    if (!two) {
+      var b = null; cur.sets[0].forEach(function (x) { if (x[0] === k) b = x; });
+      if (!b) { tip.style.display = 'none'; draw(); return; }
+      draw(b[0] + step / 2);
+      tip.innerHTML = '<b>' + clock(b[0] * 1000) + '</b> (' + step + ' s)<br>O <span>' + P(b[1]) + '</span> H <span>' + P(b[2]) +
+        '</span><br>L <span>' + P(b[3]) + '</span> C <span>' + P(b[4]) + '</span><br>' + b[6] + ' trades, <span>' + fmt(b[5]) + '</span>';
+    } else {
+      draw(sec);
+      tip.innerHTML = '<b>' + clock(k * 1000) + '</b>' + MS.map(function (m, i) {
+        var b = lastAt(cur.sets[i], k);
+        return '<br><span class="sw" style="background:var(' + COL[i] + ')"></span>' + esc(m.title.slice(0, 34)) +
+          (m.inv ? ' (1 &minus; p)' : '') + ' <span>' + (b ? P(b[4]) : '&ndash;') + '</span>'; }).join('');
+    }
+    tip.style.display = 'block';
+    var tx = e.clientX - r.left + 14; if (tx + tip.offsetWidth > geom.w) tx = e.clientX - r.left - tip.offsetWidth - 14;
+    tip.style.left = tx + 'px'; tip.style.top = Math.max(0, e.clientY - r.top - 10) + 'px';
+  });
+  cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
+  function seg(id, set) {
+    document.getElementById(id).addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      this.querySelectorAll('button').forEach(function (x) { x.classList.toggle('on', x === b); });
+      set(+b.getAttribute('data-v')); draw();
+    });
+  }
+  seg('step', function (v) { step = v; });
+  seg('win', function (v) { win = v; });
+  document.querySelectorAll('.inv').forEach(function (box) {
+    box.addEventListener('change', function () { MS[+box.getAttribute('data-i')].inv = box.checked; stats(); draw(); });
+  });
+  window.addEventListener('resize', function () { draw(); });
+  window.addEventListener('themechange', function () { draw(); });
+  poll();
+  setInterval(function () { if (!document.hidden) poll(); }, 2000);
+  setInterval(function () { if (!document.hidden) draw(); }, 1000);     // the axis moves on between trades
+})();
+</script>
+"""
+
+
+@app.route("/live")
+def live_page():
+    """Trades as they happen for one market, or two drawn together (?with=),
+    from livetrades (nothing stored)."""
+    import livetrades
+    ms = []
+    for ident in [(request.args.get("ticker") or "").strip(), (request.args.get("with") or "").strip()]:
+        if not ident or any(m["id"] == ident for m in ms):
+            continue
+        found = db.query("""
+            SELECT m.ticker AS id, 'kalshi' AS venue, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub
+            FROM kalshi_markets m WHERE m.ticker = %s
+            UNION ALL
+            SELECT condition_id, 'poly', question, '' FROM poly_markets WHERE condition_id = %s""", (ident, ident))
+        if found:
+            m = dict(found[0])
+            if m["sub"].lower() in ("yes", "no") or m["sub"].lower() in (m["title"] or "").lower():
+                m["sub"] = ""
+            ms.append(m)
+    return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST)
+
+
+@app.route("/live/feed")
+def live_feed():
+    """Trades newer than ?since= (unix seconds) for ?ticker=; asking keeps the market followed."""
+    import livetrades
+    ident = (request.args.get("ticker") or "").strip()
+    venue = "poly" if ident.startswith("0x") else "kalshi"
+    try:
+        since = max(float(request.args.get("since") or 0), time.time() - 3600)
+    except ValueError:
+        since = time.time() - 3600
+    ok, message = livetrades.watch(venue, ident)
+    if not ok:
+        return jsonify({"ok": False, "message": message, "trades": []})
+    st = livetrades.status(venue, ident)
+    return jsonify({"ok": True, "trades": livetrades.trades_since(venue, ident, since)[-5000:],
+                    "watching_since": st["watching_since"], "error": st["error"]})
 
 
 # Bucket widths offered on the chart. "auto" picks one so the whole life of the

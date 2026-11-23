@@ -6,6 +6,8 @@ psycopg2-binary==2.9.13
 pyarrow==26.0.0
 requests[socks]==2.34.2
 redis==8.1.0
+# livetrades.py: Polymarket's live feed through WARP's SOCKS proxy (websockets comes with uvicorn[standard])
+python-socks[asyncio]==3.2.2
 
 # match.py: the text model behind similar markets
 fastembed==0.9.1

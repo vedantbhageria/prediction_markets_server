@@ -187,6 +187,14 @@ is taken over by another process.
   used (Polymarket's per-market rate; Kalshi's 0.07 x p x (1 - p) times the
   series' `fee_multiplier`)
 - pages are sent gzipped when the browser accepts it (8-12x smaller)
+- **`/live`**: one market's trades as they happen, as 1- or 5-second bars and a
+  trade tape, or two markets as lines on one axis (`?with=`). Nothing is stored:
+  `livetrades.py` follows a market while a page asks for it, keeps its trades two
+  hours in Redis (`pm:live:*`) and drops them. Kalshi's come from its trade list
+  every 2 s (at most 3 markets, from the shared budget); Polymarket's from its
+  market WebSocket, which the networks here cut, so it goes through Cloudflare
+  WARP's local proxy (`POLY_WS_PROXY`, `warp-cli` in proxy mode on port 40000,
+  MASQUE tunnel). Polymarket's REST trade list runs ~7 minutes behind.
 - **`/status`**: one page for everything happening now -- live ingestion,
   backfill progress, the Kalshi budget, discovery, the database and the API. Its history is one JSON line
   a minute in `data/state/monitor/`, kept 30 days.
