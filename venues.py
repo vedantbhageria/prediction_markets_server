@@ -210,6 +210,7 @@ UNREACHABLE = (requests.ConnectionError,)
 # Requests that reached the link but kept failing once it was back up give up
 # after this many tries, so one bad request cannot wait forever.
 MAX_UNREACHABLE = 5
+QUICK_RETRIES = 3           # immediate retries of a dropped connection, 0.5 s, 1 s, 1.5 s apart
 
 
 def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None):
@@ -223,7 +224,7 @@ def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None)
     status = None
     venue = "kalshi" if url.startswith(KALSHI) else "poly" if url.startswith(POLY_HOSTS) else None
     net = link(url)
-    attempt = unreachable = 0
+    attempt = unreachable = blips = 0
     via, tried = None, set()
     while True:
         if not net.wait(stop):
@@ -254,6 +255,14 @@ def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None)
             if via is not None:
                 continue
             tried.clear()
+            # This network drops single connections now and then: try again
+            # at once a few times before calling the host down (which makes
+            # every request to it wait for the next 30 s check).
+            if blips < QUICK_RETRIES:
+                blips += 1
+                time.sleep(0.5 * blips)
+                continue
+            blips = 0
             unreachable += 1
             if unreachable >= MAX_UNREACHABLE:
                 raise

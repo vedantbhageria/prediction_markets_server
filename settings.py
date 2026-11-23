@@ -49,6 +49,9 @@ MARKET_RETENTION_DAYS = _num("MARKET_RETENTION_DAYS", 60)
 ALWAYS_COLLECT = os.environ.get("ALWAYS_COLLECT", "").strip().lower() in ("1", "true", "yes")
 COLLECTORS = ("activity", "live", "trades", "backfill")
 MARKET_SYNC_MINUTES = _num("MARKET_SYNC_MINUTES", 15, float)
+# With candles on demand, each venue's open list is read again this many
+# seconds after the last read started (or at once, if a read takes longer).
+OPEN_SYNC_SECONDS = _num("OPEN_SYNC_SECONDS", 60, float)
 MARKET_CATEGORIES = _list("MARKET_CATEGORIES")       # Kalshi only; empty = all
 
 # --- request budget ---------------------------------------------------------

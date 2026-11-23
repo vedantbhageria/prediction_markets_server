@@ -24,7 +24,7 @@ import settings
 from api import bars as bar_maker
 from api import candles as candle_reader
 from api import similar as similar_markets
-from api import config, jobs
+from api import config, jobs, ondemand
 from api.common import (ApiError, clean, iso, json_response, make_token, not_found,
                         parse_time, read, read_token, require_full, require_key,
                         split_list, table)
@@ -608,6 +608,12 @@ CANDLE_LIMIT = Query(config.MAX_ROWS, ge=1, le=config.MAX_ROWS)
 
 def _candles(tickers, interval, start, end, fill, limit, page_token):
     a, b = parse_time(start, "start"), parse_time(end, "end")
+    if not page_token:
+        # Candles on demand: download what the window is missing first.
+        try:
+            ondemand.ensure(tickers, a, b)
+        except Exception as exc:
+            log.warning("on-demand download failed: %s: %s", type(exc).__name__, exc)
     with read() as cur:
         return candle_reader.read(cur, tickers, candle_reader.INTERVALS[interval], a, b, fill,
                                   limit, read_token(page_token))

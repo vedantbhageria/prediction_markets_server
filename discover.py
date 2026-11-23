@@ -154,8 +154,10 @@ def _open_job(venue, state):
         log.info("%s: resuming the open sync of scan %s from %s", venue, job.get("scan"),
                  "the last saved page" if job.get("cursor") else "the start")
     else:
+        # A scan (every market's volume, for activity.py) only while candles
+        # are collected all the time: otherwise nothing reads it.
         job = {"started": time.time(),
-               "scan": _scan_started() if venue == "kalshi" else None}
+               "scan": _scan_started() if venue == "kalshi" and settings.ALWAYS_COLLECT else None}
     v["open_sync"] = job
     save_state(state)
     return job
@@ -197,8 +199,8 @@ def run_pass(stop, state, prune=True):
             log.warning("prune failed: %s: %s", type(exc).__name__, exc)
 
 
-def _venue_pass(venue, stop, state, scans):
-    """One venue's part of a pass: the open sync, then the closed import."""
+def _venue_pass(venue, stop, state, scans, closed=True):
+    """One venue's part of a pass: the open sync, then (if `closed`) the closed import."""
     if stop.is_set():
         return
     scan = None
@@ -223,7 +225,7 @@ def _venue_pass(venue, stop, state, scans):
     except Exception as exc:
         # The job stays saved: the next pass carries on from its last page.
         log.warning("%s: open sync failed: %s: %s", venue, type(exc).__name__, exc)
-    if stop.is_set():
+    if stop.is_set() or not (closed or state[venue].get("closed_import")):
         return
     try:
         _closed_import(venue, state, stop, scan)
@@ -231,9 +233,73 @@ def _venue_pass(venue, stop, state, scans):
         log.warning("%s: closed import failed: %s: %s", venue, type(exc).__name__, exc)
 
 
+def _interval(venue):
+    """Seconds from the start of one of this venue's passes to the next."""
+    if settings.ALWAYS_COLLECT:
+        return settings.MARKET_SYNC_MINUTES * 60
+    return settings.OPEN_SYNC_SECONDS
+
+
+PRUNE_EVERY = 3600
+
+
+def _venue_loop(venue, stop, state):
+    """Candles on demand: each venue's catalogue on its own clock, pass after
+    pass, so the open list is as fresh as the venue's paging allows and a
+    slow Polymarket pass never holds Kalshi back."""
+    interval = _interval(venue)
+    last = state.get(venue, {}).get("open_synced_at", 0)
+    due = time.time() if time.time() - last >= interval or state.get(venue, {}).get("open_sync")         else last + interval
+    while not stop.wait(max(0.0, due - time.time())):
+        started = time.time()
+        scans = {}
+        # Markets that closed are taken in every MARKET_SYNC_MINUTES (each
+        # import re-reads the hour before the last one).
+        closed = time.time() - state.get(venue, {}).get("closed_synced_at", 0) >= settings.MARKET_SYNC_MINUTES * 60
+        _venue_pass(venue, stop, state, scans, closed)
+        if scans.get("kalshi") is not None and "open_sync" not in state.get("kalshi", {}):
+            _scan_finished(scans["kalshi"])
+        log.info("%s: pass finished in %.0fs", venue, time.time() - started)
+        due = max(started + interval, time.time() + 5)
+
+
 def run(stop, prune=True, after_pass=None):
     """Pass after pass until `stop` is set. `after_pass` runs after each one."""
     state = load_state()
+    if not settings.ALWAYS_COLLECT:
+        threads = [threading.Thread(target=_venue_loop, args=(v, stop, state), daemon=True,
+                                    name=f"discover-{v}") for v in settings.VENUES]
+        for t in threads:
+            t.start()
+        pruned = 0.0
+        while not stop.wait(30):
+            now = time.time()
+            if "kalshi" in settings.VENUES and now - state.get("series_synced_at", 0) > 86400:
+                try:
+                    n = catalogue.sync_series()
+                    state["series_synced_at"] = now
+                    save_state(state)
+                    log.info("kalshi: series list synced, %s series", f"{n:,}")
+                except Exception as exc:
+                    log.warning("kalshi: series sync failed: %s: %s", type(exc).__name__, exc)
+            if prune and settings.MARKET_RETENTION_DAYS > 0 and now - pruned > PRUNE_EVERY:
+                pruned = now
+                try:
+                    dropped = store.prune(settings.MARKET_RETENTION_DAYS, stop)
+                    log.info("pruned %s", ", ".join(f"{n:,} {k}" for k, n in dropped.items())
+                             if dropped else "nothing")
+                except Exception as exc:
+                    log.warning("prune failed: %s: %s", type(exc).__name__, exc)
+            if after_pass:
+                try:
+                    after_pass()
+                except Exception as exc:
+                    log.warning("after-pass step failed: %s: %s", type(exc).__name__, exc)
+        for t in threads:
+            t.join(timeout=60)
+        log.info("stopped")
+        return
+
     interval = settings.MARKET_SYNC_MINUTES * 60
     pending = any(state.get(v, {}).get("closed_import") or state.get(v, {}).get("open_sync")
                   for v in settings.VENUES)
