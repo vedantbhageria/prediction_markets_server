@@ -104,7 +104,9 @@ gap (discovery saw their volume rise) are read one by one.
 **aggregate.py** turns stored trades into one-minute candles in `poly_candles`:
 the price of the market's first outcome (a trade in the other at p counts as
 1 - p), volume in shares, notional in USDC. `--rebuild --from ...` makes any
-stretch again.
+stretch again. In the same statement it keeps `poly_last_price`, each market's
+newest candle, so pages that show a market's price never search the candles
+for it; it fills the table itself (about 30 s) when it starts and finds it empty.
 
 **backfill.py --venue poly** reads each market's trade list once, back to its
 start: one request for all but the busiest, which are stored
@@ -149,6 +151,8 @@ pm = Client("https://theonealpha.tail947e08.ts.net:8443", key="pm_...")
 pm.markets(q="bitcoin", status="open")           # DataFrame
 pm.candles("KXBTCD-...", "5m", start="2026-10-25")  # indexed by ts, forward-filled
 pm.closes(["A", "B"], "1h")                      # one close column per market
+pm.bars("KXATPMATCH-...", 5, start="2026-11-06T19:00Z", end="2026-11-06T22:00Z")
+                                                 # 5-second bars, made from trades now
 pm.wait(pm.backfill("KXBTCD-..."))               # download it again, now
 ```
 
@@ -159,6 +163,14 @@ Both venues through the same calls: a Polymarket market is its condition id
 (`0x...`) wherever a ticker goes, and lists of markets take `venue=poly` or
 `venue=all`. Polymarket's trades themselves are at
 `/v1/markets/{condition_id}/trades` (`pm.trades(...)`).
+
+Bars shorter than a minute -- 1, 5, 10, 15 or 30 seconds -- come from
+`/v1/markets/{ticker}/bars` (`pm.bars(...)`), made from the market's trades for
+the request and never stored: a Kalshi market's trades are downloaded from
+Kalshi (one request per 1,000, from the shared budget at the API's priority),
+a Polymarket market's read from `poly_trades`. Up to 24 hours and 20,000 bars a
+request. `examples/venue_compare.ipynb` uses them to chart one match on both
+venues.
 Pushed backfills run inside the API, batched so queued jobs share requests,
 and survive restarts: a running job with no heartbeat for `API_JOB_LEASE_SECONDS`
 is taken over by another process.
@@ -171,6 +183,10 @@ is taken over by another process.
 - tables, filters, candle charts, manage, stats -- as before
 - on a market's page: **related wording** (title similarity, with a slider) and
   **nearby markets** (same expiry, same odds, or both)
+- **`/scan`**: the scanner's findings, each with its working and the fee rule
+  used (Polymarket's per-market rate; Kalshi's 0.07 x p x (1 - p) times the
+  series' `fee_multiplier`)
+- pages are sent gzipped when the browser accepts it (8-12x smaller)
 - **`/status`**: one page for everything happening now -- live ingestion,
   backfill progress, the Kalshi budget, discovery, the database and the API. Its history is one JSON line
   a minute in `data/state/monitor/`, kept 30 days.
