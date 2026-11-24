@@ -21,7 +21,9 @@ and, for both venues together:
                deleted, with any event left empty, once an hour
 
 When each venue's open list was last read in full goes to Redis
-(catalogue:read_at), for the status page and the API's `latest`.
+(catalogue:read_at), for the status page and the API's `latest`; and every
+5 minutes its markets' volumes, so the Live page can rank them by what they
+traded in the last hour (busy.py).
 
 Progress is saved to data/state/discovery.json as it goes, so a restart picks
 up where the last run stopped:
@@ -43,6 +45,7 @@ import signal
 import threading
 import time
 
+import busy
 import catalogue
 import paths
 import ratelimit
@@ -173,6 +176,10 @@ def venue_pass(venue, stop, state, closed=True):
         _publish(state)
         log.info("%s: open markets synced, %s rows written, %.0fs",
                  venue, f"{n:,}", time.time() - started)
+        try:
+            busy.snapshot(venue)            # for "traded in the last hour"
+        except Exception as exc:
+            log.warning("%s: volume snapshot failed: %s: %s", venue, type(exc).__name__, exc)
     except Exception as exc:
         # The job stays saved: the next pass carries on from its last page.
         log.warning("%s: open sync failed: %s: %s", venue, type(exc).__name__, exc)

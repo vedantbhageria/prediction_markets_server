@@ -4748,11 +4748,13 @@ LIVE_PAGE = """
 </span>
 
 <details class="fold lv-busy" id="busy"{% if not ms %} open{% endif %}><summary>Busiest markets now
-  <small class="help">open markets with the most trading in the last day, each venue; &ldquo;both&rdquo; opens a market with its pair on the other venue</small></summary><div class="in">
+  <small class="help">open markets with the most trading lately, each venue, worked out from the catalogue's volumes;
+  &ldquo;both&rdquo; opens a market with its pair on the other venue</small></summary><div class="in">
 <div class="busy-grid">
-{% for venue, rows in busy %}
+{% for venue, rows, span in busy %}
   <table class="busy">
-    <tr><th class="l">{{ 'Kalshi' if venue == 'kalshi' else 'Polymarket' }}</th><th>last day</th><th>closes</th><th></th></tr>
+    <tr><th class="l">{{ 'Kalshi' if venue == 'kalshi' else 'Polymarket' }}</th>
+        <th title="{{ 'contracts' if venue == 'kalshi' else 'USDC' }}">{{ ('last ' ~ (span // 60) ~ ' min') if span else 'last day' }}</th><th>closes</th><th></th></tr>
     {% for r in rows %}
     <tr><td class="l"><a href="/live?ticker={{ r.id|urlencode }}" title="{{ r.id }}">{{ r.title[:70] }}{% if r.sub %} &mdash; {{ r.sub[:30] }}{% endif %}</a></td>
         <td>{{ '{:,.0f}'.format(r.v24 or 0) }}{{ ' $' if venue == 'poly' else '' }}</td>
@@ -5136,28 +5138,40 @@ def live_page():
     partner = linkview.linked(ms[0]["id"])[:1] if len(ms) == 1 else []
     return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST,
                                   inv=request.args.get("inv") == "1", partner=partner,
-                                  busy=_cached(("busy",), 120, _busy, stale=True))
+                                  busy=_cached(("busy",), 60, _busy, stale=True))
 
 
 BUSY_ROWS = 15
 
 
 def _busy():
-    """The open markets with the most trading in the last day on each venue
-    (the catalogue's 24-hour volume), each with its pair on the other venue if
+    """The open markets that traded most in the last hour on each venue
+    (busy.py: the catalogue's volumes an hour apart) -- or, until an hour of
+    them is kept, in the last day -- each with its pair on the other venue if
     it has one: what is worth watching live."""
+    import busy
     out = []
     for venue, sql in (("kalshi", f"""
             SELECT m.ticker AS id, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub,
                    (m.raw->>'volume_24h_fp')::numeric AS v24, m.close_time AS closes_at
-            FROM kalshi_markets m WHERE m.close_time > now()
+            FROM kalshi_markets m WHERE m.close_time > now() {{ids}}
             ORDER BY (m.raw->>'volume_24h_fp')::numeric DESC NULLS LAST LIMIT {BUSY_ROWS}"""),
                        ("poly", f"""
             SELECT m.condition_id AS id, m.question AS title, '' AS sub,
                    (m.raw->>'volume24hr')::numeric AS v24, m.end_date AS closes_at
-            FROM poly_markets m WHERE m.closed IS NOT TRUE
+            FROM poly_markets m WHERE m.closed IS NOT TRUE {{ids}}
             ORDER BY (m.raw->>'volume24hr')::numeric DESC NULLS LAST LIMIT {BUSY_ROWS}""")):
-        rows = [dict(r) for r in db.query(sql)]
+        try:
+            moved, span = busy.top(venue, BUSY_ROWS)
+        except Exception:
+            moved, span = [], None
+        key = "m.ticker" if venue == "kalshi" else "m.condition_id"
+        if moved:
+            got = {r["id"]: dict(r) for r in db.query(sql.replace("{ids}", f"AND {key} = ANY(%s)"),
+                                                     ([k for k, _ in moved],))}
+            rows = [dict(got[k], v24=v) for k, v in moved if k in got]
+        else:
+            rows, span = [dict(r) for r in db.query(sql.replace("{ids}", ""))], None
         key = "kalshi_ticker" if venue == "kalshi" else "condition_id"
         pairs = {}
         if rows:
@@ -5172,7 +5186,7 @@ def _busy():
             r["title"] = r["title"] or r["id"]
             r["closes"] = _when(r["closes_at"]) if r["closes_at"] else ""
             r["pair"] = pairs.get(r["id"])
-        out.append((venue, rows))
+        out.append((venue, rows, span))
     return out
 
 
