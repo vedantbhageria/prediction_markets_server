@@ -6,25 +6,18 @@
     python check.py --show     # print the newest check
 
 Once a day, at the quietest hour on both venues (09:00 UTC by default), every
-check below runs over the day before (UTC) and each gives ok, warn or fail:
+check below runs and each gives ok, warn or fail:
 
-    freshness      Kalshi live, the Polymarket feed and the aggregator are current
+    catalogue      each venue's open markets were read in full lately
     programs       every program is running
-    kalshi_sample  a sample of yesterday's Kalshi markets downloaded again: every
-                   traded minute stored, each with Kalshi's own numbers
-    poly_sample    a sample of yesterday's Polymarket markets read again: every
-                   trade stored, under the same id
-    poly_candles   a sample of Polymarket candles made again from the stored
-                   trades: the same open, high, low, close, volume, notional, count
-    sanity         impossible values: prices outside 0-1, high below low, empty
-                   volume, candles in the future or after a market closed
+    ondemand       candles of the busiest open market on each venue download
+                   now, with prices between 0 and 1
     venue_api      what the venues answered in the logs since the last run: HTTP
-                   4xx (410 = an endpoint retired), deprecation notices, trades
-                   missing fields the code needs
-    gaps           minutes Kalshi was unreachable or live fell behind; Polymarket
-                   feed gaps
-    progress       history still to fetch on each venue, against the last run
+                   4xx (410 = an endpoint retired), deprecation notices
     matching       open markets without a record, templates without a vector
+    pairs          the same market on both venues: how many, found in the last
+                   day, waiting for a review
+    scanner        the scanner's last round finished lately
     api            API errors and response times
     disk           free space, growth per day and days until full
 
@@ -37,15 +30,12 @@ The watchdog, every WATCH_SECONDS, pushes only what needs looking at, in a
 short title and a line or two of plain words:
 
     programs     a program not running for 10 minutes
-    kalshi_live  no new Kalshi prices for 2 hours (shorter gaps fill by themselves)
-    poly_feed    no new Polymarket trades for 2 hours
-    aggregate    over 50,000 minutes waiting for their candle, not going down
-                 for 30 minutes
+    catalogue    a venue's open markets not read in full for 2 hours
     disk         less than 10% free
     crashes      a program that crashed 3 times within an hour (systemd
                  restarts it; one crash on its own is not pushed)
-    venue_api    a venue retired an endpoint (HTTP 410), sent a deprecation
-                 notice, or left out a field the code needs
+    venue_api    a venue retired an endpoint (HTTP 410) or sent a deprecation
+                 notice
 
 Each is pushed once when it starts, reminded once a day while it lasts, and a
 quiet (silent) note is sent when it clears.
@@ -81,14 +71,12 @@ import requests
 from psycopg2.extras import Json
 
 import db
-import fetch
 import monitor
+import ondemand
 import paths
-import poly
 import ratelimit
 import settings
 import store
-import venues
 
 log = logging.getLogger("check")
 
@@ -103,27 +91,24 @@ WATCH_STATE = paths.state("watch.json")
 WATCH_SECONDS = 300
 REMIND_SECONDS = 24 * 3600      # a problem that lasts is pushed again once a day
 SAY_AGAIN = 24 * 3600           # the same one-off notice at most once a day
-LATE = 2 * 3600                 # Kalshi or Polymarket data this far behind is pushed
+LATE = 2 * 3600                 # a venue's catalogue this far behind is pushed
+READ_AT_KEY = settings.REDIS_PREFIX + "catalogue:read_at"   # written by discover.py
+NAMES = {"kalshi": "Kalshi", "poly": "Polymarket"}
 # A dead man's switch outside this server (healthchecks.io, HEALTHCHECK_URL in
-# .env): pinged every round while collection is healthy. When the pings stop --
-# the server off, its connection down, the data behind -- the service raises the
-# alarm itself, which no push from here can do when the connection is the
+# .env): pinged every round while all is well. When the pings stop -- the
+# server off, its connection down, the catalogue behind -- the service raises
+# the alarm itself, which no push from here can do when the connection is the
 # problem. Set its period to 5 minutes and its grace to an hour there, so a
 # short network block never alerts: one message when it goes down, one when it
 # comes back.
 HEALTHCHECK_URL = os.environ.get("HEALTHCHECK_URL", "").strip()
-HEALTHY_WITHIN = 30 * 60        # both venues' data at most this far behind counts as healthy
-CONFIRM = {"programs": 2, "aggregate": 6}   # rounds a problem must last first (else 1)
+HEALTHY_WITHIN = 30 * 60        # both catalogues read at most this long ago counts as healthy
+CONFIRM = {"programs": 2}       # rounds a problem must last first (else 1)
 CRASHES = 3                     # crashes of one program within an hour that are pushed
 LOCAL_TZ = ZoneInfo(os.environ.get("PGTIMEZONE", "Asia/Kolkata"))
 LOGS = os.path.expanduser("~/logs")
-PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.py",
-            "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
-            "match": "match.py", "viewer": "viewer.py", "api": "uvicorn api.main",
-            "scan": "scan.py"}
-if not settings.ALWAYS_COLLECT:                 # candles on demand: the collectors stay stopped
-    PROGRAMS = {k: v for k, v in PROGRAMS.items() if k not in settings.COLLECTORS}
-SAMPLE = 12                     # markets re-read per venue
+PROGRAMS = {"discover": "discover.py", "match": "match.py", "viewer": "viewer.py",
+            "api": "uvicorn api.main", "scan": "scan.py"}
 OK, WARN, FAIL = "ok", "warn", "fail"
 ORDER = {FAIL: 0, WARN: 1, OK: 2}
 
@@ -143,37 +128,28 @@ def _level(value, warn, fail):
 # ---------------------------------------------------------------------------
 
 def freshness():
-    """How far behind Kalshi live, the Polymarket feed and the aggregator are."""
-    out = {}
-    live = ratelimit.client().get(ratelimit.KEY + "live")
-    behind = time.time() - json.loads(live)["minute"] if live else None
-    if behind is None:
-        newest = db.query("SELECT EXTRACT(EPOCH FROM now() - max(ts)) AS s FROM kalshi_candles"
-                          " WHERE ts > now() - interval '1 day'")[0]["s"]
-        behind = float(newest) if newest is not None else 86400
-    out["kalshi_live_s"] = round(behind)
-    feed = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
-    out["poly_feed_s"] = round(float(feed[0]["s"])) if feed else None
-    # Minutes of markets discovery has not listed cannot be made yet (and go
-    # after two days if it never lists them): not waiting on the aggregator.
-    dirty = db.query("SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(minute)) AS s"
-                     " FROM poly_dirty d WHERE EXISTS (SELECT 1 FROM poly_markets m"
-                     " WHERE m.condition_id = d.condition_id)")[0]
-    out["candles_waiting"], out["oldest_waiting_s"] = dirty["n"], round(float(dirty["s"] or 0))
-    return out
+    """Seconds since each venue's open markets were last read in full by
+    discovery (None: never, as far as Redis knows)."""
+    try:
+        raw = ratelimit.client().get(READ_AT_KEY)
+        read_at = json.loads(raw) if raw else {}
+    except Exception:
+        read_at = {}
+    now = time.time()
+    return {f"{v}_s": round(now - read_at[v]) if read_at.get(v) else None for v in settings.VENUES}
 
 
-def check_freshness(ctx):
+def _age(seconds):
+    return "never" if seconds is None else f"{_span(seconds)} ago"
+
+
+def check_catalogue(ctx):
     out, worst = freshness(), OK
-    # Minutes waiting for their candle are counted, not aged: a history
-    # backfill marks old minutes, and the aggregator makes ~20,000 a minute.
-    for value, warn, fail in ((out["kalshi_live_s"], 300, 1800),
-                              (out["poly_feed_s"] if out["poly_feed_s"] is not None else 1e9, 600, 3600),
-                              (out["candles_waiting"], 50_000, 500_000)):
-        level = _level(value, warn, fail)
-        worst = min(worst, level, key=ORDER.get)
-    return worst, (f"Kalshi live {out['kalshi_live_s']} s behind, Polymarket feed"
-                   f" {out['poly_feed_s']} s, {out['candles_waiting']:,} minutes waiting for their candle"), out
+    for v in settings.VENUES:
+        s = out.get(f"{v}_s")
+        worst = min(worst, _level(s if s is not None else 1e9, 900, LATE), key=ORDER.get)
+    return worst, ", ".join(f"{NAMES.get(v, v)} read {_age(out.get(f'{v}_s'))}"
+                            for v in settings.VENUES), out
 
 
 def installed(name):
@@ -201,149 +177,41 @@ def check_programs(ctx):
             {"missing": missing})
 
 
-def check_kalshi_sample(ctx):
-    """Yesterday's traded minutes of a few covered markets, against Kalshi's."""
-    a, b = yesterday()
-    tickers = [r["ticker"] for r in db.query("""
-        SELECT c.ticker FROM kalshi_candles c JOIN kalshi_tracking t USING (ticker)
-        WHERE c.ts >= to_timestamp(%s) AND c.ts < to_timestamp(%s)
-          AND t.candles_fetched_from <= to_timestamp(%s) AND t.candles_fetched_to >= to_timestamp(%s)
-        GROUP BY c.ticker ORDER BY random() LIMIT %s""", (a, b, a, b, SAMPLE))]
-    if not tickers:
-        return WARN, "no Kalshi market covered all of yesterday to compare", {}
-    missing = extra = wrong = 0
-    bad = []
-    per = max(1, venues.KALSHI_MAX_CANDLES // 1440)
-    with ratelimit.using("warm"):
-        for i in range(0, len(tickers), per):
-            batch = tickers[i:i + per]
-            got = venues.kalshi_candles(batch, a + 60, b, attempts=4)
-            for t in batch:
-                if t not in got:
-                    raise RuntimeError(f"Kalshi did not answer for {t}")
-                theirs = {r[1]: tuple(float(x) for x in r[2:7]) for r in fetch._rows(t, got[t], a, b)}
-                ours = {r["ts"]: tuple(float(r[k]) for k in ("open", "high", "low", "close", "volume"))
-                        for r in db.query("SELECT ts, open, high, low, close, volume FROM kalshi_candles"
-                                          " WHERE ticker = %s AND ts >= to_timestamp(%s)"
-                                          " AND ts < to_timestamp(%s)", (t, a, b))}
-                m = len(set(theirs) - set(ours))
-                e = len(set(ours) - set(theirs))
-                w = sum(1 for k in set(ours) & set(theirs)
-                        if any(abs(x - y) > 1e-6 for x, y in zip(ours[k], theirs[k])))
-                missing, extra, wrong = missing + m, extra + e, wrong + w
-                if m or e or w:
-                    bad.append({"ticker": t, "missing": m, "extra": e, "wrong": w})
-    status = FAIL if (missing or extra or wrong) else OK
-    return status, (f"{len(tickers)} markets: {missing} minutes missing, {extra} extra,"
-                    f" {wrong} different"), {"tickers": tickers, "bad": bad}
-
-
-def check_poly_sample(ctx):
-    """Yesterday's trades of a few covered markets, read again from Polymarket."""
-    a, b = yesterday()
-    picks = db.query(f"""
-        SELECT x.condition_id FROM (
-            SELECT condition_id, count(*) AS n FROM poly_trades
-            WHERE ts >= to_timestamp(%s) AND ts < to_timestamp(%s) GROUP BY 1) x
-        JOIN poly_tracking t USING (condition_id)
-        WHERE x.n <= 20000 AND {poly.HISTORY_DONE}
-          AND t.trades_from <= to_timestamp(%s) AND poly_covered_to(t.trades_to) >= to_timestamp(%s)
-        ORDER BY random() LIMIT %s""", (a, b, a, b, SAMPLE))
+def check_ondemand(ctx):
+    """The busiest open market on each venue: its last two hours of candles
+    downloaded now, as a chart would, and every price between 0 and 1."""
+    now = time.time()
+    picks = db.query("""
+        (SELECT ticker AS id FROM kalshi_markets WHERE close_time > now()
+         ORDER BY (raw->>'volume_24h_fp')::numeric DESC NULLS LAST LIMIT 1)
+        UNION ALL
+        (SELECT condition_id FROM poly_markets WHERE closed IS NOT TRUE
+         ORDER BY (raw->>'volume24hr')::numeric DESC NULLS LAST LIMIT 1)""")
+    detail, worst, parts = {}, OK, []
+    for r in picks:
+        ident = r["id"]
+        venue = NAMES.get(ondemand.venue_of(ident))
+        started = time.time()
+        try:
+            got = ondemand.candles(ident, 60, now - 7200, now)
+        except Exception as exc:
+            worst = FAIL
+            parts.append(f"{venue}: {type(exc).__name__}: {_short(exc, 60)}")
+            detail[ident] = {"error": str(exc)}
+            continue
+        bad = sum(1 for _, o, h, l, c, v, _ in got.rows
+                  if not (0 <= l <= min(o, c) <= max(o, c) <= h <= 1) or v <= 0)
+        took = time.time() - started
+        detail[ident] = {"candles": len(got.rows), "impossible": bad, "seconds": round(took, 1)}
+        if bad:
+            worst = FAIL
+        elif not got.rows:
+            worst = min(worst, WARN, key=ORDER.get)
+        parts.append(f"{venue}: {len(got.rows)} candles in {took:.1f} s"
+                     + (f", {bad} impossible" if bad else ""))
     if not picks:
-        return WARN, "no Polymarket market covered all of yesterday to compare", {}
-    missing = extra = 0
-    bad = []
-    with ratelimit.using("warm"):
-        for r in picks:
-            cid = r["condition_id"]
-            listed = {x[2] for page in poly.pages(cid, a) for x in map(poly.row, page)
-                      if x is not None and a <= x[1].timestamp() < b}
-            stored = {x["trade_id"] for x in db.query(
-                "SELECT trade_id FROM poly_trades WHERE condition_id = %s AND ts >= to_timestamp(%s)"
-                " AND ts < to_timestamp(%s)", (cid, a, b))}
-            m, e = len(listed - stored), len(stored - listed)
-            missing, extra = missing + m, extra + e
-            if m or e:
-                bad.append({"market": cid, "missing": m, "extra": e, "listed": len(listed)})
-    return (FAIL if missing or extra else OK,
-            f"{len(picks)} markets: {missing} trades missing, {extra} extra", {"bad": bad})
-
-
-CANDLES_AGAIN = """
-WITH s AS (SELECT unnest(%(c)s::text[]) AS condition_id),
-x AS (
-    SELECT t.condition_id, date_trunc('minute', t.ts) AS minute, t.ts, t.trade_id, t.size,
-           t.size * t.price AS paid,
-           CASE WHEN m.yes_token_id IS NULL OR t.token_id = m.yes_token_id
-                THEN t.price ELSE 1 - t.price END AS p
-    FROM s JOIN poly_markets m USING (condition_id)
-    JOIN poly_trades t ON t.condition_id = s.condition_id
-    WHERE t.ts >= to_timestamp(%(a)s) AND t.ts < to_timestamp(%(b)s)),
-c AS (
-    SELECT condition_id, minute,
-           (array_agg(p ORDER BY ts, trade_id))[1] AS o, max(p) AS h, min(p) AS l,
-           (array_agg(p ORDER BY ts DESC, trade_id DESC))[1] AS cl,
-           sum(size) AS v, sum(paid) AS n, count(*) AS k
-    FROM x GROUP BY condition_id, minute),
-pc AS (SELECT pc.* FROM poly_candles pc JOIN s USING (condition_id)
-       WHERE pc.ts >= to_timestamp(%(a)s) AND pc.ts < to_timestamp(%(b)s))
-SELECT count(*) FILTER (WHERE pc.ts IS NULL) AS missing,
-       count(*) FILTER (WHERE c.minute IS NULL) AS extra,
-       count(*) FILTER (WHERE c.minute IS NOT NULL AND pc.ts IS NOT NULL AND (
-           abs(pc.open - c.o) > 1e-6 OR abs(pc.high - c.h) > 1e-6 OR abs(pc.low - c.l) > 1e-6
-           OR abs(pc.close - c.cl) > 1e-6 OR abs(pc.volume - c.v) > 1e-4
-           OR abs(pc.notional - c.n) > 1e-3 OR pc.trades <> c.k)) AS wrong,
-       count(*) AS minutes
-FROM c FULL JOIN pc ON pc.condition_id = c.condition_id AND pc.ts = c.minute"""
-
-
-def check_poly_candles(ctx):
-    a, b = yesterday()
-    ids = [r["condition_id"] for r in db.query(
-        "SELECT condition_id FROM (SELECT DISTINCT condition_id FROM poly_candles"
-        " WHERE ts >= to_timestamp(%s) AND ts < to_timestamp(%s)) x ORDER BY random() LIMIT 50",
-        (a, b))]
-    if not ids:
-        return WARN, "no Polymarket candles yesterday", {}
-    r = db.query(CANDLES_AGAIN, {"c": ids, "a": a, "b": b})[0]
-    bad = r["missing"] + r["extra"] + r["wrong"]
-    return (FAIL if bad else OK,
-            f"{r['minutes']:,} minutes of {len(ids)} markets: {r['missing']} missing,"
-            f" {r['extra']} extra, {r['wrong']} different", dict(r))
-
-
-SANITY = [
-    ("kalshi prices or volumes impossible", """
-        SELECT count(*) AS n FROM kalshi_candles WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)
-          AND (low > high OR open < low OR open > high OR close < low OR close > high
-               OR low < 0 OR high > 1 OR volume <= 0)""", FAIL),
-    ("poly prices or volumes impossible", """
-        SELECT count(*) AS n FROM poly_candles WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)
-          AND (low > high OR open < low OR open > high OR close < low OR close > high
-               OR low < 0 OR high > 1 OR volume <= 0 OR trades <= 0)""", FAIL),
-    ("poly trades impossible", """
-        SELECT count(*) AS n FROM poly_trades WHERE ts >= to_timestamp(%(a)s) AND ts < to_timestamp(%(b)s)
-          AND (price <= 0 OR price > 1 OR size <= 0)""", FAIL),
-    ("candles in the future", """
-        SELECT (SELECT count(*) FROM kalshi_candles WHERE ts > now() + interval '2 minutes')
-             + (SELECT count(*) FROM poly_candles WHERE ts > now() + interval '2 minutes') AS n""", FAIL),
-    ("kalshi candles after the market closed", """
-        SELECT count(*) AS n FROM kalshi_candles c JOIN kalshi_markets m USING (ticker)
-        WHERE c.ts >= to_timestamp(%(a)s) AND c.ts < to_timestamp(%(b)s)
-          AND c.ts >= m.close_time + interval '2 minutes'""", WARN),
-]
-
-
-def check_sanity(ctx):
-    a, b = yesterday()
-    found = {}
-    status = OK
-    for label, sql, level in SANITY:
-        n = db.query(sql, {"a": a, "b": b})[0]["n"]
-        if n:
-            found[label] = n
-            status = min(status, level, key=ORDER.get)
-    return status, ("; ".join(f"{k}: {v:,}" for k, v in found.items()) or "nothing impossible"), found
+        return WARN, "no open markets to try", {}
+    return worst, "; ".join(parts), detail
 
 
 def _new_log_lines(ctx):
@@ -401,41 +269,6 @@ def check_venue_api(ctx):
         "http": counts, "deprecation": deprecated[:10], "trades_missing_fields": dropped}
 
 
-def check_gaps(ctx):
-    a, b = yesterday()
-    lines = [x for x in monitor.read(a) if x["t"] < b]
-    down = sum(1 for x in lines if x.get("up") is False)
-    slow = sum(1 for x in lines if x.get("behind", 0) > 600)
-    feed_gaps = sum(1 for x in _new_log_lines(ctx).get("trades", []) if "feed gap" in x)
-    detail = {"minutes_recorded": len(lines), "kalshi_down_minutes": down,
-              "live_over_10min_behind_minutes": slow, "poly_feed_gaps": feed_gaps}
-    status = WARN if down > 60 or slow > 60 or feed_gaps else OK
-    if len(lines) < 1200:
-        status = WARN
-    return status, (f"Kalshi unreachable {down} min, live >10 min behind {slow} min,"
-                    f" {feed_gaps} Polymarket feed gaps ({len(lines)} of 1,440 minutes recorded)"), detail
-
-
-def check_progress(ctx):
-    kalshi = monitor.backfill_left()
-    p = db.query(f"""SELECT count(*) AS n FROM poly_tracking t JOIN poly_markets m USING (condition_id)
-                     WHERE NOT {poly.HISTORY_DONE} AND {poly.TRADED}""")[0]["n"]
-    last = ctx["state"].get("progress") or {}
-    ctx["state"]["progress"] = {"kalshi": kalshi, "poly": p}
-    stuck = [v for v, now in (("kalshi", kalshi), ("poly", p))
-             if now and last.get(v) is not None and now >= last[v]]
-    done = {v: (last[v] - now) if last.get(v) is not None else None
-            for v, now in (("kalshi", kalshi), ("poly", p))}
-    return (WARN if stuck else OK,
-            f"history left: Kalshi {kalshi:,} markets ({_delta(done['kalshi'])}),"
-            f" Polymarket {p:,} ({_delta(done['poly'])})" + (f"; not moving: {', '.join(stuck)}" if stuck else ""),
-            {"kalshi_left": kalshi, "poly_left": p, "done_since_last": done})
-
-
-def _delta(n):
-    return "first run" if n is None else f"{n:,} done since the last run"
-
-
 def check_matching(ctx):
     r = db.query("""
         SELECT (SELECT count(*) FROM kalshi_markets m WHERE m.close_time > now() AND NOT EXISTS
@@ -453,6 +286,38 @@ def check_matching(ctx):
             f"open markets without a record: {r['no_record']:,}; templates without a vector:"
             f" {no_vector if no_vector is not None else 'pgvector off'}",
             {"no_record": r["no_record"], "no_vector": no_vector})
+
+
+def check_pairs(ctx):
+    """The same market on both venues (links.py): how many, how many the
+    last day found, and how many still wait for a person's review."""
+    r = db.query("""
+        SELECT count(*) FILTER (WHERE status <> 'rejected') AS linked,
+               count(*) FILTER (WHERE status = 'confirmed') AS confirmed,
+               count(*) FILTER (WHERE status = 'auto') AS unreviewed,
+               count(*) FILTER (WHERE first_seen > now() - interval '1 day') AS new_today,
+               EXTRACT(EPOCH FROM now() - max(last_seen)) AS since_seen
+        FROM market_links""")[0]
+    since = float(r["since_seen"]) if r["since_seen"] is not None else None
+    status = WARN if since is None or since > 6 * 3600 else OK
+    return status, (f"{r['linked']:,} pairs ({r['confirmed']:,} confirmed, {r['unreviewed']:,}"
+                    f" not reviewed), {r['new_today']:,} new in the last day; matcher last saw"
+                    f" one {_age(since)}"), {k: (float(v) if v is not None else None)
+                                             for k, v in r.items()}
+
+
+def check_scanner(ctx):
+    """The scanner's last price round: when it finished, and what it found."""
+    try:
+        state = json.loads(paths.state("scan.json").read_text())
+        at = datetime.fromisoformat(state["round_at"]).timestamp()
+    except (OSError, ValueError, KeyError, TypeError):
+        return (WARN if installed("scan") else OK), "no round recorded yet", {}
+    age = time.time() - at
+    return (_level(age, 1800, 6 * 3600),
+            f"last round {_age(age)}, {sum((state.get('findings') or {}).values()):,} findings,"
+            f" {state.get('after_fees', 0) or 0} after fees, {state.get('pairs', 0):,} pairs priced",
+            {"age_s": round(age), "after_fees": state.get("after_fees")})
 
 
 def check_api(ctx):
@@ -484,16 +349,10 @@ def check_disk(ctx):
                            "days_left": round(days) if days else None}
 
 
-CHECKS = [("freshness", check_freshness), ("programs", check_programs),
-          ("kalshi_sample", check_kalshi_sample), ("poly_sample", check_poly_sample),
-          ("poly_candles", check_poly_candles), ("sanity", check_sanity),
-          ("venue_api", check_venue_api), ("gaps", check_gaps), ("progress", check_progress),
-          ("matching", check_matching), ("api", check_api), ("disk", check_disk)]
-# Without always-on collection there is no fresh data, coverage or backfill to
-# check: only what still runs all the time.
-if not settings.ALWAYS_COLLECT:
-    CHECKS = [(n, f) for n, f in CHECKS
-              if n not in ("freshness", "kalshi_sample", "poly_sample", "poly_candles", "gaps", "progress")]
+CHECKS = [("catalogue", check_catalogue), ("programs", check_programs),
+          ("ondemand", check_ondemand), ("venue_api", check_venue_api),
+          ("matching", check_matching), ("pairs", check_pairs), ("scanner", check_scanner),
+          ("api", check_api), ("disk", check_disk)]
 
 
 # ---------------------------------------------------------------------------
@@ -529,11 +388,10 @@ def run_once():
 
 
 # What each daily check is called in a push.
-LABELS = {"freshness": "Data freshness", "programs": "Programs",
-          "kalshi_sample": "Kalshi spot-check", "poly_sample": "Polymarket spot-check",
-          "poly_candles": "Polymarket candles", "sanity": "Impossible values",
-          "venue_api": "Venue APIs", "gaps": "Gaps", "progress": "History download",
-          "matching": "Market matching", "api": "API", "disk": "Disk"}
+LABELS = {"catalogue": "Catalogue", "programs": "Programs",
+          "ondemand": "Candle downloads", "venue_api": "Venue APIs",
+          "matching": "Market matching", "pairs": "Pairs", "scanner": "Scanner",
+          "api": "API", "disk": "Disk"}
 
 
 def _short(text, n=110):
@@ -647,24 +505,16 @@ def watch_problems(ctx):
     ctx["fresh"] = f
     missing = not_running()
     total, _, free = shutil.disk_usage("/")
-    k, p = f["kalshi_live_s"], f["poly_feed_s"]
-    stuck = f["candles_waiting"] > 50_000 and f["candles_waiting"] >= state.get("waiting", 0)
-    state["waiting"] = f["candles_waiting"]
-    collecting = settings.ALWAYS_COLLECT
+    late = [v for v in settings.VENUES if f.get(f"{v}_s") is not None and f[f"{v}_s"] > LATE]
     problems = {
         "programs": (f"Stopped: {', '.join(missing)}",
                      "Not running for 10 min and not restarted by itself."
                      f" Look at ~/logs/{missing[0]}.log.") if missing else None,
-        "kalshi_live": (f"Kalshi data {_span(k)} behind",
-                        f"No new Kalshi prices since {_clock(k)}. If the network is blocking"
-                        " Kalshi, the gap fills by itself once it is back.") if collecting and k > LATE else None,
-        "poly_feed": (f"Polymarket data {_span(p)} behind",
-                      f"No new Polymarket trades since {_clock(p)}. If the network is blocking"
-                      " Polymarket, the gap fills by itself once it is back.")
-                     if collecting and p is not None and p > LATE else None,
-        "aggregate": ("Polymarket candles stuck",
-                      f"{f['candles_waiting']:,} minutes waiting for their candle and not going"
-                      " down for 30 min. The aggregate program may be stuck.") if collecting and stuck else None,
+        "catalogue": (f"{' and '.join(NAMES.get(v, v) for v in late)} markets not read for"
+                      f" {_span(max(f[f'{v}_s'] for v in late))}",
+                      f"Discovery last read them in full at {_clock(max(f[f'{v}_s'] for v in late))}."
+                      " If the network is blocking the venue, it carries on by itself once it"
+                      " is back.") if late else None,
         "disk": (f"Disk {100 - 100 * free / total:.0f}% full",
                  f"{free / 1024 ** 3:.0f} GB free.") if free / total < 0.10 else None,
     }
@@ -701,8 +551,7 @@ def watch_problems(ctx):
 
 
 # The quiet note when a pushed problem clears.
-CLEARED = {"programs": "All programs running again", "kalshi_live": "Kalshi data caught up",
-           "poly_feed": "Polymarket data caught up", "aggregate": "Polymarket candles moving again",
+CLEARED = {"programs": "All programs running again", "catalogue": "Catalogue current again",
            "disk": "Disk space OK again"}
 
 
@@ -752,13 +601,13 @@ def _push_once(title, body, priority, tag=None):
 
 
 def ping_healthcheck(problems, fresh):
-    """One ping to HEALTHCHECK_URL if collection is healthy; nothing otherwise,
-    so the service notices the silence. Never retried: a ping that cannot get
-    out is exactly what the service is there to notice."""
+    """One ping to HEALTHCHECK_URL if all is well; nothing otherwise, so the
+    service notices the silence. Never retried: a ping that cannot get out is
+    exactly what the service is there to notice."""
     if not HEALTHCHECK_URL or problems.get("programs"):
         return
-    if settings.ALWAYS_COLLECT and (fresh is None or fresh["kalshi_live_s"] > HEALTHY_WITHIN
-                                    or (fresh["poly_feed_s"] or 0) > HEALTHY_WITHIN):
+    if fresh is None or any(fresh.get(f"{v}_s") is None or fresh[f"{v}_s"] > HEALTHY_WITHIN
+                            for v in settings.VENUES):
         return
     try:
         requests.get(HEALTHCHECK_URL, timeout=10)
@@ -792,7 +641,7 @@ def watch(stop):
 
 LISTEN_STATE = paths.state("ntfy_listen.json")
 LISTEN_SECONDS = 30
-HELP = ("status: what is running and how far behind\ncheck: the newest daily check\n"
+HELP = ("status: what is running and when each venue was last read\ncheck: the newest daily check\n"
         "note TEXT: add TEXT to the log page\nhelp: this list")
 
 
@@ -802,11 +651,15 @@ def status_text():
     total, _, free = shutil.disk_usage("/")
     active = (_load(WATCH_STATE).get("active") or {})
     problems = [v.get("what") or k for k, v in active.items() if (v or {}).get("pushed")]
-    lines = [("All programs running" if not missing else "Not running: " + ", ".join(missing)),
-             f"Kalshi data {_span(f['kalshi_live_s'])} behind",
-             (f"Polymarket data {_span(f['poly_feed_s'])} behind" if f["poly_feed_s"] is not None
-              else "Polymarket feed: no record"),
-             f"Disk {free / 1024 ** 3:.0f} GB free ({100 * free / total:.0f}%)"]
+    try:
+        pairs = db.query("SELECT count(*) AS n FROM market_links WHERE status <> 'rejected'")[0]["n"]
+    except Exception:
+        pairs = None
+    lines = [("All programs running" if not missing else "Not running: " + ", ".join(missing))]
+    lines += [f"{NAMES.get(v, v)} markets read {_age(f.get(f'{v}_s'))}" for v in settings.VENUES]
+    if pairs is not None:
+        lines.append(f"{pairs:,} pairs linked across the venues")
+    lines.append(f"Disk {free / 1024 ** 3:.0f} GB free ({100 * free / total:.0f}%)")
     lines.append("Open problems: " + "; ".join(problems) if problems else "No open problems")
     return "\n".join(lines)
 

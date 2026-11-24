@@ -2,14 +2,14 @@
 # Every test, one after another, on the server (each builds its own schema and
 # its own Redis prefix, beside the real data). Run before a push:
 #
-#   bash run_tests.sh              # the quick ones: about 6 minutes
-#   bash run_tests.sh --all        # ...and live, poly and stress: about an hour
+#   bash run_tests.sh              # every test: about 6 minutes
+#   bash run_tests.sh --all        # the same (kept for old habits)
 #   bash run_tests.sh similar api  # only these
 #
 # Exit status 0 only if every test run passed.
 cd "$(dirname "$0")" || exit 1
-QUICK="activity similar monitor panels ratelimit access scan keyset api"
-SLOW="live poly stress"
+QUICK="ondemand similar monitor panels ratelimit access scan keyset api"
+SLOW=""
 case "${1:-}" in
     "")     TESTS="$QUICK" ;;
     --all)  TESTS="$QUICK $SLOW" ;;

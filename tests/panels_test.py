@@ -11,9 +11,9 @@ discovery's own code, and checks:
      its feed answers, in 5)
   3  nearby by expiry: exactly the markets in the category closing inside the
      window, nearest first
-  4  nearby by odds: a market's price is its newest candle when that is newer
-     than the listing, else the listing's last price; only open markets inside
-     the points band; expiry + odds together; other categories when asked
+  4  nearby by odds: a market's price is the catalogue's last price (no price,
+     not listed); only open markets inside the points band; expiry + odds
+     together; other categories when asked
   5  the pages: a market page renders both panels without waiting for them,
      /matching and /nearby answer, and an old link asking for strike gets expiry
 """
@@ -26,7 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.update(PGSCHEMA="pm_panels_test", REDIS_PREFIX="pmpaneltest:",
-                  VIEWER_USER="", VIEWER_PASSWORD_HASH="")
+                  VIEWER_USER="", VIEWER_PASSWORD_HASH="",
+                  # a market page starts its candles' download: nowhere real
+                  KALSHI_API_URL="http://127.0.0.1:9/trade-api/v2",
+                  POLY_GAMMA_URL="http://127.0.0.1:9", POLY_DATA_URL="http://127.0.0.1:9")
 sys.path.insert(0, str(ROOT))
 
 import catalogue              # noqa: E402
@@ -114,11 +117,6 @@ def setup():
             cur.execute("CREATE SCHEMA pm_panels_test")
     store.ensure_schema()
     write(universe())
-    # Every market tracked, read by the last scan 10 minutes ago.
-    db.execute("""INSERT INTO kalshi_tracking (ticker, volume, volume_measured_at,
-                      candles_fetched_from, candles_fetched_to)
-                  SELECT ticker, volume, %s, %s, %s FROM kalshi_markets""",
-               (NOW - timedelta(minutes=10), NOW - timedelta(days=5), NOW - timedelta(minutes=2)))
 
 
 # ---------------------------------------------------------------------------
@@ -159,39 +157,27 @@ def test_nearby(viewer):
             m("P1", 0.40), m("P2", 0.47), m("P3", 0.52), m("P4", None),
             m("P5", 0.50, close=NOW - timedelta(hours=2)),   # closed
             m("P6", 0.50, category="Other"),       # another category
-            m("P7", 0.51),                         # its newer candle says 0.80
-            m("P8", 0.58),                         # its newer candle says 0.52
+            m("P7", 0.51),
+            m("P8", 0.58),                         # just outside
             m("P9", 0.70)]                         # far off
     for x in plan:
         cat = x.pop("_category")
         events.append({"event_ticker": x["event_ticker"], "series_ticker": "ODDSSER",
                        "title": "odds", "category": cat, "markets": [x]})
     write(events)
-    db.execute("""INSERT INTO kalshi_tracking (ticker, volume, volume_measured_at,
-                      candles_fetched_from, candles_fetched_to)
-                  SELECT ticker, volume, %s, %s, %s FROM kalshi_markets WHERE ticker LIKE 'P_'""",
-               (NOW - timedelta(minutes=10), NOW - timedelta(days=1), NOW - timedelta(minutes=2)))
-    for ticker, close, age in (("P1", 0.54, 2), ("P2", 0.20, 180), ("P4", 0.50, 30),
-                               ("P7", 0.80, 3), ("P8", 0.52, 4)):
-        ts = NOW.replace(second=0) - timedelta(minutes=age)
-        store.write_candles("kalshi", [(ticker, ts, close, close, close, close, 5, 1)])
-    # P1: candle (2 min) newer than the listing (10 min) -> 0.54
-    # P2: candle three hours old -> the listing's 0.47
-    # P4: no listing price -> its candle's 0.50, though older than the listing
     got = viewer.closing_near("kalshi_candles", "PA", by="price", points=5)
     prices = {r["id"]: r["last"] for r in got["rows"]}
-    check(set(prices) == {"P1", "P2", "P3", "P4", "P8"},
+    check(set(prices) == {"P2", "P3", "P7"},
           f"4 same odds ±5pt: open markets in the category inside the band: {sorted(prices)}")
-    check(prices.get("P1") == 0.54 and prices.get("P2") == 0.47 and prices.get("P4") == 0.5
-          and prices.get("P8") == 0.52,
-          f"4 price = newest candle if newer than the listing, else the listing: {prices}")
+    check(prices.get("P2") == 0.47 and prices.get("P3") == 0.52 and prices.get("P7") == 0.51,
+          f"4 price = the catalogue's last price: {prices}")
     gaps = [abs(r["last"] - 0.5) for r in got["rows"]]
-    check(got["rows"] and got["rows"][0]["id"] == "P4" and gaps == sorted(gaps),
+    check(got["rows"] and got["rows"][0]["id"] == "P7" and gaps == sorted(gaps),
           f"4 nearest odds first: {[r['id'] for r in got['rows']]}")
     wide = viewer.closing_near("kalshi_candles", "PA", by="price", points=5, same_category=False)
     check("P6" in {r["id"] for r in wide["rows"]}, "4 all categories brings in the other category")
     both = viewer.closing_near("kalshi_candles", "PA", by="price,time", hours=1, points=5)
-    check({r["id"] for r in both["rows"]} == {"P1", "P2", "P3", "P4", "P8"}
+    check({r["id"] for r in both["rows"]} == {"P2", "P3", "P7"}
           and both["by"] == "price,time", "4 expiry + odds")
     check(viewer.closing_near("kalshi_candles", "PA", by="strike")["by"] == "time",
           "4 an old strike link falls back to expiry")

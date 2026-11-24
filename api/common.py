@@ -239,15 +239,3 @@ def require_key(request: Request):
         raise ApiError(429, "rate_limited", f"more than {limit} requests a minute; try again"
                        f" in {reset}s", {"Retry-After": str(reset)})
     return row
-
-
-def require_full(request: Request):
-    """Backfill requests: a full (not read-only) key, at most BACKFILL_PER_MIN."""
-    row = request.state.key
-    if row["scope"] != "full":
-        raise ApiError(403, "read_only_key", "this key can read data but not ask for backfills")
-    count, reset = _count(f"backfill:{row['key_id']}")
-    if count > config.BACKFILL_PER_MIN:
-        raise ApiError(429, "rate_limited", f"more than {config.BACKFILL_PER_MIN} backfill"
-                       f" requests a minute; try again in {reset}s", {"Retry-After": str(reset)})
-    return row

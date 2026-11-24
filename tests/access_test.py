@@ -129,8 +129,6 @@ def main():
     # ---- pages, the top bar, CSV
     c.post("/login", data={"username": "tester", "password": secret})
     check("no icon of another size", c.get("/icon-64.png").status_code == 404)
-    for view in viewer.COUNT_VIEWS:         # filled by the viewer's background thread when it runs
-        db.execute(f"REFRESH MATERIALIZED VIEW {view}")
     page = c.get("/log", headers=BROWSER)
     html = page.get_data(as_text=True)
     check("pages have the search box, the health dot and sign-out",
@@ -175,26 +173,26 @@ def main():
     check("nothing is pushed when no check failed",
           daily.message([("disk", "ok", "plenty", {}), ("gaps", "warn", "a little", {})]) is None)
     title, text, _ = daily.message([("disk", "ok", "plenty", {}),
-                                    ("kalshi_sample", "fail", "12 markets: 3 minutes missing", {})])
+                                    ("ondemand", "fail", "Kalshi: ConnectionError", {})])
     check("a failed check is pushed, short and in plain words",
-          title == "Daily check: 1 problem" and text == "\u2022 Kalshi spot-check: 12 markets: 3 minutes missing",
+          title == "Daily check: 1 problem" and text == "\u2022 Candle downloads: Kalshi: ConnectionError",
           repr((title, text)))
 
     st, t = {}, 1_000_000.0
-    late = {"kalshi_live": ("Kalshi data 3 h behind", "No new Kalshi prices since 10:00."),
+    late = {"catalogue": ("Kalshi markets not read for 3 h", "Discovery last read them in full at 10:00."),
             "programs": None}
     first = daily.watch_round(st, late, [], t)
-    check("a late feed is pushed once", [m[0] for m in first] == ["Kalshi data 3 h behind"], first)
+    check("a late feed is pushed once", [m[0] for m in first] == ["Kalshi markets not read for 3 h"], first)
     check("...not again the next round", daily.watch_round(st, late, [], t + 300) == [])
     later = daily.watch_round(st, late, [], t + 25 * 3600)
     check("...reminded after a day", len(later) == 1 and later[0][0].startswith("Still:"), later)
-    done = daily.watch_round(st, {"kalshi_live": None, "programs": None}, [], t + 26 * 3600)
+    done = daily.watch_round(st, {"catalogue": None, "programs": None}, [], t + 26 * 3600)
     check("...and a quiet note when it clears",
-          len(done) == 1 and done[0][0] == "Kalshi data caught up" and done[0][2] == 2, done)
-    blip = {"programs": ("Stopped: live", "x"), "kalshi_live": None}
+          len(done) == 1 and done[0][0] == "Catalogue current again" and done[0][2] == 2, done)
+    blip = {"programs": ("Stopped: scan", "x"), "catalogue": None}
     check("a program missing for one round is not pushed", daily.watch_round(st, blip, [], t) == [])
     check("...nor when it comes back",
-          daily.watch_round(st, {"programs": None, "kalshi_live": None}, [], t + 300) == [])
+          daily.watch_round(st, {"programs": None, "catalogue": None}, [], t + 300) == [])
     daily.watch_round(st, blip, [], t)
     check("...but two rounds in a row are", len(daily.watch_round(st, blip, [], t + 300)) == 1)
     ev = [("gone", "Kalshi retired an endpoint", "3 requests answered 410")]
@@ -205,12 +203,12 @@ def main():
     spec = importlib.util.spec_from_file_location("apply", ROOT / "deploy" / "apply.py")
     apply = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(apply)
-    v, a, live = apply.imports("viewer.py"), apply.imports("api/main.py"), apply.imports("live.py")
+    v, a, disc = apply.imports("viewer.py"), apply.imports("api/main.py"), apply.imports("discover.py")
     check("the viewer's files include what it imports",
-          {"viewer.py", "store.py", "db.py", "logbook.py"} <= v and "live.py" not in v)
+          {"viewer.py", "ondemand.py", "db.py", "logbook.py"} <= v and "discover.py" not in v)
     check("the API's include its routes", {"api/main.py", "api/routes/v1.py", "db.py"} <= a
           and "viewer.py" not in a)
-    check("live does not restart for a viewer change", "viewer.py" not in live and "live.py" in live)
+    check("discovery does not restart for a viewer change", "viewer.py" not in disc and "discover.py" in disc)
 
     print(f"\n{len(failures)} failed, {time.time() - t0:.0f}s")
     if failures:

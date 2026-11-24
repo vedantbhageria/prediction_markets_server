@@ -3,8 +3,12 @@
     python viewer.py          ->  http://127.0.0.1:8080
     python viewer.py --host ADDRESS --port 8080     (the server: its Tailscale address)
 
-The query box is read-only. The manage page can delete markets; set
-VIEWER_USER and VIEWER_PASSWORD_HASH (below) wherever others can reach it.
+The query box is read-only. Set VIEWER_USER and VIEWER_PASSWORD_HASH (below)
+wherever others can reach it.
+
+Only the catalogue and the pairs are stored. A market's candles are downloaded
+from the venue when its page or chart opens (ondemand.py) and kept a while in
+Redis.
 """
 
 import argparse
@@ -34,16 +38,13 @@ from markupsafe import Markup
 
 import db
 import monitor
+import ondemand
 import paths
 from db import connection
-import aggregate
-import fetch as candle_fetch
 import linkview
 import logbook
-import poly
 import ratelimit
 import settings
-import store
 
 app = Flask(__name__)
 
@@ -355,14 +356,18 @@ def gzip_response(response):
 
 # Polymarket keys on condition_id where Kalshi keys on ticker.
 POLY = {"poly_events", "poly_markets", "poly_candles"}
+# A market's own page keeps its old address, /table/<venue>_candles?ticker=,
+# but nothing is stored under that name any more: its candles are downloaded
+# from the venue when the page opens (ondemand.py).
+MARKET_PAGES = {"kalshi_candles": "kalshi", "poly_candles": "poly"}
 
 # The bar at the top of every page: where you are, and everywhere else.
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
              ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("pairs", "Pairs", "/pairs"),
              ("scanner", "Scanner", "/scan"),
-             ("coverage", "Coverage", "/stats"),
-             ("status", "Status", "/status"), ("manage", "Manage", "/manage"),
+             ("catalogue", "Catalogue", "/stats"),
+             ("status", "Status", "/status"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
 
 
@@ -786,8 +791,9 @@ def dim_source(name, dim):
 # Nav order: general -> specific, one group per instrument type. Anything not
 # listed here is appended in its own group.
 TABLE_GROUPS = [
-    ["kalshi_series", "kalshi_events", "kalshi_markets", "kalshi_candles"],
-    ["poly_events", "poly_markets", "poly_candles", "poly_trades"],
+    ["kalshi_series", "kalshi_events", "kalshi_markets"],
+    ["poly_events", "poly_markets"],
+    ["market_links"],
 ]
 
 PAGE = """
@@ -1096,17 +1102,15 @@ PAGE = """
       {% endif %} &middot;
         volume {{ '{:,.0f}'.format(detail.volume or 0) }}
         {% if detail.bars %}
-          &middot; {{ '{:,}'.format(detail.bars) }} candles
-          {% if detail.traded is not none %}
-            &middot; <b>{{ '{:,}'.format(detail.traded) }} with trades</b>
-            ({{ '%.0f'|format(100 * detail.traded / detail.bars) }}%)
-          {% endif %}
-          {% if detail.first %}<br>data {{ detail.first }} &rarr; {{ detail.last }}{% endif %}
+          &middot; {{ '{:,}'.format(detail.bars) }} one-minute candles with trades, downloaded
+          {% if detail.first %}<br>covering {{ detail.first }} &rarr; {{ detail.last }} UTC{% endif %}
+          {% if detail.partial %} &middot; <b>the newest part only</b>: the market has more trades than one download reads{% endif %}
         {% endif %}</small>
     </div>
   {% endif %}
-  {% if selection and table_name and table_name.endswith('_candles') and rows %}
-    <p><a class="btn" href="/visualise?ticker={{ selection|urlencode }}">chart this market</a></p>
+  {% if selection and table_name and table_name.endswith('_candles') %}
+    <p><a class="btn" href="/visualise?ticker={{ selection|urlencode }}">chart this market</a>
+       <a class="btn" href="/live?ticker={{ selection|urlencode }}">watch it live</a></p>
   {% endif %}
   {% if table_name %}
     <form class="search" method="get" action="/table/{{ table_name }}">
@@ -1557,33 +1561,28 @@ def render(**kwargs):
 _COUNTS = {"at": 0.0, "rows": None}
 
 
-# Bookkeeping, not data: the status page shows what they hold.
-# The programs' own bookkeeping, not data to browse: what is fetched and what is
-# still to do (tracking, scans, observations, Polymarket's feed and the minutes
-# waiting for their candle), the search's records and vectors, the daily
-# check, and leftovers of retired features.
-HIDDEN_TABLES = ("logbook", "schema_applied", "scan_pairs", "scan_findings", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
-                 "poly_tracking", "poly_feed", "poly_dirty", "propositions", "templates",
-                 "template_vectors", "checks", "kalshi_perp_markets", "kalshi_perp_candles")
+# The programs' own bookkeeping, not data to browse: the search's records and
+# vectors, the scanner's, the daily check, and what the always-on collection
+# kept until 25 Nov 2026 (left until it is dropped).
+HIDDEN_TABLES = ("logbook", "schema_applied", "scan_pairs", "scan_findings", "propositions",
+                 "templates", "template_vectors", "checks", "kalshi_perp_markets",
+                 "kalshi_perp_candles", "kalshi_candles", "poly_candles", "poly_trades",
+                 "poly_last_price", "kalshi_observations", "kalshi_scans", "kalshi_tracking",
+                 "poly_tracking", "poly_feed", "poly_dirty")
 
 
 def table_list(ttl=60):
     """Table names with row counts, cached for `ttl` seconds.
 
-    The database's own estimates (TimescaleDB's for the candle tables): exact
-    counts meant reading every table on every page, which grows with the data.
+    The database's own estimates: exact counts meant reading every table on
+    every page, which grows with the data.
     """
     if _COUNTS["rows"] is not None and time.monotonic() - _COUNTS["at"] < ttl:
         return _COUNTS["rows"]
     rows = [(r["name"], int(r["n"])) for r in db.query("""
-        SELECT c.relname AS name,
-               CASE WHEN h.hypertable_name IS NOT NULL
-                    THEN approximate_row_count(c.oid::regclass)
-                    ELSE GREATEST(c.reltuples, 0)::bigint END AS n
+        SELECT c.relname AS name, GREATEST(c.reltuples, 0)::bigint AS n
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN timescaledb_information.hypertables h
-               ON h.hypertable_schema = n.nspname AND h.hypertable_name = c.relname
         WHERE n.nspname = 'public' AND c.relkind = 'r' AND left(c.relname, 4) <> 'api_'
           AND c.relname <> ALL(%s)
         ORDER BY c.relname
@@ -1656,9 +1655,9 @@ STATS_PAGE = """
  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
 </style>
 
-{{ topbar('coverage') }}
+{{ topbar('catalogue') }}
 <main class="pm-main narrow">
-<div class="pm-head"><h1>Coverage</h1><span class="sub">what is stored on each venue</span></div>
+<div class="pm-head"><h1>Catalogue</h1><span class="sub">every market on each venue, and the ones that are the same on both</span></div>
 
 <div class="two">
   <div class="col k">
@@ -1668,10 +1667,10 @@ STATS_PAGE = """
       <dt>series</dt><dd>{{ '{:,}'.format(k.series) }}</dd>
       <dt>events</dt><dd>{{ '{:,}'.format(k.events) }}</dd>
       <dt>markets</dt><dd class="big">{{ '{:,}'.format(k.markets) }}</dd>
-      <dt>candles downloaded</dt><dd>{{ '{:,}'.format(k.candles) }}</dd>
-      <dt>markets with candles</dt><dd>{{ '{:,}'.format(k.covered) }}
-        ({{ '%.1f'|format(100 * k.covered / k.markets) if k.markets else '0.0' }}%)</dd>
-      <dt>if every market were fetched</dt><dd>~{{ '{:,}'.format(k.estimate) }}</dd>
+      <dt>open now</dt><dd>{{ '{:,}'.format(k.open) }}</dd>
+      <dt>with a search record</dt><dd>{{ '{:,}'.format(k.records) }}</dd>
+      <dt>paired with Polymarket</dt><dd>{{ '{:,}'.format(k.paired) }}</dd>
+      <dt>open markets last read</dt><dd>{{ k.read }}</dd>
     </dl>
     <h4>markets by sector</h4>
     <table>
@@ -1690,10 +1689,10 @@ STATS_PAGE = """
     <dl>
       <dt>events</dt><dd>{{ '{:,}'.format(p.events) }}</dd>
       <dt>markets</dt><dd class="big">{{ '{:,}'.format(p.markets) }}</dd>
-      <dt>candles downloaded</dt><dd>{{ '{:,}'.format(p.candles) }}</dd>
-      <dt>markets with candles</dt><dd>{{ '{:,}'.format(p.covered) }}
-        ({{ '%.1f'|format(100 * p.covered / p.markets) if p.markets else '0.0' }}%)</dd>
-      <dt>if every market were fetched</dt><dd>~{{ '{:,}'.format(p.estimate) }}</dd>
+      <dt>open now</dt><dd>{{ '{:,}'.format(p.open) }}</dd>
+      <dt>with a search record</dt><dd>{{ '{:,}'.format(p.records) }}</dd>
+      <dt>paired with Kalshi</dt><dd>{{ '{:,}'.format(p.paired) }}</dd>
+      <dt>open markets last read</dt><dd>{{ p.read }}</dd>
     </dl>
     <h4>markets by sector</h4>
     <table>
@@ -1707,17 +1706,17 @@ STATS_PAGE = """
   </div>
 </div>
 
-<details class="fold" id="estimate"><summary>How the estimate works</summary><div class="in">
-  Both venues quote at most one candle per minute,
-  so the ceiling is how long their markets have been open: every market's
-  open-to-close span in minutes, capped at now for markets still running. That is
-  {{ '{:,}'.format(k.minutes) }} market-minutes on Kalshi and
-  {{ '{:,}'.format(p.minutes) }} on Polymarket. Kalshi is discounted to
-  {{ '%.0f'|format(100 * k.fill) }}% of that because it only returns a candle when
-  the market traded or was quoted, and most of its catalogue is thin. Polymarket
-  forward-fills, so its series are dense and the ceiling is close to the real
-  number. These are orders of magnitude, not forecasts.
-</div></details>
+<div class="col" style="margin-top:18px">
+  <h3>Pairs <a href="/pairs">all pairs &rarr;</a></h3>
+  <div class="sub">The same market on both venues (links.py), by how it was matched</div>
+  <table>
+    <tr><th>matched on</th><th>pairs</th><th>confirmed</th><th>not reviewed</th><th>rejected</th><th>settle differently</th></tr>
+    {% for r in pairs %}
+    <tr><td>{{ r.method }}</td><td>{{ '{:,}'.format(r.n) }}</td><td>{{ '{:,}'.format(r.confirmed) }}</td>
+        <td>{{ '{:,}'.format(r.auto) }}</td><td>{{ '{:,}'.format(r.rejected) }}</td><td>{{ '{:,}'.format(r.differs) }}</td></tr>
+    {% else %}<tr><td colspan="6">no pairs yet</td></tr>{% endfor %}
+  </table>
+</div>
 </main>
 """
 
@@ -1736,301 +1735,6 @@ TABLE_ROWS = """
 """
 
 TABLE_PAGE = 300   # rows per lazy-loaded page on the table views
-
-PAGE_ROWS = 300   # rows per lazy-loaded page
-
-MANAGE_ROW = """
-{% macro row_html(r, i) -%}
-<tr class="{{ '' if r.candles else 'empty' }}">
-  <td><input type="checkbox" class="pick" name="id" value="{{ r.venue }}:{{ r.id }}"></td>
-  <td class="n idx">{{ i }}</td>
-  <td><span class="venue {{ 'v-k' if r.venue == 'kalshi' else 'v-p' }}">{{ 'K' if r.venue == 'kalshi' else 'P' }}</span>
-    <a href="/table/{{ 'kalshi_candles' if r.venue == 'kalshi' else 'poly_candles' }}?ticker={{ r.id }}">{{ r.title[:58] }}</a></td>
-  <td>{{ r.category or '' }}</td>
-  <td><span class="pill {{ 'live' if r.active else 'done' }}">{{ 'active' if r.active else 'expired' }}</span></td>
-  <td>{% if r.candles %}<span class="pill got">&check; downloaded</span>
-      {% else %}<span class="pill none">no candles</span>{% endif %}</td>
-  <td>{{ r.opened or '' }}</td>
-  <td>{{ r.closes or '' }}</td>
-  <td class="n {{ 'has' if r.candles else 'no' }}">{{ '{:,}'.format(r.candles) if r.candles else '-' }}</td>
-  <td>{{ r.first or '' }}</td>
-  <td>{{ r.last or '' }}</td>
-  <td class="n">{{ '{:,.0f}'.format(r.volume or 0) }}</td>
-</tr>
-{%- endmacro %}
-"""
-
-MANAGE_PAGE = """
-{% macro row_html(r, i) -%}
-<tr class="{{ '' if r.candles else 'empty' }}">
-  <td><input type="checkbox" class="pick" name="id" value="{{ r.venue }}:{{ r.id }}"></td>
-  <td class="n idx">{{ i }}</td>
-  <td><span class="venue {{ 'v-k' if r.venue == 'kalshi' else 'v-p' }}">{{ 'K' if r.venue == 'kalshi' else 'P' }}</span>
-    <a href="/table/{{ 'kalshi_candles' if r.venue == 'kalshi' else 'poly_candles' }}?ticker={{ r.id }}">{{ r.title[:58] }}</a></td>
-  <td>{{ r.category or '' }}</td>
-  <td><span class="pill {{ 'live' if r.active else 'done' }}">{{ 'active' if r.active else 'expired' }}</span></td>
-  <td>{% if r.candles %}<span class="pill got">&check; downloaded</span>
-      {% else %}<span class="pill none">no candles</span>{% endif %}</td>
-  <td>{{ r.opened or '' }}</td>
-  <td>{{ r.closes or '' }}</td>
-  <td class="n {{ 'has' if r.candles else 'no' }}">{{ '{:,}'.format(r.candles) if r.candles else '-' }}</td>
-  <td>{{ r.first or '' }}</td>
-  <td>{{ r.last or '' }}</td>
-  <td class="n">{{ '{:,.0f}'.format(r.volume or 0) }}</td>
-</tr>
-{%- endmacro %}
-<!doctype html>
-{{ THEME|safe }}
-<title>manage</title>
-<style>
- header { display: flex; align-items: baseline; gap: 18px; }
- header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
- header .links a { font-size: 13px; margin-right: 12px; }
- .cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 14px 0 18px; }
- .card { border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; min-width: 150px; }
- .card .n { font-size: 20px; font-weight: 700; }
- .card .l { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
- .card.k { border-top: 3px solid var(--accent); } .card.p { border-top: 3px solid #99542a; }
- .card.on { border-top: 3px solid #4a7; }
- table { border-collapse: collapse; width: 100%; font-size: 13px; }
- th, td { border-bottom: 1px solid var(--line2); padding: 4px 7px; text-align: left; }
- th { background: var(--soft); position: sticky; top: 48px; font-size: 12px; }
- td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
- .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end;
-             margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--line2); }
- .controls label { display: flex; flex-direction: column; font-size: 11px;
-                   text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
- .controls select, .controls input { margin-top: 3px; padding: 4px 6px; font-size: 13px;
-                                     text-transform: none; }
- .controls button { padding: 6px 12px; font-size: 13px; }
- .pill { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 11px; }
- .live { background: var(--ok-soft); color: var(--ok); }
- .done { background: var(--line2); color: var(--muted); }
- .has { color: var(--ok); font-weight: 700; }
- .idx { color: var(--faint); font-size: 11px; }
- .pill.got { background: var(--ok-soft); color: var(--ok); font-weight: 700; }
- .pill.none { background: var(--soft); color: var(--faint); }
- tr.empty td { background: var(--soft2); color: var(--muted); }
- tr.empty td a { color: #6a7fa8; }
- .no { color: var(--faint); }
- .refresh { background: var(--accent-soft); border: 1px solid var(--accent-line); border-radius: 6px;
-            padding: 12px 14px; margin-top: 22px; }
- .refresh h3 { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
- .refresh button { background: var(--accent); color: #fff; border: 0; padding: 6px 12px;
-                   border-radius: 3px; cursor: pointer; font-size: 13px;
-                   margin-right: 6px; }
- .refresh button:hover { background: #1d4570; }
- .msg.err { background: var(--bad-soft); border-left-color: var(--bad); }
- .danger { background: var(--bad-soft); border: 1px solid var(--bad-line); border-radius: 6px;
-           padding: 12px 14px; margin-top: 22px; }
- .danger h3 { margin: 0 0 6px; font-size: 14px; color: var(--bad); }
- details.fold .refresh, details.fold .danger { margin: 0; border: 0; background: none; padding: 0; }
- details.fold#cleanup > summary { color: var(--bad); }
- @media (max-width: 900px) {
-   form.rows { overflow-x: auto; }
-   th { position: static; }
-   .card { min-width: 0; flex: 1 1 130px; }
- }
- .danger button { background: var(--bad); color: #fff; border: 0; padding: 6px 12px;
-                  border-radius: 3px; cursor: pointer; font-size: 13px; }
- .msg { background: var(--ok-soft); border-left: 3px solid #4a4; padding: 6px 10px;
-        margin-bottom: 10px; font-size: 13px; }
- .venue { display: inline-block; width: 13px; height: 13px; line-height: 13px;
-          text-align: center; border-radius: 2px; font-size: 9px; font-weight: 700;
-          color: #fff; margin-right: 5px; }
- .v-k { background: var(--accent); } .v-p { background: #99542a; }
-</style>
-
-{{ topbar('manage') }}
-<main class="pm-main">
-<div class="pm-head"><h1>Manage data</h1><span class="sub">what is downloaded, what is active, what has expired</span></div>
-
-{% if msg %}<div class="msg">{{ msg }}</div>{% endif %}
-{% if refresh_job %}
-  <div class="msg {{ 'err' if refresh_job.state == 'error' else '' }}" id="rmsg">
-    <b>{{ refresh }}</b>: <span id="rtext">{{ refresh_job.message }}</span>
-    <span class="meta" id="rclock"></span>
-  </div>
-  {% if refresh_job.state == 'running' %}
-  <script>
-  (function () {
-    var t0 = Date.now();
-    var clock = document.getElementById('rclock'), text = document.getElementById('rtext');
-    var tick = setInterval(function () {
-      var s = Math.round((Date.now() - t0) / 1000);
-      clock.textContent = '  ' + (s < 90 ? s + 's' : (s / 60).toFixed(1) + ' min');
-    }, 1000);
-    (function poll() {
-      fetch('/job?table=refresh&ticker={{ refresh }}')
-        .then(function (r) { return r.json(); })
-        .then(function (j) {
-          if (j.state === 'running') { text.textContent = j.message; setTimeout(poll, 3000); return; }
-          clearInterval(tick);
-          text.textContent = j.message || 'done';
-          if (j.state !== 'error') location.href = '/manage';
-        }).catch(function () { setTimeout(poll, 5000); });
-    })();
-  })();
-  </script>
-  {% endif %}
-{% endif %}
-
-<div class="cards">
-  <div class="card k"><div class="n">{{ '{:,}'.format(s.k_markets) }}</div>
-    <div class="l">Kalshi markets</div></div>
-  <div class="card k"><div class="n">{{ '{:,}'.format(s.k_with) }}</div>
-    <div class="l">with candles</div></div>
-  <div class="card p"><div class="n">{{ '{:,}'.format(s.p_markets) }}</div>
-    <div class="l">Polymarket markets</div></div>
-  <div class="card p"><div class="n">{{ '{:,}'.format(s.p_with) }}</div>
-    <div class="l">with candles</div></div>
-  <div class="card on"><div class="n">{{ '{:,}'.format(s.active) }}</div>
-    <div class="l">still active</div></div>
-  <div class="card"><div class="n">{{ '{:,}'.format(s.expired) }}</div>
-    <div class="l">expired</div></div>
-  <div class="card"><div class="n">{{ s.size }}</div>
-    <div class="l">database size</div></div>
-</div>
-
-<details class="fold" id="refresh"><summary>Fetch newer markets</summary><div class="in"><div class="refresh">
-  <form method="post" action="/manage/refresh">
-    <button name="which" value="poly" type="submit">Polymarket &mdash; all sectors</button>
-    <button name="which" value="kalshi_crypto" type="submit">Kalshi &mdash; crypto only</button>
-    <button name="which" value="kalshi_all" type="submit">Kalshi &mdash; every sector</button>
-  </form>
-  <p class="help">Runs discovery's listing now instead of waiting for its next pass (every 15 minutes).
-    New markets are added and existing rows refreshed; nothing is deleted.
-    Polymarket takes a few minutes, Kalshi crypto around ten, every sector over an hour.</p>
-</div></div></details>
-<details class="fold" id="cleanup"><summary>Bulk cleanup <small>deletes data</small></summary><div class="in"><div class="danger">
-  <form method="post" action="/manage/purge"
-        onsubmit="return confirm('Delete every market that closed before the cutoff, plus its candles?')">
-    Delete markets that closed more than
-    <select name="days">
-      {% for d in [7, 14, 30, 60, 90] %}<option value="{{ d }}">{{ d }}</option>{% endfor %}
-    </select> days ago
-    <select name="venue">
-      <option value="both">on both venues</option>
-      <option value="kalshi">on Kalshi only</option>
-      <option value="poly">on Polymarket only</option>
-    </select>
-    <label style="font-size:13px; text-transform:none">
-      <input type="checkbox" name="candles_only" value="1"> candles only, keep the market rows
-    </label>
-    <button type="submit">delete</button>
-  </form>
-  <p class="help">Candles can be downloaded again on demand. A market deleted here comes back on
-    discovery's next pass if its venue still lists it. Discovery already deletes markets closed for
-    more than 30 days by itself.</p>
-</div></div></details>
-<p class="help">Filter the list below, tick markets and use &ldquo;delete selected&rdquo; to remove
-  them with their candles. Click a market to open its candles.</p>
-
-<form class="controls" method="get" action="/manage">
-  <label>venue
-    <select name="venue" onchange="this.form.submit()">
-      {% for v in ['both', 'kalshi', 'poly'] %}
-        <option value="{{ v }}" {{ 'selected' if v == venue else '' }}>{{ v }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>state
-    <select name="state" onchange="this.form.submit()">
-      {% for v, l in [('all','all'), ('active','still active'), ('expired','expired'),
-                      ('withdata','has candles'), ('nodata','no candles')] %}
-        <option value="{{ v }}" {{ 'selected' if v == state else '' }}>{{ l }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>category
-    <select name="category" onchange="this.form.submit()">
-      <option value="">all</option>
-      {% for c in categories %}
-        <option value="{{ c }}" {{ 'selected' if c == category else '' }}>{{ c }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>sort
-    <select name="sort" onchange="this.form.submit()">
-      {% for v, l in [('candles','candle count'), ('volume','volume'),
-                      ('close','close time'), ('open','open time')] %}
-        <option value="{{ v }}" {{ 'selected' if v == sort else '' }}>{{ l }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  <label>rows
-    <select name="limit" onchange="this.form.submit()">
-      {% for n in [100, 300, 1000, 3000] %}
-        <option value="{{ n }}" {{ 'selected' if n == limit else '' }}>{{ '{:,}'.format(n) }}</option>
-      {% endfor %}
-      <option value="all" {{ 'selected' if limit is none else '' }}>show all</option>
-    </select>
-  </label>
-  <label style="flex:1; min-width:200px">search
-    <input name="q" value="{{ q or '' }}" placeholder="ticker or title">
-  </label>
-  <button type="submit">apply</button>
-</form>
-
-<form class="rows" method="post" action="/manage/delete" onsubmit="return confirm('Delete the selected markets and all their candles?')">
-  {% set got = rows | selectattr('candles') | list | length %}
-  <p>{{ '{:,}'.format(rows|length) }} shown &mdash;
-     <b class="okc">{{ '{:,}'.format(got) }} with candles</b>,
-     {{ '{:,}'.format(rows|length - got) }} without{% if limit is none %}
-     <span class="meta">(everything matching the filters)</span>{% endif %}
-     &middot; <a href="#" onclick="document.querySelectorAll('.pick').forEach(c=>c.checked=true);return false">select all</a>
-     &middot; <a href="#" onclick="document.querySelectorAll('.pick').forEach(c=>c.checked=false);return false">none</a>
-     &middot; <button type="submit">delete selected</button></p>
-  <table id="mtable">
-    <tr>
-      <th></th><th class="n">#</th><th>market</th><th>category</th><th>state</th>
-      <th>data</th><th>opened</th><th>closes</th><th class="n">candles</th>
-      <th>data from</th><th>data to</th><th class="n">volume</th>
-    </tr>
-    {% for r in rows %}{{ row_html(r, loop.index) }}{% endfor %}
-  </table>
-  {% if more %}
-    <div class="sentinel" id="more">load more</div>
-    <script>
-    (function () {
-      var el = document.getElementById('more');
-      var tbl = document.getElementById('mtable');
-      var offset = {{ rows|length }}, busy = false, done = false;
-      var qs = {{ feed_qs|tojson }};
-
-      function load() {
-        if (busy || done) return;
-        busy = true;
-        el.textContent = 'loading\u2026';
-        fetch('/manage/rows?' + qs + '&offset=' + offset)
-          .then(function (r) { return r.json(); })
-          .then(function (d) {
-            if (!d.html) { done = true; el.textContent = 'end of list'; return; }
-            tbl.insertAdjacentHTML('beforeend', d.html);
-            offset += d.count;
-            busy = false;
-            el.textContent = d.count < d.page ? 'end of list' : 'load more';
-            if (d.count < d.page) done = true;
-            else near();          // keep filling while the sentinel is visible
-          })
-          .catch(function () { busy = false; el.textContent = 'load more (retry)'; });
-      }
-      function near() {
-        var b = el.getBoundingClientRect();
-        if (b.top <= (window.innerHeight || 0) + 400) load();
-      }
-      window.addEventListener('scroll', near, {passive: true});
-      window.addEventListener('resize', near, {passive: true});
-      el.addEventListener('click', load);
-      near();
-    })();
-    </script>
-  {% endif %}
-</form>
-
-</main>
-"""
-
 
 HOME_PAGE = """
 <!doctype html>
@@ -2118,44 +1822,39 @@ HOME_PAGE = """
     <p class="help">Binary yes/no contracts. Browse by category, strike type or status.</p>
     <div class="rows"><b>{{ '{:,}'.format(counts.kalshi_markets) }}</b> markets &middot;
       <b>{{ '{:,}'.format(counts.kalshi_series) }}</b> series &middot;
-      <b>{{ '{:,}'.format(counts.kalshi_candles) }}</b> candles</div>
+      <b>{{ '{:,}'.format(counts.kalshi_events) }}</b> events</div>
   </a>
   <a class="card p" href="/table/poly_markets?dim=category">
     <h3>Polymarket markets</h3>
     <p class="help">The same idea on-chain. Grouped under events rather than series.</p>
     <div class="rows"><b>{{ '{:,}'.format(counts.poly_markets) }}</b> markets &middot;
-      <b>{{ '{:,}'.format(counts.poly_events) }}</b> events &middot;
-      <b>{{ '{:,}'.format(counts.poly_candles) }}</b> candles</div>
+      <b>{{ '{:,}'.format(counts.poly_events) }}</b> events</div>
+  </a>
+  <a class="card" href="/pairs">
+    <h3>Pairs</h3>
+    <p class="help">The same market on both venues: which outcome pays when, how each
+       settles, both prices side by side, and a review button for each.</p>
+    <div class="rows"><b>{{ '{:,}'.format(counts.market_links) }}</b> pairs</div>
   </a>
   <a class="card" href="/visualise">
-    <h3>Visualise</h3>
-    <p class="help">Candlestick chart for any market whose candles are downloaded,
-       bucketed to a readable number of bars.</p>
-  </a>
-  <a class="card" href="/manage">
-    <h3>Manage data</h3>
-    <p class="help">What is downloaded, what is still active, what has expired &mdash; and
-       delete or refresh markets you no longer need.</p>
+    <h3>Charts</h3>
+    <p class="help">A candlestick chart of any market, its candles downloaded from the
+       venue as it opens; two markets drawn together.</p>
   </a>
   <a class="card" href="/stats">
-    <h3>Coverage stats</h3>
-    <p class="help">Both venues side by side: events, markets by sector, candles downloaded,
-       and how many there would be in total.</p>
+    <h3>Catalogue</h3>
+    <p class="help">Both venues side by side: series, events and markets, markets by
+       sector, and the pairs by how they were matched.</p>
   </a>
   <a class="card" href="/status">
     <h3>Status</h3>
-    <p class="help">Everything happening now, in one place: live ingestion, the backfill,
-       both venues' budgets, Polymarket's trade feed, the database and the API.</p>
+    <p class="help">Everything happening now, in one place: when each venue was last read,
+       the pairs and the scanner, both venues' budgets, the database and the API.</p>
   </a>
   <a class="card" href="/docs">
     <h3>Docs</h3>
     <p class="help">How it all works and why: the architecture, every decision, and the
        API with examples.</p>
-  </a>
-  <a class="card" href="/table/kalshi_candles?dim=category">
-    <h3>Candles</h3>
-    <p class="help">Price history per market. Anything not downloaded yet has a
-       button to fetch it on demand.</p>
   </a>
 </div>
 
@@ -2175,9 +1874,10 @@ HOME_PAGE = """
       <td colspan="2">Both quote 0&ndash;1, and that number is the implied probability.
         43&cent; means the market thinks 43%.</td></tr>
   <tr><td>Candles</td>
-      <td>Real OHLCV, with volume and open interest per bar, from Kalshi.</td>
-      <td>Real OHLCV made here from every trade (Polymarket has no candle API):
-          volume in shares, notional in USDC, and the trade count per bar.</td></tr>
+      <td>Real OHLCV, with volume and open interest per bar, from Kalshi's candle endpoint,
+          downloaded when a chart opens.</td>
+      <td>Real OHLCV made here from the market's trades when a chart opens (Polymarket
+          has no candle API): volume in shares.</td></tr>
 </table>
 
 </div></details>
@@ -2217,321 +1917,6 @@ odds / expiry filter.</p>
 </div></details>
 </main>
 """
-
-
-# The column each venue's markets are sorted by, newest or largest first. Each
-# has an index in that order (schema.sql), so a page of /manage reads a few
-# hundred rows of it rather than sorting all four million markets.
-MANAGE_SORTS = {"volume": ("m.volume", "p.volume"),
-                "close": ("m.close_time", "p.end_date"),
-                "open": ("m.open_time", None)}
-MANAGE_KALSHI = """
-    SELECT 'kalshi' AS venue, m.ticker AS id, m.title, e.category,
-           m.close_time > now() AS active,
-           to_char(m.open_time, 'YYYY-MM-DD HH24:MI') AS opened,
-           to_char(m.close_time, 'YYYY-MM-DD HH24:MI') AS closes,
-           m.volume, c.n AS candles, to_char(c.first_ts, 'YYYY-MM-DD HH24:MI') AS first,
-           to_char(c.last_ts, 'YYYY-MM-DD HH24:MI') AS last, {key} AS k
-    FROM {source}
-    JOIN kalshi_events e USING (event_ticker)
-    WHERE {where} ORDER BY {order} LIMIT %s"""
-MANAGE_POLY = """
-    SELECT 'poly' AS venue, p.condition_id AS id, p.question AS title, e.category,
-           p.closed IS NOT TRUE AS active, NULL AS opened,
-           to_char(p.end_date, 'YYYY-MM-DD HH24:MI') AS closes,
-           p.volume, c.n AS candles, to_char(c.first_ts, 'YYYY-MM-DD HH24:MI') AS first,
-           to_char(c.last_ts, 'YYYY-MM-DD HH24:MI') AS last, {key} AS k
-    FROM {source}
-    LEFT JOIN poly_events e USING (event_id)
-    WHERE {where} ORDER BY {order} LIMIT %s"""
-
-
-def _manage_rows(venue, state, category, sort, q, limit, offset=0):
-    """One page of markets, with their candle coverage.
-
-    Each venue gives its best offset + limit rows in the page's order, walking
-    an index; the page is the merge of the two. Sorted by candles, the markets
-    with candles come from the counts views (indexed by count); those without
-    are read only when the page gets past the last market with candles."""
-    counts_ready()
-    like = f"%{q}%" if q else None
-    n = offset + limit
-    with_parts, without_parts, parts = [], [], []
-
-    def part(into, template, source, key, order, cond, args):
-        into.append((template.format(source=source, key=key, order=order,
-                                     where=" AND ".join(cond)), args + [n]))
-
-    for v, template, key_col, title, cid, counts, closed in (
-            ("kalshi", MANAGE_KALSHI, "m.ticker", "m.title", "m.ticker", "kalshi_candle_counts",
-             "m.close_time <= now()"),
-            ("poly", MANAGE_POLY, "p.condition_id", "p.question", "p.condition_id",
-             "poly_candle_counts", "p.closed IS TRUE")):
-        if venue not in ("both", v):
-            continue
-        markets = "kalshi_markets m" if v == "kalshi" else "poly_markets p"
-        idcol = key_col.split(".")[1]
-        join = f"c.{idcol} = {key_col}"
-        cond, args = ["true"], []
-        if category:
-            cond.append("e.category = %s"); args.append(category)
-        if q:
-            cond.append(f"({cid} ILIKE %s OR {title} ILIKE %s)"); args += [like, like]
-        if state == "active":
-            cond.append(f"NOT ({closed})")
-        elif state == "expired":
-            cond.append(closed)
-        # "Has candles" asked as EXISTS: as a filter on a LEFT JOIN the planner
-        # expects almost no rows without candles, and sorts all of them.
-        has = f"EXISTS (SELECT 1 FROM {counts} x WHERE x.{idcol} = {key_col})"
-        with_counts = f"{counts} c JOIN {markets} ON {join}"
-        with_any = f"{markets} LEFT JOIN {counts} c ON {join}"
-        no_counts = (f"{markets} CROSS JOIN LATERAL (SELECT NULL::bigint AS n,"
-                     " NULL::timestamptz AS first_ts, NULL::timestamptz AS last_ts) c")
-        if sort == "candles":
-            # (counts_n_idx is (n DESC, id): the order must be exactly that)
-            if state != "nodata":
-                part(with_parts, template, with_counts, "c.n", f"c.n DESC, c.{idcol}", cond, args)
-            if state != "withdata":
-                part(without_parts, template, no_counts, "NULL::bigint", key_col,
-                     cond + [f"NOT {has}"], args)
-            continue
-        key = MANAGE_SORTS[sort][0 if v == "kalshi" else 1]
-        extra = {"withdata": [has], "nodata": [f"NOT {has}"]}.get(state, [])
-        if key:
-            part(parts, template, with_any, key, f"{key} DESC NULLS LAST, {key_col}",
-                 cond + extra, args)
-        else:                       # Polymarket has no open time: its markets by id
-            part(parts, template, with_any, "NULL::timestamptz", key_col, cond + extra, args)
-
-    def page(chosen, order, count, skip):
-        if not chosen or count <= 0:
-            return []
-        # A stable tiebreak keeps paging from repeating or skipping rows when
-        # the sort column has ties (it usually does -- volume 0, no candles).
-        sql = ("SELECT * FROM (" + " UNION ALL ".join(f"({s})" for s, _ in chosen)
-               + f") x ORDER BY {order}, id LIMIT %s OFFSET %s")
-        return db.query(sql, tuple(a for _, args in chosen for a in args) + (count, skip))
-
-    if sort == "candles":
-        rows = page(with_parts, "candles DESC", n, 0)
-        if len(rows) < n:           # past the last market with candles
-            rows += page(without_parts, "id", n - len(rows), 0)
-        rows = rows[offset:n]
-    else:
-        order = {"volume": "volume DESC NULLS LAST", "close": "k DESC NULLS LAST",
-                 "open": "k DESC NULLS LAST"}[sort]
-        rows = page(parts, order, limit, offset)
-
-    # Kalshi's short outcome name lives in the stored listing; read it only for
-    # the rows shown, not for every market the query sorted.
-    ids = [r["id"] for r in rows if r["venue"] == "kalshi"]
-    if ids:
-        names = {r["ticker"]: r["sub"] for r in db.query(
-            "SELECT ticker, raw->>'yes_sub_title' AS sub FROM kalshi_markets"
-            " WHERE ticker = ANY(%s)", (ids,))}
-        for r in rows:
-            if r["venue"] == "kalshi" and names.get(r["id"]):
-                r["title"] = names[r["id"]]
-    return rows
-
-
-def _manage_summary():
-    return db.query("""
-        SELECT (SELECT count(*) FROM kalshi_markets) k_markets,
-               (SELECT count(*) FROM kalshi_candle_counts) k_with,
-               (SELECT count(*) FROM poly_markets) p_markets,
-               (SELECT count(*) FROM poly_candle_counts) p_with,
-               (SELECT count(*) FROM kalshi_markets WHERE close_time > now())
-             + (SELECT count(*) FROM poly_markets WHERE closed IS NOT TRUE) active,
-               (SELECT count(*) FROM kalshi_markets WHERE close_time <= now())
-             + (SELECT count(*) FROM poly_markets WHERE closed IS TRUE) expired,
-               pg_size_pretty(pg_database_size(current_database())) size""")[0]
-
-
-@app.route("/manage")
-def manage():
-    venue = request.args.get("venue", "both")
-    state = request.args.get("state", "all")
-    category = request.args.get("category") or None
-    sort = request.args.get("sort", "candles")
-    q = (request.args.get("q") or "").strip()
-    raw_limit = request.args.get("limit", "300")
-    if raw_limit == "all":
-        limit = None          # no cap -- the whole filtered set
-    else:
-        try:
-            limit = min(int(raw_limit), 3000)
-        except ValueError:
-            limit = 300
-
-    counts_ready()
-    s = _cached(("manage summary",), 900, _manage_summary)
-
-    categories = _cached(("manage categories",), 600, lambda: [r["c"] for r in db.query("""
-        SELECT DISTINCT category AS c FROM kalshi_events WHERE category IS NOT NULL
-        UNION SELECT DISTINCT category FROM poly_events WHERE category IS NOT NULL
-        ORDER BY c""")])
-
-    # Render one page; the rest arrives as the sentinel scrolls into view.
-    page = PAGE_ROWS if limit is None else min(limit, PAGE_ROWS)
-    rows = _manage_rows(venue, state, category, sort, q, page)
-    more = len(rows) == page and (limit is None or limit > page)
-
-    feed_qs = urlencode({"venue": venue, "state": state, "category": category or "",
-                         "sort": sort, "q": q,
-                         "limit": "all" if limit is None else limit})
-
-    return render_template_string(
-        MANAGE_PAGE, s=s, categories=categories, rows=rows, more=more,
-        feed_qs=feed_qs, total_cap=limit,
-        venue=venue, state=state, category=category, sort=sort, q=q, limit=limit,
-        msg=request.args.get("msg"), refresh=request.args.get("refresh"),
-        refresh_job=(JOBS.get(f"refresh:{request.args.get('refresh')}")
-                     if request.args.get("refresh") else None))
-
-
-@app.route("/manage/rows")
-def manage_rows():
-    """Next page of manage rows, rendered server-side and appended by the page."""
-    venue = request.args.get("venue", "both")
-    state = request.args.get("state", "all")
-    category = request.args.get("category") or None
-    sort = request.args.get("sort", "candles")
-    q = (request.args.get("q") or "").strip()
-    raw_limit = request.args.get("limit", "all")
-    cap = None if raw_limit == "all" else int(raw_limit)
-    offset = int(request.args.get("offset", 0))
-
-    page = PAGE_ROWS if cap is None else max(0, min(PAGE_ROWS, cap - offset))
-    if page == 0:
-        return jsonify({"html": "", "count": 0, "page": PAGE_ROWS})
-
-    rows = _manage_rows(venue, state, category, sort, q, page, offset)
-    tmpl = app.jinja_env.from_string(
-        MANAGE_ROW + "{% for r in rows %}{{ row_html(r, offset + loop.index) }}{% endfor %}")
-    return jsonify({"html": tmpl.render(rows=rows, offset=offset),
-                    "count": len(rows), "page": page})
-
-
-# Refreshing the catalogue runs the same sync the live collector does, which
-# takes from a minute to several, so it runs as a background job like the
-# candle downloads. Perpetuals are not collected live, so they still go
-# through their scraper and the loader.
-REFRESH_JOBS = {"kalshi_crypto": "kalshi markets (crypto)",
-                "kalshi_all": "kalshi markets",
-                "poly": "polymarket markets"}
-
-
-def _refresh_steps(which):
-    import catalogue
-    return {"kalshi_crypto": [lambda: catalogue.sync_kalshi(categories=["Crypto"])],
-            "kalshi_all": [catalogue.sync_series, catalogue.sync_kalshi],
-            "poly": [catalogue.sync_poly]}[which]
-
-
-def _run_refresh(job_id, which):
-    started = time.monotonic()
-    try:
-        for step in _refresh_steps(which):
-            with JOBS_LOCK:
-                JOBS[job_id] = {"state": "running",
-                                "message": f"refreshing {REFRESH_JOBS[which]}\u2026"}
-            step()
-        elapsed = time.monotonic() - started
-        with JOBS_LOCK:
-            JOBS[job_id] = {"state": "done",
-                            "message": f"refreshed in {elapsed/60:.1f} min"}
-    except Exception as exc:
-        with JOBS_LOCK:
-            JOBS[job_id] = {"state": "error", "message": f"{type(exc).__name__}: {exc}"}
-
-
-@app.route("/manage/refresh", methods=["POST"])
-def manage_refresh():
-    which = request.form.get("which", "poly")
-    if which not in REFRESH_JOBS:
-        return redirect("/manage?msg=unknown+refresh+target")
-    job_id = f"refresh:{which}"
-    with JOBS_LOCK:
-        running = JOBS.get(job_id, {}).get("state") == "running"
-        if not running:
-            JOBS[job_id] = {"state": "running", "message": "starting\u2026"}
-    if not running:
-        threading.Thread(target=_run_refresh, args=(job_id, which), daemon=True).start()
-    return redirect(f"/manage?refresh={which}")
-
-
-@app.route("/manage/delete", methods=["POST"])
-def manage_delete():
-    """Remove the ticked markets and everything hanging off them."""
-    picked = request.form.getlist("id")
-    kalshi = [p.split(":", 1)[1] for p in picked if p.startswith("kalshi:")]
-    poly = [p.split(":", 1)[1] for p in picked if p.startswith("poly:")]
-
-    removed = 0
-    with connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(store.UNLIMITED_DECOMPRESSION)
-            if kalshi:
-                cur.execute("DELETE FROM kalshi_candles WHERE ticker = ANY(%s)", (kalshi,))
-                cur.execute("DELETE FROM kalshi_markets WHERE ticker = ANY(%s)", (kalshi,))
-                removed += cur.rowcount
-            if poly:
-                cur.execute("DELETE FROM poly_candles WHERE condition_id = ANY(%s)", (poly,))
-                cur.execute("DELETE FROM poly_trades WHERE condition_id = ANY(%s)", (poly,))
-                cur.execute("DELETE FROM poly_dirty WHERE condition_id = ANY(%s)", (poly,))
-                cur.execute("DELETE FROM poly_markets WHERE condition_id = ANY(%s)", (poly,))
-                removed += cur.rowcount
-    return redirect(f"/manage?msg={quote(f'deleted {removed} markets and their candles')}")
-
-
-@app.route("/manage/purge", methods=["POST"])
-def manage_purge():
-    """Drop everything that closed before the cutoff."""
-    try:
-        days = int(request.form.get("days", 30))
-    except ValueError:
-        days = 0
-    if days < 1:
-        # 0 or less would put the cutoff at or after now: every market.
-        return redirect("/manage?msg=" + quote("nothing deleted: days must be 1 or more"))
-    venue = request.form.get("venue", "both")
-    candles_only = request.form.get("candles_only") == "1"
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-
-    counts = {"kalshi candles": 0, "kalshi markets": 0,
-              "poly candles": 0, "poly markets": 0}
-    # Polymarket's end_date is nominal -- markets trade on past it -- so there
-    # a market must also be marked closed, as in store.prune.
-    old_poly = "(SELECT condition_id FROM poly_markets WHERE closed IS TRUE AND end_date < %s)"
-    with connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(store.UNLIMITED_DECOMPRESSION)
-            if venue in ("both", "kalshi"):
-                cur.execute("DELETE FROM kalshi_candles WHERE ticker IN"
-                            " (SELECT ticker FROM kalshi_markets WHERE close_time < %s)", (cutoff,))
-                counts["kalshi candles"] = cur.rowcount
-                if not candles_only:
-                    cur.execute("DELETE FROM kalshi_markets WHERE close_time < %s", (cutoff,))
-                    counts["kalshi markets"] = cur.rowcount
-            if venue in ("both", "poly"):
-                cur.execute(f"DELETE FROM poly_candles WHERE condition_id IN {old_poly}",
-                            (cutoff,))
-                counts["poly candles"] = cur.rowcount
-                # A market kept without its candles has no last price either
-                # (one deleted with them goes from poly_last_price by cascade).
-                cur.execute(f"DELETE FROM poly_last_price WHERE condition_id IN {old_poly}",
-                            (cutoff,))
-                if not candles_only:
-                    cur.execute(f"DELETE FROM poly_trades WHERE condition_id IN {old_poly}",
-                                (cutoff,))
-                    cur.execute("DELETE FROM poly_markets WHERE closed IS TRUE AND end_date < %s",
-                                (cutoff,))
-                    counts["poly markets"] = cur.rowcount
-
-    summary = ", ".join(f"{v:,} {k}" for k, v in counts.items() if v)
-    return redirect(f"/manage?msg={quote('deleted ' + (summary or 'nothing'))}")
 
 
 STATUS_PAGE = """
@@ -2613,106 +1998,92 @@ STATUS_PAGE = """
   section below opens to its charts and tables and stays as you left it. The page refreshes itself
   every 30 seconds; &ldquo;window&rdquo; sets how far back the charts go.</p>
 <div id="live">
-<div class="jump"><a href="#" onclick="return pmFoldAll(true)">open all</a><a href="#" onclick="return pmFoldAll(false)">close all</a><span class="muted">|&nbsp;&nbsp;</span><a href="#klive">Kalshi live</a><a href="#backfill">Kalshi backfill</a><a href="#budget">Kalshi budget</a><a href="#poly">Polymarket history</a><a href="#check">daily check</a><a href="#discovery">Kalshi scans</a><a href="#database">database</a><a href="#api">API</a></div>
-
-<h4 class="vhead"><span class="vtag k">Kalshi</span>live candles from Kalshi's candle endpoint</h4>
-<div class="tiles k">
-  {% set k_partly = c.down and c.live and c.live.behind < 900 %}
-  <div class="tile {{ 'warn' if k_partly else 'bad' if c.down else 'good' }}"><b>{{ 'partly down' if k_partly else 'down' if c.down else 'up' }}</b>
-    <span>Kalshi API{% if k_partly %} &middot; new connections failing since {{ c.down }}; open ones still read{% elif c.down %} &middot; since {{ c.down }}{% endif %}</span></div>
-  <div class="tile {{ 'good' if c.live and c.live.behind < 240 else 'warn' if c.live and c.live.behind < 900 else 'bad' }}">
-    <b>{{ (c.live.behind|string + ' s') if c.live else '—' }}</b><span>live candles behind the clock</span></div>
-  <div class="tile"><b>{{ '{:,}'.format(c.live.candles) if c.live else '—' }}</b>
-    <span>candles in live's last cycle{% if c.live %} &middot; {{ c.live.seconds }} s{% endif %}</span></div>
-  <div class="tile"><b>{{ '{:,}'.format(c.hot.n) if c.hot else '—' }}</b><span>hot markets, fetched every minute</span></div>
-  <div class="tile {{ 'warn' if c.factor and c.factor < 1 else '' }}"><b>{{ c.used_now }}<span style="font-size:14px;color:var(--faint)"> / {{ c.limit }}</span></b>
-    <span>requests last minute{% if c.factor and c.factor < 1 %} &middot; cut to {{ '%.0f'|format(100 * c.factor) }}%{% endif %}</span></div>
-  <div class="tile {{ 'good' if bf.left == 0 else '' }}"><b>{{ ('%.1f'|format(bf.pct) + '%') if bf.left is not none else '—' }}</b><span>of markets have their history</span></div>
-  <div class="tile"><b>{{ d.candles }}</b><span>candles stored</span></div>
-  <div class="tile"><b>{{ d.markets }}</b><span>markets &middot; {{ d.open }} open</span></div>
+<div class="jump"><a href="#" onclick="return pmFoldAll(true)">open all</a><a href="#" onclick="return pmFoldAll(false)">close all</a><span class="muted">|&nbsp;&nbsp;</span><a href="#catalogue">catalogue</a><a href="#pairs">pairs and scanner</a><a href="#downloads">downloads</a><a href="#check">daily check</a><a href="#budget">budgets</a><a href="#database">database</a><a href="#api">API</a></div>
+{% for v in venues %}
+<h4 class="vhead"><span class="vtag {{ 'k' if v.key == 'kalshi' else 'p' }}">{{ v.name }}</span>the catalogue: every market, read again about every minute</h4>
+<div class="tiles {{ 'k' if v.key == 'kalshi' else 'p' }}">
+  <div class="tile {{ 'bad' if v.down else 'good' }}"><b>{{ 'down' if v.down else 'up' }}</b>
+    <span>{{ v.name }} API{% if v.route %} &middot; {{ 'through the VPN' if v.route == 'vpn' else 'direct' }}{% endif %}{% if v.down %} &middot; since {{ v.down }}{% endif %}</span></div>
+  <div class="tile {{ 'good' if v.age is not none and v.age < 900 else 'warn' if v.age is not none and v.age < 7200 else 'bad' }}">
+    <b>{{ v.age_text }}</b><span>since its open markets were last read in full{% if v.took %} &middot; a read takes {{ v.took }}{% endif %}</span></div>
+  <div class="tile"><b>{{ v.markets }}</b><span>markets &middot; {{ v.open }} open</span></div>
+  <div class="tile"><b>{{ v.paired }}</b><span>paired with {{ 'Polymarket' if v.key == 'kalshi' else 'Kalshi' }}</span></div>
+  <div class="tile {{ 'warn' if v.factor and v.factor < 1 else '' }}"><b>{{ v.used }}<span style="font-size:14px;color:var(--faint)"> / {{ v.limit }}</span></b>
+    <span>requests last minute{% if v.factor and v.factor < 1 %} &middot; cut to {{ '%.0f'|format(100 * v.factor) }}%{% endif %}</span></div>
 </div>
-<h4 class="vhead"><span class="vtag p">Polymarket</span>every trade from the data API; candles made from them</h4>
-<div class="tiles p">
-  {% set p_partly = p.down and p.recent and p.behind is not none and p.behind < 600 %}
-  <div class="tile {{ 'warn' if p_partly else 'bad' if p.down else 'good' }}"><b>{{ 'partly down' if p_partly else 'down' if p.down else 'up' }}</b>
-    <span>Polymarket API &middot; {{ 'through the VPN' if p.route == 'vpn' else 'direct' }}{% if p_partly %} &middot; new connections failing since {{ p.down }}; the open feed still reads{% elif p.down %} &middot; since {{ p.down }}{% endif %}</span></div>
-  <div class="tile {{ 'good' if p.behind is not none and p.behind < 600 else 'warn' if p.behind is not none and p.behind < 1800 else 'bad' if p.behind is not none else '' }}">
-    <b>{{ (p.behind|string + ' s') if p.behind is not none else '—' }}</b><span>trade feed behind the clock &middot; claimed 30 s behind its newest trade</span></div>
-  <div class="tile"><b>{{ '{:,}'.format(p.recent) if p.recent is not none else '—' }}</b><span>trades stored in the last 5 min</span></div>
-  <div class="tile {{ 'warn' if p.behind_markets else '' }}"><b>{{ '{:,}'.format(p.behind_markets) if p.behind_markets is not none else '—' }}</b><span>markets to catch up after a gap</span></div>
-  <div class="tile {{ 'warn' if p.waiting and p.waiting > 5000 else '' }}"><b>{{ '{:,}'.format(p.waiting) if p.waiting is not none else '—' }}</b><span>minutes waiting for their candle</span></div>
-  <div class="tile"><b>{{ p.used }}<span style="font-size:14px;color:var(--faint)"> / {{ p.limit }}</span></b><span>requests last minute</span></div>
-  <div class="tile {{ 'good' if p.tracked and p.left == 0 else '' }}"><b>{{ ('%.1f'|format(p.pct) + '%') if p.tracked else '—' }}</b><span>of markets have their history</span></div>
-  <div class="tile"><b>{{ p.trades or '—' }}</b><span>trades stored</span></div>
-</div>
-<h4 class="vhead"><span class="vtag s">Server</span>shared by both venues</h4>
+{% endfor %}
+<h4 class="vhead"><span class="vtag s">Server</span>pairs, the scanner, downloads, the database</h4>
 <div class="tiles">
+  <div class="tile"><b>{{ pr.linked }}</b><span>pairs &middot; {{ pr.new_today }} new in the last day</span></div>
+  <div class="tile {{ 'warn' if pr.unreviewed else '' }}"><b>{{ '{:,}'.format(pr.unreviewed) }}</b><span>pairs not reviewed yet</span></div>
+  <div class="tile {{ 'good' if sc.age is not none and sc.age < 1800 else 'warn' if sc.age is not none else '' }}"><b>{{ sc.age_text }}</b>
+    <span>since the scanner's last round &middot; {{ sc.after_fees }} findings after fees</span></div>
+  <div class="tile"><b>{{ dl.markets }}</b><span>markets' candles in the cache &middot; {{ dl.memory }}</span></div>
   <div class="tile"><b>{{ d.size }}</b><span>database on disk</span></div>
-  <div class="tile"><b>{{ d.connections }}</b><span>database connections in use</span></div>
   {% if not missing %}
-  <div class="tile"><b>{{ '{:,}'.format(t.n) }}</b><span>requests to our API &middot; {{ window }}</span></div>
-  <div class="tile {{ 'bad' if t.errors else 'good' }}"><b>{{ '{:,}'.format(t.errors) }}</b>
-    <span>our API errors &middot; typical {{ ms(t.p50) }}</span></div>
+  <div class="tile {{ 'bad' if t.errors else 'good' }}"><b>{{ '{:,}'.format(t.n) }}</b>
+    <span>requests to our API &middot; {{ window }} &middot; {{ '{:,}'.format(t.errors) }} errors</span></div>
   {% endif %}
 </div>
-
-<details class="fold" id="klive"><summary><span class="vtag k">Kalshi</span>Live candles <small class="help">live.py: hot markets every minute, others once they trade</small></summary><div class="in">
+<details class="fold" id="catalogue"><summary><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Catalogue <small class="help">discover.py reads every open market on each venue, each on its own clock; closed ones every 15 min; markets closed over {{ retention }} days ago are pruned</small></summary><div class="in">
+<div class="col scroll">
+  <table>
+    <tr><th class="l">venue</th><th>open list last read</th><th>a read takes</th><th>closed markets last taken in</th><th>series list</th></tr>
+    {% for v in venues %}
+    <tr><td class="l">{{ v.name }}</td><td>{{ v.age_text }} ago</td><td>{{ v.took or '—' }}</td>
+        <td>{{ v.closed_age or '—' }}</td><td>{{ v.series_age or '' }}</td></tr>
+    {% endfor %}
+  </table>
+  <p class="muted" style="font-size:13px">Every market, event and series the venues list, with its rules, close time,
+    last price and volume. Nothing about a market's trading history is stored: its candles are downloaded when
+    its page or chart opens. <a href="/stats">The catalogue by sector &rarr;</a></p>
+</div>
+</div></details>
+<details class="fold" id="pairs"><summary><span class="vtag s">Server</span>Pairs and the scanner <small class="help">links.py finds the same market on both venues; scan.py prices them every few minutes</small></summary><div class="in">
 <div class="two">
   <div class="col">
-    <h4>Candles written per minute</h4>
-    {{ m.candles_chart|safe }}
-    <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+    <h4>Pairs by how they were matched <small><a href="/pairs">all pairs &rarr;</a></small></h4>
+    <table>
+      <tr><th class="l">matched on</th><th>pairs</th><th>confirmed</th><th>not reviewed</th><th>rejected</th></tr>
+      {% for r in pr.methods %}
+      <tr><td class="l">{{ r.method }}</td><td>{{ '{:,}'.format(r.n) }}</td><td>{{ '{:,}'.format(r.confirmed) }}</td>
+          <td>{{ '{:,}'.format(r.auto) }}</td><td>{{ '{:,}'.format(r.rejected) }}</td></tr>
+      {% else %}<tr><td colspan="5" class="muted">no pairs yet</td></tr>{% endfor %}
+    </table>
+    <div class="muted" style="font-size:13px;margin-top:6px">matcher last saw a pair {{ pr.seen }} &middot;
+      {{ pr.records }} markets have a search record{% if pr.no_record %} &middot; {{ pr.no_record }} open ones still without{% endif %}</div>
   </div>
   <div class="col">
-    <h4>Seconds behind the clock <small>about 120 s is normal</small></h4>
-    {{ m.behind_chart|safe }}
-    <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+    <h4>The scanner <small><a href="/scan">findings &rarr;</a></small></h4>
+    {% if sc.age is not none %}
+    <table>
+      <tr><td class="l">last round</td><td>{{ sc.age_text }} ago, took {{ sc.took }}</td></tr>
+      <tr><td class="l">pairs priced</td><td>{{ sc.pairs }}</td></tr>
+      <tr><td class="l">sets and ladders checked</td><td>{{ sc.sets }} &middot; {{ sc.ladders }}</td></tr>
+      <tr><td class="l">findings</td><td>{{ sc.findings }} &middot; {{ sc.after_fees }} after fees</td></tr>
+      {% if sc.problems %}<tr><td class="l">problems</td><td class="wrap" style="word-break:normal">{{ sc.problems }}</td></tr>{% endif %}
+    </table>
+    {% else %}<span class="muted">no round recorded yet</span>{% endif %}
   </div>
 </div>
-
 </div></details>
-<details class="fold" id="backfill"><summary><span class="vtag k">Kalshi</span>Backfill <small class="help">backfill.py: every market's history, on leftover budget</small></summary><div class="in">
-<div class="col">
-  {% if bf.left is not none %}
-  <div class="two" style="gap:24px;align-items:center">
-    <div>
-      <div class="big">{{ '%.1f'|format(bf.pct) }}% <span style="font-size:14px;font-weight:normal;color:var(--muted)">of markets have their history</span></div>
-      <div class="progress"><div style="width:{{ bf.pct }}%"></div></div>
-      <div class="muted" style="font-size:13px;margin-top:6px">{{ '{:,}'.format(bf.left) }} markets left &middot; {{ bf.pace|safe }}</div>
-    </div>
-    <div><h4 style="margin:0 0 4px;font-size:13px">Markets still to fetch</h4>{{ bf.chart|safe }}</div>
-  </div>
-  {% else %}<span class="muted">no count yet: the first appears within ten minutes of the viewer starting</span>{% endif %}
-  <h4 style="margin-top:14px">Backfill requests per minute</h4>
-  {{ m.backfill_chart|safe }}
-  <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+<details class="fold" id="downloads"><summary><span class="vtag s">Server</span>Downloads <small class="help">candles fetched from the venues when a page or the API asks, kept in Redis a while (an open market's 6 hours, a closed one's a week)</small></summary><div class="in">
+<div class="col scroll">
+  <table>
+    <tr><th class="l">market</th><th class="l">state</th><th>when</th></tr>
+    {% for j in dl.jobs %}
+    <tr><td class="l"><a href="/table/{{ 'poly' if j.id.startswith('0x') else 'kalshi' }}_candles?ticker={{ j.id|urlencode }}">{{ j.id[:60] }}</a></td>
+        <td class="l {{ 's5' if j.state == 'error' else 's2' if j.state == 'done' else '' }}">{{ j.message }}</td><td>{{ j.when }}</td></tr>
+    {% else %}<tr><td colspan="3" class="muted">no downloads from this page since the viewer started</td></tr>{% endfor %}
+  </table>
+  <div class="muted" style="font-size:13px;margin-top:6px">{{ dl.markets }} markets' candles held in the cache, {{ dl.memory }} of Redis in use in all.
+    The API's downloads share the cache.</div>
 </div>
-
 </div></details>
-<details class="fold" id="budget"><summary><span class="vtag k">Kalshi</span>Request budget <small class="help">every program together &middot; dashed line = the limit</small></summary><div class="in">
-<div class="col">
-  {{ m.budget_chart|safe }}
-  <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
-  <div class="legend">{% for name, colour in m.legend %}<i style="background:{{ colour }}"></i>{{ name }}{% endfor %}
-    {% if m.down %}<i style="background:var(--down)"></i>Kalshi unreachable{% endif %}</div>
-</div>
-
-</div></details>
-<details class="fold" id="poly"><summary><span class="vtag p">Polymarket</span>History <small class="help">trades.py reads each market's past trades; aggregate.py makes the candles</small></summary><div class="in">
-<div class="col">
-  {% if p.tracked %}
-  <div class="big">{{ '%.1f'|format(p.pct) }}% <span style="font-size:14px;font-weight:normal;color:var(--muted)">of Polymarket markets have their history</span></div>
-  <div class="progress"><div style="width:{{ p.pct }}%"></div></div>
-  <div class="muted" style="font-size:13px;margin-top:6px">{{ '{:,}'.format(p.left) }} markets left, about one request each &middot;
-    {{ p.trades }} trades stored</div>
-  {% else %}<span class="muted">no Polymarket markets tracked yet: discovery adds them on its next pass</span>{% endif %}
-</div>
-
-</div></details>
-<details class="fold" id="check" open><summary><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Daily check <small class="help">check.py, every day at 09:00 UTC: is yesterday's data right, complete and current?</small></summary><div class="in">
+<details class="fold" id="check" open><summary><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Daily check <small class="help">check.py, every day at 09:00 UTC: is the catalogue current, do downloads work, are the pairs and the scanner moving?</small></summary><div class="in">
 <div class="col scroll">
   {% if checks %}
-  <div class="muted" style="font-size:13px;margin-bottom:6px">last run {{ when(checks[0].run_at) }} &middot; pushed to your phone through ntfy</div>
+  <div class="muted" style="font-size:13px;margin-bottom:6px">last run {{ when(checks[0].run_at) }} &middot; failures pushed to your phone through ntfy</div>
   <table>
     {% for r in checks %}
     <tr><td><span class="chk chk-{{ r.status }}">{{ r.status }}</span></td><td>{{ r.name }}</td>
@@ -2721,26 +2092,32 @@ STATUS_PAGE = """
   </table>
   {% else %}<span class="muted">no run yet: the first is at 09:00 UTC (or run <code>python check.py --now</code>)</span>{% endif %}
 </div>
-
 </div></details>
-<details class="fold" id="discovery"><summary><span class="vtag k">Kalshi</span>Discovery scans <small class="help">discover.py lists every Kalshi market; activity.py scores each scan</small></summary><div class="in">
-<div class="col scroll">
-  <table>
-    <tr><th>scan</th><th>started</th><th>listing took</th><th>scored</th></tr>
-    {% for s in scans %}
-    <tr><td>{{ s.scan_id }}</td><td>{{ when(s.started_at) }}</td>
-        <td>{{ s.took or 'still running' }}</td><td>{{ when(s.scored_at) if s.scored_at else '—' }}</td></tr>
-    {% else %}<tr><td colspan="4" class="muted">no scans yet</td></tr>{% endfor %}
-  </table>
-</div>
-
-</div></details>
-<details class="fold" id="database"><summary><span class="vtag s">Server</span>Database <small class="help">PostgreSQL with TimescaleDB</small></summary><div class="in">
+<details class="fold" id="budget"><summary><span class="vtag k">Kalshi</span><span class="vtag p">Polymarket</span>Request budgets <small class="help">every program together &middot; dashed line = the limit</small></summary><div class="in">
 <div class="two">
   <div class="col">
-    <h4><span class="vtag k">Kalshi</span>Candles stored <small>every 10 minutes</small></h4>
-    {{ m.stored_chart|safe }}
+    <h4><span class="vtag k">Kalshi</span>requests per minute</h4>
+    {{ m.budget_chart|safe }}
     <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+    <div class="legend">{% for name, colour in m.legend %}<i style="background:{{ colour }}"></i>{{ name }}{% endfor %}
+      {% if m.down %}<i style="background:var(--down)"></i>Kalshi unreachable{% endif %}</div>
+  </div>
+  <div class="col">
+    <h4><span class="vtag p">Polymarket</span>requests per minute</h4>
+    {{ m.poly_chart|safe }}
+    <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+    <div class="legend">{% for name, colour in m.legend %}<i style="background:{{ colour }}"></i>{{ name }}{% endfor %}
+      {% if m.poly_down %}<i style="background:var(--down)"></i>Polymarket unreachable{% endif %}</div>
+  </div>
+</div>
+</div></details>
+<details class="fold" id="database"><summary><span class="vtag s">Server</span>Database <small class="help">PostgreSQL: the catalogue, the pairs and the search's records</small></summary><div class="in">
+<div class="two">
+  <div class="col">
+    <h4>Size <small>every 10 minutes</small></h4>
+    {{ m.size_chart|safe }}
+    <div class="axis"><span>{{ first_label }}</span><span>now</span></div>
+    <div class="muted" style="font-size:13px;margin-top:6px">{{ d.connections }} connections in use</div>
   </div>
   <div class="col">
     <h4>Space by table</h4>
@@ -2750,7 +2127,6 @@ STATUS_PAGE = """
     {% endfor %}
   </div>
 </div>
-
 </div></details>
 <details class="fold" id="api"><summary><span class="vtag s">Server</span>API <small class="help">who calls it, and how fast it answers</small></summary><div class="in">
 {% if missing %}
@@ -2772,20 +2148,9 @@ STATUS_PAGE = """
   <div class="col">
     <h4>Most asked-for markets</h4>
     {% for r in tickers %}
-    <div class="hbar"><a href="/table/kalshi_candles?ticker={{ r.t|urlencode }}" title="{{ r.t }}">{{ r.t }}</a>
+    <div class="hbar"><a href="/table/{{ 'poly' if r.t.startswith('0x') else 'kalshi' }}_candles?ticker={{ r.t|urlencode }}" title="{{ r.t }}">{{ r.t }}</a>
       <div class="progress"><div style="width:{{ r.pct }}%"></div></div><span>{{ '{:,}'.format(r.n) }}</span></div>
     {% else %}<span class="muted">none in this window</span>{% endfor %}
-  </div>
-  <div class="col">
-    <h4>Backfill jobs <small>pushed through the API, latest first</small></h4>
-    {% for j in jobs %}
-    <div class="job">
-      <a href="/table/kalshi_candles?ticker={{ j.ticker|urlencode }}" title="{{ j.error or j.ticker }}">{{ j.ticker }}</a>
-      <div class="progress"><div class="{{ j.status }}" style="width:{{ j.pct }}%"></div></div>
-      <span class="{{ 's5' if j.status == 'failed' else 's2' if j.status == 'done' else '' }}">{{ j.status }}
-        &middot; {{ '{:,}'.format(j.candles) }} candles</span>
-    </div>
-    {% else %}<span class="muted">none yet</span>{% endfor %}
   </div>
 </div>
 
@@ -2869,8 +2234,8 @@ STATUS_PAGE = """
 USAGE_WINDOWS = {"1h": (3600, 60, "1 min"), "24h": (86400, 600, "10 min"),
                  "7d": (7 * 86400, 3600, "1 hour"), "30d": (30 * 86400, 6 * 3600, "6 hours")}
 USAGE_TZ = ZoneInfo(os.environ.get("PGTIMEZONE", "Asia/Kolkata"))
-PROGRAM_COLOURS = [("discover", "#9aa3ad"), ("hot", "#e07b39"), ("warm", "#d9a400"),
-                   ("api", "#8e6bbf"), ("backfill", "var(--accent)")]
+PROGRAM_COLOURS = [("discover", "#9aa3ad"), ("viewer", "#e07b39"), ("api", "#8e6bbf"),
+                   ("scan", "var(--accent)")]
 CALLER_COLOURS = ["#2a6099", "#e07b39", "#3a9a5b", "#8e6bbf", "#c9a227", "#9aa3ad"]
 CHART_W, CHART_H = 1000, 150
 
@@ -2995,68 +2360,105 @@ def _caller(name, agent):
     return f"{name or 'no valid key'} · {who}"
 
 
-def _collection():
-    """What live, the hot list and the budget say right now, from Redis."""
-    out = {"limit": settings.KALSHI_REQUESTS_PER_MIN, "down": None, "live": None, "hot": None,
-           "factor": None, "used_now": "—"}
+def _venues():
+    """Each venue: reachable, when its open markets were last read, its
+    markets, its pairs, its budget -- from Redis, discovery's state file and
+    the cached catalogue counts."""
     try:
-        r = ratelimit.client()
-        host = settings.KALSHI_API_URL.split("/")[2]
-        down = r.get(f"{settings.REDIS_PREFIX}down:{host}")
-        if down:
-            out["down"] = _when(datetime.fromtimestamp(float(down), timezone.utc))
-        live = r.get(ratelimit.KEY + "live")
-        if live:
-            live = json.loads(live)
-            out["live"] = {"behind": round(time.time() - live["minute"]),
-                           "candles": live["hot"]["candles"] + live["warm"]["candles"],
-                           "seconds": live["seconds"]}
-        hot = r.get(ratelimit.KEY + "hot")
-        if hot:
-            hot = json.loads(hot)
-            out["hot"] = {"n": len(hot["tickers"]), "cap": hot["cap"]}
-        out["factor"] = ratelimit.factor()
-        out["used_now"] = sum(ratelimit.used(s, 1) or 0 for s in ratelimit.SHARE)
-    except Exception:
-        pass
+        state = json.loads(paths.state("discovery.json").read_text())
+    except (OSError, ValueError):
+        state = {}
+    ages = catalogue_ages()
+    counts = _cached(("venue counts",), 300, lambda: {
+        "kalshi": db.query("""SELECT GREATEST(reltuples, 0)::bigint AS n,
+                                     (SELECT count(*) FROM kalshi_markets WHERE close_time > now()) AS open,
+                                     (SELECT count(DISTINCT kalshi_ticker) FROM market_links
+                                      WHERE status <> 'rejected') AS paired
+                              FROM pg_class WHERE oid = 'kalshi_markets'::regclass""")[0],
+        "poly": db.query("""SELECT GREATEST(reltuples, 0)::bigint AS n,
+                                   (SELECT count(*) FROM poly_markets WHERE closed IS NOT TRUE) AS open,
+                                   (SELECT count(DISTINCT condition_id) FROM market_links
+                                    WHERE status <> 'rejected') AS paired
+                            FROM pg_class WHERE oid = 'poly_markets'::regclass""")[0]})
+    hosts = {"kalshi": settings.KALSHI_API_URL.split("/")[2], "poly": settings.POLY_DATA_URL.split("/")[2]}
+    out = []
+    for v in settings.VENUES:
+        s = state.get(v, {})
+        row = {"key": v, "name": "Kalshi" if v == "kalshi" else "Polymarket", "down": None,
+               "route": None, "used": "—", "factor": None,
+               "limit": settings.KALSHI_REQUESTS_PER_MIN if v == "kalshi" else settings.POLY_REQUESTS_PER_MIN,
+               "age": ages.get(v), "age_text": _behind(ages[v]) if ages.get(v) is not None else "never",
+               "took": _behind(s["open_sync_seconds"]) if s.get("open_sync_seconds") else None,
+               "closed_age": (_behind(time.time() - s["closed_synced_at"]) + " ago"
+                              if s.get("closed_synced_at") else None),
+               "series_age": (_behind(time.time() - state["series_synced_at"]) + " ago"
+                              if v == "kalshi" and state.get("series_synced_at") else None),
+               "markets": _count(counts[v]["n"]), "open": _count(counts[v]["open"]),
+               "paired": f"{counts[v]['paired']:,}"}
+        try:
+            r = ratelimit.client()
+            down = r.get(f"{settings.REDIS_PREFIX}down:{hosts[v]}")
+            row["down"] = _when(datetime.fromtimestamp(float(down), timezone.utc)) if down else None
+            if v == "poly" and settings.VPN_PROXY:
+                row["route"] = r.get(f"{settings.REDIS_PREFIX}route:{hosts[v]}") or "vpn"
+            row["used"] = sum(ratelimit.used(p, 1, v) or 0 for p in ratelimit.SHARE)
+            row["factor"] = ratelimit.factor(v)
+        except Exception:
+            pass
+        out.append(row)
     return out
 
 
-def _poly():
-    """Polymarket's side, from Redis and the bookkeeping tables."""
-    out = {"down": None, "route": None, "behind": None, "recent": None, "behind_markets": None,
-           "waiting": None, "used": "—", "limit": settings.POLY_REQUESTS_PER_MIN, "tracked": 0}
+def _pairing():
+    """The pairs (links.py), the search's records and the scanner's last round."""
+    def counts():
+        r = db.query("""
+            SELECT count(*) FILTER (WHERE status <> 'rejected') AS linked,
+                   count(*) FILTER (WHERE status = 'auto') AS unreviewed,
+                   count(*) FILTER (WHERE first_seen > now() - interval '1 day') AS new_today,
+                   EXTRACT(EPOCH FROM now() - max(last_seen)) AS seen
+            FROM market_links""")[0]
+        methods = db.query("""
+            SELECT method, count(*) AS n, count(*) FILTER (WHERE status = 'confirmed') AS confirmed,
+                   count(*) FILTER (WHERE status = 'auto') AS auto,
+                   count(*) FILTER (WHERE status = 'rejected') AS rejected
+            FROM market_links GROUP BY method ORDER BY n DESC""")
+        records = db.query("SELECT GREATEST(reltuples, 0)::bigint AS n FROM pg_class"
+                           " WHERE oid = 'propositions'::regclass")
+        return {"linked": f"{r['linked']:,}", "unreviewed": r["unreviewed"],
+                "new_today": f"{r['new_today']:,}", "methods": methods,
+                "seen": f"{_behind(r['seen'])} ago" if r["seen"] is not None else "never",
+                "records": _count(records[0]["n"]) if records else "—", "no_record": None}
+    pr = dict(_cached(("pairing",), 120, counts))
+    s = _scan_state()
+    sc = {"age": None, "age_text": "never", "after_fees": 0}
     try:
-        r = ratelimit.client()
-        down = r.get(f"{settings.REDIS_PREFIX}down:data-api.polymarket.com")
-        out["down"] = _when(datetime.fromtimestamp(float(down), timezone.utc)) if down else None
-        out["route"] = ((r.get(f"{settings.REDIS_PREFIX}route:data-api.polymarket.com") or "vpn")
-                        if settings.VPN_PROXY else "direct")
-        out["used"] = sum(ratelimit.used(s, 1, "poly") or 0 for s in ratelimit.SHARE)
-    except Exception:
+        age = time.time() - datetime.fromisoformat(s["round_at"]).timestamp()
+        sc = {"age": age, "age_text": _behind(age), "took": _behind(s.get("round_seconds") or 0),
+              "pairs": f"{s.get('pairs', 0):,}", "sets": f"{s.get('sets_checked', 0):,}",
+              "ladders": f"{s.get('ladders_checked', 0):,}",
+              "findings": f"{sum((s.get('findings') or {}).values()):,}",
+              "after_fees": s.get("after_fees", 0),
+              "problems": "; ".join(s.get("problems") or []) if isinstance(s.get("problems"), list)
+                          else s.get("problems")}
+    except (KeyError, TypeError, ValueError):
         pass
-    try:
-        now = db.query("""
-            SELECT EXTRACT(EPOCH FROM now() - (SELECT covered_to FROM poly_feed)) AS behind,
-                   (SELECT count(*) FROM poly_trades WHERE ts > now() - interval '5 minutes') AS recent,
-                   (SELECT count(*) FROM poly_dirty) AS waiting""")[0]
-        out.update(behind=None if now["behind"] is None else round(now["behind"]),
-                   recent=now["recent"], waiting=now["waiting"])
+    return pr, sc
 
-        def counts():
-            c = db.query(f"""
-                SELECT count(*) AS tracked,
-                       count(*) FILTER (WHERE {poly.HISTORY_DONE}) AS done,
-                       count(*) FILTER (WHERE {poly.HISTORY_DONE} AND {poly.BEHIND}) AS behind
-                FROM poly_tracking t""")[0]
-            c["trades"] = _count(db.query("SELECT approximate_row_count('poly_trades') AS n")[0]["n"])
-            return c
-        c = _cached(("poly counts",), 120, counts)
-        out.update(tracked=c["tracked"], left=c["tracked"] - c["done"],
-                   behind_markets=c["behind"], trades=c["trades"],
-                   pct=100 * c["done"] / c["tracked"] if c["tracked"] else 0)
+
+def _downloads():
+    """What the cache holds, and this viewer's latest downloads."""
+    out = {"markets": "—", "memory": "—", "jobs": []}
+    try:
+        r = ondemand._redis()
+        out["markets"] = f"{sum(1 for k in r.scan_iter(match=ondemand.KEY + '*', count=1000) if not k.endswith(b':lock')):,}"
+        out["memory"] = r.info("memory").get("used_memory_human", "—")
     except Exception:
         pass
+    with JOBS_LOCK:
+        jobs = sorted(JOBS.items(), key=lambda kv: -kv[1]["at"])[:12]
+    out["jobs"] = [{"id": k.rsplit(":", 1)[0], "state": j["state"], "message": j["message"],
+                    "when": _when(datetime.fromtimestamp(j["at"], timezone.utc))} for k, j in jobs]
     return out
 
 
@@ -3073,27 +2475,15 @@ def _checks():
 def _database():
     """Sizes and counts, from the database's own bookkeeping: instant."""
     def compute():
+        # The ten largest tables (with their indexes) -- the old candle and
+        # trade tables among them until they are dropped.
         sizes = db.query("""
-            SELECT 'kalshi_candles' AS name, hypertable_size('kalshi_candles') AS b
-            UNION ALL
-            SELECT relname, pg_total_relation_size(c.oid) FROM pg_class c
+            SELECT c.relname AS name, pg_total_relation_size(c.oid) AS b FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = 'public' AND c.relname IN ('kalshi_markets', 'kalshi_tracking',
-                  'kalshi_events', 'api_requests', 'kalshi_candle_counts',
-                  'poly_markets', 'poly_tracking', 'poly_events', 'poly_candle_counts',
-                  'propositions', 'templates')
-            UNION ALL
-            SELECT 'poly_trades', hypertable_size('poly_trades')
-            UNION ALL
-            SELECT 'poly_candles', hypertable_size('poly_candles')""")
-        sizes.sort(key=lambda r: -(r["b"] or 0))
+            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'm')
+            ORDER BY b DESC LIMIT 10""")
         top = max([r["b"] or 0 for r in sizes] or [1]) or 1
-        markets = db.query("SELECT GREATEST(reltuples, 0)::bigint AS n FROM pg_class"
-                           " WHERE oid = 'kalshi_markets'::regclass")[0]["n"]
-        open_now = db.query("SELECT count(*) AS n FROM kalshi_markets WHERE close_time > now()")[0]["n"]
         return {"size": _size(db.query("SELECT pg_database_size(current_database()) AS n")[0]["n"]),
-                "candles": _count(db.query("SELECT approximate_row_count('kalshi_candles') AS n")[0]["n"]),
-                "markets": _count(markets), "open": _count(open_now),
                 "tables": [{"name": r["name"].replace("_", " "), "size": _size(r["b"]),
                             "pct": round(100 * (r["b"] or 0) / top)} for r in sizes]}
     d = dict(_cached(("database",), 120, compute))
@@ -3103,56 +2493,34 @@ def _database():
 
 
 def _monitor_charts(starts, step):
-    """Live, backfill, budget and storage charts, from monitor.py's minute files."""
+    """Both venues' request budgets and the database's size, from monitor.py's
+    minute files."""
     lines = monitor.read(starts[0])
     by_bucket = {}
     for line in lines:
         by_bucket.setdefault(line["t"] // step * step, []).append(line)
-    budget, limit, down, behind, candles, backfill = [], [], [], [], [], []
+    budget, poly, limit, down, poly_down = [], [], [], [], []
     for s in starts:
         got = by_bucket.get(s, [])
         minutes = max(len(got), 1)
-        totals = {}
-        for line in got:
-            for k, v in line.get("used", {}).items():
-                totals[k] = totals.get(k, 0) + v
-        budget.append({k: v / minutes for k, v in totals.items()})
-        backfill.append({"backfill": totals.get("backfill", 0) / minutes})
+        for field, out in (("used", budget), ("poly", poly)):
+            totals = {}
+            for line in got:
+                for k, v in (line.get(field) or {}).items():
+                    totals[k] = totals.get(k, 0) + v
+            out.append({k: v / minutes for k, v in totals.items()})
         limit.append(max([line.get("limit", 0) * line.get("factor", 1) for line in got] or
                          [settings.KALSHI_REQUESTS_PER_MIN]))
         down.append(any(line.get("up") is False for line in got))
-        lags = [line["behind"] for line in got if "behind" in line]
-        behind.append(sum(lags) / len(lags) if lags else None)
-        made = [line["lc"] for line in got if "lc" in line]
-        candles.append({"live": sum(made) / len(made)} if made else {})
-
-    counts = [(line["t"], line["left"]) for line in lines if "left" in line]
-    stored = [(line["t"], line["cs"]) for line in lines if "cs" in line]
-    bf = {"left": None}
-    if counts:
-        left = counts[-1][1]
-        total = max(db.query("SELECT reltuples::bigint AS n FROM pg_class"
-                             " WHERE oid = 'kalshi_tracking'::regclass")[0]["n"] or 0, left)
-        recent = [c for c in counts if c[0] >= counts[-1][0] - 6 * 3600]
-        rate = ((recent[0][1] - recent[-1][1]) / ((recent[-1][0] - recent[0][0]) / 3600)
-                if len(recent) > 1 and recent[-1][0] > recent[0][0] else 0)
-        if left == 0:
-            pace = "complete"
-        elif rate > 0:
-            hours = left / rate
-            pace = (f"{rate:,.0f} markets an hour over the last {(recent[-1][0] - recent[0][0]) / 3600:.0f} h"
-                    f" &middot; about {hours:.0f} h to go" if hours < 72 else
-                    f"{rate:,.0f} markets an hour &middot; about {hours / 24:.1f} days to go")
-        else:
-            pace = "not moving in the last 6 h" if len(recent) > 1 else "measuring the pace"
-        bf = {"left": left, "pct": max(0.0, min(100.0, 100 * (1 - left / total))) if total else 0,
-              "pace": pace, "chart": _lines_svg([("var(--accent)", [c[1] for c in counts])], height=90)}
+        poly_down.append(any(line.get("poly_up") is False for line in got))
+    sizes = [line["db"] for line in lines if "db" in line]
     return {"budget_chart": _bars_svg(budget, PROGRAM_COLOURS, limit=limit, shade=down),
-            "legend": PROGRAM_COLOURS, "down": any(down),
-            "behind_chart": _lines_svg([("var(--accent)", behind)], unit=" s"),
-            "candles_chart": _bars_svg(candles, [("live", "#e07b39")]),
-            "backfill_chart": _bars_svg(backfill, [("backfill", "var(--accent)")], height=100),
-            "stored_chart": _lines_svg([("var(--accent)", [c[1] for c in stored] or [None])])}, bf
+            "poly_chart": _bars_svg(poly, PROGRAM_COLOURS,
+                                    limit=[settings.POLY_REQUESTS_PER_MIN] * len(starts),
+                                    shade=poly_down),
+            "legend": PROGRAM_COLOURS, "down": any(down), "poly_down": any(poly_down),
+            "size_chart": _lines_svg([("var(--accent)", [x / 1024 ** 3 for x in sizes] or [None])],
+                                     unit=" GB")}
 
 
 @app.route("/api-usage")
@@ -3187,17 +2555,12 @@ def _status_numbers(window):
         first += [float(at)] if at is not None else []
     if first:
         starts = starts[-max(12, len([s for s in starts if s + step > min(first)])):]
-    charts, bf = _monitor_charts(starts, step)
-    scans = db.query("SELECT scan_id, started_at, finished_at, scored_at FROM kalshi_scans"
-                     " ORDER BY scan_id DESC LIMIT 6")
-    for s in scans:
-        s["took"] = (f"{(s['finished_at'] - s['started_at']).total_seconds() / 60:.0f} min"
-                     if s["finished_at"] else None)
+    pr, sc = _pairing()
     page = dict(windows=list(USAGE_WINDOWS), window=window,
                 bucket_label=bucket_label, now=datetime.now(USAGE_TZ).strftime("%H:%M:%S"),
-                ms=_ms, size=_size, when=_when, c=_collection(), d=_database(), p=_poly(),
-                missing=False,
-                m=charts, bf=bf, scans=scans, checks=_checks(),
+                ms=_ms, size=_size, when=_when, venues=_venues(), d=_database(), pr=pr, sc=sc,
+                dl=_downloads(), retention=settings.MARKET_RETENTION_DAYS, missing=False,
+                m=_monitor_charts(starts, step), checks=_checks(),
                 first_label=_when(datetime.fromtimestamp(starts[0], timezone.utc)))
     if not api_table:
         return dict(page, missing=True)
@@ -3248,9 +2611,6 @@ def _status_numbers(window):
         WHERE {where} GROUP BY tk ORDER BY n DESC LIMIT 12""", since)
     most = max([r["n"] for r in tickers] or [1])
     tickers = [dict(r, pct=round(100 * r["n"] / most)) for r in tickers]
-    jobs = [dict(j, pct=100 if j["status"] == "done" else
-                 round(100 * j["requests_done"] / j["requests_total"]) if j["requests_total"] else 0)
-            for j in db.query("SELECT * FROM api_jobs ORDER BY job_id DESC LIMIT 12")]
     callers = db.query(f"""
         SELECT COALESCE(k.name, '(no valid key)') AS name, r.user_agent, r.client_ip,
                count(*) AS n, count(*) FILTER (WHERE r.status >= 400) AS e, max(r.at) AS last
@@ -3272,7 +2632,7 @@ def _status_numbers(window):
     for r in recent + errs:
         r["query"] = _query(r["params"])
     return dict(page, t=t, calls=calls, speed_chart=speed_chart, tickers=tickers,
-                jobs=jobs, callers=callers, endpoints=endpoints, recent=recent, errors=errs)
+                callers=callers, endpoints=endpoints, recent=recent, errors=errs)
 
 
 _cache = {}
@@ -3282,7 +2642,7 @@ _cache_lock = threading.Lock()
 _working = {}               # key -> Event, while a thread works the value out
 # Worked out by keep_fresh() in the background, never inside a page request
 # once there is a value to show.
-KEPT = (("stats",), ("manage summary",), ("plottable",))
+KEPT = (("stats",), ("plottable",))
 
 
 def _cached(key, ttl, compute, stale=False):
@@ -3340,7 +2700,8 @@ def keep_status(stop):
         stop.wait(120)
 
 
-CACHE_FILE = paths.state("viewer_cache.pkl")
+# A new name whenever what is kept changes shape (v2: candles on demand).
+CACHE_FILE = paths.state("viewer_cache_v2.pkl")
 
 
 def _load_kept():
@@ -3371,29 +2732,16 @@ def _save_kept():
 
 def keep_fresh(stop):
     """The slow numbers, worked out every 10 minutes in the background so no
-    page waits for them: each market's candle count, the stats page, the
-    manage page's totals and the visualise picker. Kept in a file too, for
-    the next start."""
+    page waits for them: the catalogue page and the chart page's list. Kept
+    in a file too, for the next start."""
     _load_kept()
-    numbers = ((("stats",), _stats_data), (("manage summary",), _manage_summary),
-               (("plottable",), _plottable))
+    numbers = ((("stats",), _stats_data), (("plottable",), _plottable))
     while not stop.is_set():
         try:
-            counts_ready()
-            # Anything with no value at all first (the first start ever), so
-            # pages have something to show; then the long count of candles
-            # per market, and everything again from that.
-            for round_ in ("missing", "all"):
-                for key, compute in numbers:
-                    if round_ == "missing" and key in _cache:
-                        continue
-                    value = compute()
-                    with _cache_lock:
-                        _cache[key] = (time.monotonic(), value)
-                if round_ == "missing":
-                    with connection() as conn:
-                        with conn.cursor() as cur:
-                            refresh_counts(cur)
+            for key, compute in numbers:
+                value = compute()
+                with _cache_lock:
+                    _cache[key] = (time.monotonic(), value)
             _save_kept()
         except Exception as exc:
             print(f"background refresh failed: {type(exc).__name__}: {exc}", flush=True)
@@ -3621,9 +2969,8 @@ def progress(token):
     rows = _log_rows()
     counts = dict(table_list())
     numbers = [("Kalshi markets", _count(counts.get("kalshi_markets", 0))),
-               ("Kalshi candles", _count(counts.get("kalshi_candles", 0))),
                ("Polymarket markets", _count(counts.get("poly_markets", 0))),
-               ("Polymarket trades", _count(counts.get("poly_trades", 0))),
+               ("pairs across the venues", _count(counts.get("market_links", 0))),
                ("changes logged", f"{len(rows):,}")]
     weeks = {}
     for e in rows:
@@ -3899,72 +3246,62 @@ def _stats_data():
         return [dict(category=r["category"], n=r["n"],
                      pct=round(100 * r["n"] / top)) for r in rows]
 
-    k = db.query("SELECT count(*) markets, count(DISTINCT e.series_ticker) series,"
-                 " count(DISTINCT m.event_ticker) events"
-                 " FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)")[0]
-    # From the per-market counts (refreshed just before this runs): counting
-    # every candle again took most of a minute.
-    kc = db.query("SELECT COALESCE(sum(n), 0)::bigint candles, count(*) covered"
-                  " FROM kalshi_candle_counts")[0]
-    km = db.query("SELECT COALESCE(sum(GREATEST(0, EXTRACT(EPOCH FROM"
-                  " (LEAST(close_time, now()) - open_time)) / 60)), 0)::bigint AS m"
-                  " FROM kalshi_markets WHERE open_time IS NOT NULL"
-                  " AND close_time IS NOT NULL")[0]["m"]
+    k = db.query("""SELECT count(*) markets, count(DISTINCT e.series_ticker) series,
+                           count(DISTINCT m.event_ticker) events,
+                           count(*) FILTER (WHERE m.close_time > now()) AS open
+                    FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)""")[0]
+    p = db.query("""SELECT count(*) markets, count(DISTINCT event_id) events,
+                           count(*) FILTER (WHERE closed IS NOT TRUE) AS open
+                    FROM poly_markets""")[0]
+    records = {r["venue"]: r["n"] for r in db.query(
+        "SELECT venue, count(*) AS n FROM propositions GROUP BY venue")}
+    paired = db.query("""SELECT count(DISTINCT kalshi_ticker) AS k, count(DISTINCT condition_id) AS p
+                         FROM market_links WHERE status <> 'rejected'""")[0]
+    pairs = db.query("""
+        SELECT method, count(*) AS n,
+               count(*) FILTER (WHERE status = 'confirmed') AS confirmed,
+               count(*) FILTER (WHERE status = 'auto') AS auto,
+               count(*) FILTER (WHERE status = 'rejected') AS rejected,
+               count(*) FILTER (WHERE settles = 'differs') AS differs
+        FROM market_links GROUP BY method ORDER BY n DESC""")
+    ages = catalogue_ages()
 
-    p = db.query("SELECT count(*) markets, count(DISTINCT event_id) events"
-                 " FROM poly_markets")[0]
-    pc = db.query("SELECT COALESCE(sum(n), 0)::bigint candles, count(*) covered"
-                  " FROM poly_candle_counts")[0]
-    pm = db.query("SELECT COALESCE(sum(GREATEST(0, EXTRACT(EPOCH FROM"
-                  " (LEAST(end_date, now()) - COALESCE((raw->>'startDate')::timestamptz,"
-                  "  end_date - interval '30 days'))) / 60)), 0)::bigint AS m"
-                  " FROM poly_markets WHERE end_date IS NOT NULL")[0]["m"]
-
-    # Kalshi only returns a candle when the market traded or was quoted, so its
-    # ceiling is discounted by roughly what the downloaded sample fills in.
-    fill = 0.15
+    def read(v):
+        return "never" if ages.get(v) is None else f"{_behind(ages[v])} ago"
     return dict(
-        k=dict(k, **kc, minutes=km, fill=fill, estimate=int(km * fill),
+        k=dict(k, records=records.get("kalshi", 0), paired=paired["k"], read=read("kalshi"),
                sectors=sectors("kalshi_markets m JOIN kalshi_events e USING (event_ticker)")),
-        p=dict(p, **pc, minutes=pm, estimate=pm,
-               sectors=sectors("poly_markets m LEFT JOIN poly_events e USING (event_id)")))
+        p=dict(p, records=records.get("poly", 0), paired=paired["p"], read=read("poly"),
+               sectors=sectors("poly_markets m LEFT JOIN poly_events e USING (event_id)")),
+        pairs=pairs)
 
 
 @app.route("/")
 def index():
     counts = dict(table_list())
-    for name in ("kalshi_markets", "kalshi_series", "kalshi_events", "kalshi_candles", "poly_markets",
-                 "poly_events", "poly_candles"):
+    for name in ("kalshi_markets", "kalshi_series", "kalshi_events", "poly_markets",
+                 "poly_events", "market_links"):
         counts.setdefault(name, 0)
     now, latest = _cached(("home",), 20, _home)
     return render_template_string(HOME_PAGE, counts=counts, now=now, latest=latest)
 
 
 def _home():
-    """The overview's tiles (each venue, the daily check, the database) and
-    the newest lines of the log. Only quick reads: Redis and one-row queries."""
-    c = _collection()
-    live = c["live"]
-    k_partly = c["down"] and live and live["behind"] < 900
-    tiles = [{"label": "Kalshi", "href": "/status#klive",
-              "value": "partly down" if k_partly else "down" if c["down"] else "collecting" if live else "no reading",
-              "note": f"live candles {live['behind']:,} s behind" if live else "live.py has not reported",
-              "level": ("warn" if k_partly else "bad" if c["down"] or not live
-                        else "good" if live["behind"] < 240 else "warn" if live["behind"] < 900 else "bad")}]
-    behind = p_down = None
-    try:
-        feed = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
-        behind = round(float(feed[0]["s"])) if feed else None
-        p_down = ratelimit.client().get(f"{settings.REDIS_PREFIX}down:data-api.polymarket.com")
-    except Exception:
-        pass
-    p_partly = p_down and behind is not None and behind < 600
-    tiles.append({"label": "Polymarket", "href": "/status#poly",
-                  "value": ("partly down" if p_partly else "down" if p_down
-                            else "collecting" if behind is not None else "no reading"),
-                  "note": f"trade feed {behind:,} s behind" if behind is not None else "trades.py has not reported",
-                  "level": ("warn" if p_partly else "bad" if p_down or behind is None
-                            else "good" if behind < 600 else "warn" if behind < 1800 else "bad")})
+    """The overview's tiles (each venue's catalogue, the pairs, the daily
+    check, the database) and the newest lines of the log. Only quick reads."""
+    tiles = []
+    for v in _venues():
+        age = v["age"]
+        tiles.append({"label": v["name"], "href": "/status#catalogue",
+                      "value": "down" if v["down"] else f"read {v['age_text']} ago" if age is not None
+                               else "not read yet",
+                      "note": f"{v['markets']} markets, {v['open']} open",
+                      "level": ("bad" if v["down"] or age is None or age > 7200
+                                else "good" if age < 900 else "warn")})
+    pr, sc = _pairing()
+    tiles.append({"label": "Pairs", "href": "/pairs", "value": pr["linked"],
+                  "note": f"{pr['new_today']} new in the last day, {pr['unreviewed']:,} to review",
+                  "level": ""})
     checks = _checks()
     if checks:
         fails = sum(1 for r in checks if r["status"] == "fail")
@@ -3993,8 +3330,6 @@ def _home():
 DIMENSIONS = {
     "kalshi_markets": ["category", "strike_type", "status", "result", "series_ticker"],
     "poly_markets": ["category", "strike_type", "closed", "event_slug"],
-    "kalshi_candles": ["category", "strike_type", "status"],
-    "poly_candles": ["category", "strike_type"],
     "kalshi_series": ["category", "frequency"],
     "kalshi_events": ["category", "series_ticker"],
     "poly_events": ["category"],
@@ -4003,8 +3338,7 @@ DIMENSIONS = {
 
 # Finer labels than the category: Kalshi's series tags ('Tennis'), Polymarket's
 # event tags ('tennis'). Searched on the category panel, matched without case.
-TAG_TABLES = {"kalshi_markets", "kalshi_candles", "kalshi_events", "kalshi_series",
-              "poly_markets", "poly_candles", "poly_events"}
+TAG_TABLES = {"kalshi_markets", "kalshi_events", "kalshi_series", "poly_markets", "poly_events"}
 
 
 def tag_filter(name):
@@ -4091,9 +3425,7 @@ MATCH_FIELDS = ("ticker", "venue", "title", "entity", "relation", "when",
 def nearby_feed():
     """Nearby-market list for the current settings.
 
-    Exists so changing a tolerance does not reload the page -- on a market with
-    100k candles that meant re-running the whole candle query to redraw a side
-    panel.
+    Exists so changing a tolerance does not reload the page.
     """
     name = request.args.get("table", "kalshi_candles")
     ident = request.args.get("ticker", "")
@@ -4131,7 +3463,7 @@ def series_feed():
     if name in POLY:
         a = db.query("""SELECT p.condition_id AS id, p.event_id, e.title AS label,
                                COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
-                               (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last
+                               NULLIF(p.raw->>'lastTradePrice', '')::numeric AS last
                         FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
                         WHERE p.condition_id = %s""", (ident,))
         if not a or not a[0]["event_id"]:
@@ -4142,7 +3474,7 @@ def series_feed():
             SELECT p.condition_id AS id, p.question AS title, p.raw->>'groupItemTitle' AS sub,
                    NULL AS event_title, COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                    p.volume, NOT COALESCE(p.closed, false) AS open,
-                   COALESCE((SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id), NULLIF(p.raw->>'lastTradePrice', '')::numeric) AS last
+                   NULLIF(p.raw->>'lastTradePrice', '')::numeric AS last
             FROM poly_markets p WHERE p.event_id = %s
             ORDER BY abs(EXTRACT(EPOCH FROM COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) - %s)) NULLS LAST
             LIMIT {SERIES_ROWS}""", (a["event_id"], a["close"]))
@@ -4152,7 +3484,6 @@ def series_feed():
                                 m.close_time AS close, {LAST_PRICE} AS last
                          FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
                          LEFT JOIN kalshi_series s USING (series_ticker)
-                         LEFT JOIN kalshi_tracking t USING (ticker) {NEWEST_CANDLE}
                          WHERE m.ticker = %s""", (ident,))
         if not a:
             return jsonify({"error": "no such market", "rows": []})
@@ -4161,17 +3492,14 @@ def series_feed():
                          " WHERE e.series_ticker = %s", (a["series_ticker"],))[0]["n"]
         rows = db.query(f"""
             SELECT x.id, x.title, x.sub, x.event_title, x.close, x.volume, x.open,
-                   {LAST_PRICE.replace("m.raw->>'last_price_dollars'", "x.listed")} AS last
+                   NULLIF(x.listed, '')::numeric AS last
             FROM (SELECT m.ticker AS id, m.title, m.raw->>'yes_sub_title' AS sub, e.title AS event_title,
                          m.close_time AS close, m.volume, m.close_time > now() AS open,
                          m.raw->>'last_price_dollars' AS listed
                   FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
                   WHERE e.series_ticker = %s
                   ORDER BY abs(EXTRACT(EPOCH FROM m.close_time - %s)) NULLS LAST
-                  LIMIT {SERIES_ROWS}) x
-            LEFT JOIN kalshi_tracking t ON t.ticker = x.id
-            LEFT JOIN LATERAL (SELECT c.ts, c.close FROM kalshi_candles c
-                               WHERE c.ticker = x.id ORDER BY c.ts DESC LIMIT 1) lc ON true""",
+                  LIMIT {SERIES_ROWS}) x""",
                         (a["series_ticker"], a["close"]))
         kind, label, page = "series", f"{a['label']} ({a['series_ticker']})", "/table/kalshi_candles?ticker="
     out = []
@@ -4226,18 +3554,10 @@ def matching_feed():
         "pool": MATCH_POOL})
 
 
-# A market's price is its last trade, worked out when asked: the newest
-# candle if it is at least as new as the listing discovery last read, else the
-# last price in that listing (Kalshi's own, up to one scan old). `lc` is the
-# newest candle, `t` the market's tracking row.
-LAST_PRICE = """CASE WHEN lc.ts IS NOT NULL AND (t.volume_measured_at IS NULL
-                         OR lc.ts >= t.volume_measured_at - interval '1 minute')
-                    THEN lc.close
-                    ELSE COALESCE(NULLIF(m.raw->>'last_price_dollars', '')::numeric, lc.close)
-               END"""
-NEWEST_CANDLE = """LEFT JOIN LATERAL (SELECT c.ts, c.close FROM kalshi_candles c
-                                    WHERE c.ticker = m.ticker
-                                    ORDER BY c.ts DESC LIMIT 1) lc ON true"""
+# A market's price is its last trade as the catalogue last read it (Kalshi's
+# own last_price, kept whenever the market's volume moved; discovery reads
+# every open market about once a minute).
+LAST_PRICE = "NULLIF(m.raw->>'last_price_dollars', '')::numeric"
 
 
 def closing_near(name, ident, hours=1, same_category=True, by="time",
@@ -4254,15 +3574,13 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
         anchor = db.query(
             "SELECT COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS t,"
             " p.question AS title, e.category,"
-            " (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last"
+            " NULLIF(p.raw->>'lastTradePrice', '')::numeric AS last"
             " FROM poly_markets p LEFT JOIN poly_events e USING (event_id)"
             " WHERE p.condition_id = %s", (ident,))
     else:
         anchor = db.query(f"""
             SELECT m.close_time AS t, m.title, e.category, {LAST_PRICE} AS last
             FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
-            LEFT JOIN kalshi_tracking t USING (ticker)
-            {NEWEST_CANDLE}
             WHERE m.ticker = %s""", (ident,))
     if not anchor:
         return None
@@ -4295,35 +3613,29 @@ def closing_near(name, ident, hours=1, same_category=True, by="time",
     if "price" in wants:
         if a["last"] is None:
             return dict(_near_result(a, same_category, by, hours, points), rows=[])
-        # The listing's price narrows the field, with room for it to be one
-        # scan behind; the exact test is below, on the newer price where
-        # there is one. A market with no listing price goes on to that test.
+        # The listing's price narrows the field in SQL; the exact test is below.
         where_k += ["m.close_time > now()",
-                    "(NULLIF(m.raw->>'last_price_dollars', '') IS NULL"
-                    " OR abs((m.raw->>'last_price_dollars')::numeric - %s) <= %s)"]
-        args_k += [a["last"], (points + 10) / 100]
+                    "abs(NULLIF(m.raw->>'last_price_dollars', '')::numeric - %s) <= %s"]
+        args_k += [a["last"], (points + 1) / 100]
         where_p.append("NOT COALESCE(p.closed, false)")
 
     pool = 600
     kalshi = db.query(f"""
         SELECT x.id, x.title, x.category, x.close, x.volume, 'Kalshi' AS venue,
-               {LAST_PRICE.replace("m.raw->>'last_price_dollars'", "x.listed")} AS last
+               NULLIF(x.listed, '')::numeric AS last
         FROM (SELECT m.ticker AS id, COALESCE(m.raw->>'yes_sub_title', m.title) AS title,
                      e.category, m.close_time AS close, m.volume,
                      m.raw->>'last_price_dollars' AS listed
               FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
               WHERE {' AND '.join(where_k)}
-              ORDER BY m.volume DESC NULLS LAST LIMIT {pool}) x
-        LEFT JOIN kalshi_tracking t ON t.ticker = x.id
-        LEFT JOIN LATERAL (SELECT c.ts, c.close FROM kalshi_candles c
-                           WHERE c.ticker = x.id ORDER BY c.ts DESC LIMIT 1) lc ON true""",
+              ORDER BY m.volume DESC NULLS LAST LIMIT {pool}) x""",
         tuple(args_k))
 
     poly = db.query(f"""
         SELECT p.condition_id AS id, p.question AS title, e.category,
                COALESCE((p.stated_date::timestamp AT TIME ZONE 'Asia/Kolkata'), p.end_date) AS close,
                p.volume, 'Polymarket' AS venue,
-               (SELECT lp.close FROM poly_last_price lp WHERE lp.condition_id = p.condition_id) AS last
+               NULLIF(p.raw->>'lastTradePrice', '')::numeric AS last
         FROM poly_markets p LEFT JOIN poly_events e USING (event_id)
         WHERE {' AND '.join(where_p)}
         ORDER BY p.volume DESC NULLS LAST LIMIT {pool}""", tuple(args_p))
@@ -4360,146 +3672,109 @@ def _near_result(a, same_category, by, hours, points):
             "when": str(a["t"])[:16], "rows": [], "kalshi_n": 0, "poly_n": 0}
 
 
-def fetch_candles(name, ident):
-    """Download one market's history now and store it: Kalshi's candles, or
-    Polymarket's trades (aggregate.py makes their candles). Returns (how many
-    were new, a problem or None).
-
-    Runs from the market's own start to its close, or now if it is still open.
-    """
-    now = int(datetime.now(timezone.utc).timestamp())
-
-    if name in POLY:
-        # Its whole trade list, as backfill and the API read it; aggregate.py
-        # makes the candles from the trades.
-        if not db.query("SELECT 1 FROM poly_tracking WHERE condition_id = %s", (ident,)):
-            return 0, "market not tracked yet: discovery adds it on its next pass"
-        # From where its stored trades end (its whole history the first time).
-        got = poly.fetch_market(ident)
-        if got is None:
-            return 0, "Polymarket did not answer; try again"
-        if got:
-            # Make its candles now rather than wait for aggregate.py's next round.
-            try:
-                aggregate.drain(threading.Event())
-            except Exception:
-                pass
-        return got, None if got else "no new trades: everything listed is already stored"
-
-    # The same trades-only fetch live.py and backfill.py use, which also moves
-    # the market's bookkeeping forward.
-    found = db.query("SELECT open_time, close_time FROM kalshi_markets"
-                     " WHERE ticker = %s", (ident,))
-    if not found:
-        return 0, "market not found"
-    row = found[0]
-    lo = int(row["open_time"].timestamp()) if row["open_time"] else now - 30 * 86400
-    lo = max(lo, now - settings.BACKFILL_DAYS * 86400)
-    hi = (min(int(row["close_time"].timestamp()) + 120, now)
-          if row["close_time"] else now)
-    hi = candle_fetch.minute(hi - settings.SETTLE_SECONDS)
-    # Only what is missing: if the stored stretch already starts at the
-    # beginning, carry on from where it ends (a couple of minutes back).
-    have = db.query("SELECT EXTRACT(EPOCH FROM candles_fetched_from) AS f,"
-                    " EXTRACT(EPOCH FROM candles_fetched_to) AS t FROM kalshi_tracking"
-                    " WHERE ticker = %s", (ident,))
-    if have and have[0]["f"] is not None and float(have[0]["f"]) <= lo + 60 < float(have[0]["t"]):
-        lo = max(lo, candle_fetch.minute(int(float(have[0]["t"]))) - 120)
-    if hi <= lo:
-        return 0, "market has no elapsed time yet"
-    total = 0
-    for planned in candle_fetch.plan([(ident, candle_fetch.minute(lo), hi)]):
-        n = candle_fetch.run(planned)
-        if n is None:
-            return total, "Kalshi did not answer; try again"
-        total += n
-    return total, None if total else "no trades in this market's history"
-
-
-# Downloads run on a worker thread so the request returns immediately; the
-# page polls this registry instead of holding the connection open.
+# Candles on demand. A page that needs a market's candles asks the cache
+# (ondemand.py, in Redis); what it lacks is downloaded on a worker thread so
+# the page answers at once and polls /job until the download is done.
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+# Fine (minute) history reaches back this far: a busy market's whole life at a
+# minute would be millions of candles. Hour and day candles go back to its start.
+HISTORY_DAYS = settings.MARKET_RETENTION_DAYS
 
 
-def _run_fetch(job_id, name, ident):
+def market_info(ident):
+    """What ondemand needs to know about a market, or None if it is not in
+    the catalogue."""
+    return ondemand.markets([ident]).get(ident) if ident else None
+
+
+def life(info, step):
+    """[start, end) of a market's life to download at `step` seconds."""
+    now = time.time()
+    end = info["close"] + 60 if info["close"] else now
+    start = info["open"] or end - 30 * 86400
+    if step < 3600 or info["venue"] == "poly":
+        start = max(start, end - HISTORY_DAYS * 86400)
+    return start, min(end, now)
+
+
+def _run_download(job_id, info, step, a, b):
     started = time.monotonic()
     try:
-        count, problem = fetch_candles(name, ident)
-        elapsed = time.monotonic() - started
-        state = (("error", problem) if problem else
-                 ("done", f"downloaded {count:,} {'trades' if name in POLY else 'candles'}"
-                          f" in {elapsed:.0f}s"))
+        h, _, _ = ondemand.ensure(info["ticker"], a, b, step, info)
+        n = len(h["rows"]) if h else 0
+        state = ("done", f"downloaded {n:,} candles in {time.monotonic() - started:.0f}s"
+                         + (" (the newest part: the market has more trades than one download reads)"
+                            if h and h.get("partial") else ""))
+    except ondemand.Unavailable as exc:
+        state = ("error", f"the venue did not answer: {exc}; try again")
     except Exception as exc:
         state = ("error", f"{type(exc).__name__}: {exc}")
     with JOBS_LOCK:
         JOBS[job_id] = {"state": state[0], "message": state[1], "at": time.time()}
 
 
-def start_fetch(name, ident):
-    """Start downloading this market unless that is already happening."""
-    job_id = f"{name}:{ident}"
+def held(ident, step=60, start_download=True):
+    """(info, what the cache holds for the market's life at `step` -- or
+    None --, "running" while a download is under way else None). Starts the
+    download of what is missing, unless start_download is False."""
+    info = market_info(ident)
+    if not info:
+        return None, None, None
+    a, b = life(info, step)
+    h, missing = ondemand.peek(info, a, b, step)
+    job_id = f"{ident}:{ondemand.period_for(info, step)}"
     with JOBS_LOCK:
-        if JOBS.get(job_id, {}).get("state") == "running":
-            return
+        job = JOBS.get(job_id) or {}
+        if job.get("state") == "running":
+            return info, h, "running"
+        if not missing or not start_download:
+            return info, h, None
+        # A download that just failed is not tried again at once.
+        if job.get("state") == "error" and time.time() - job.get("at", 0) < 30:
+            return info, h, None
         JOBS[job_id] = {"state": "running", "message": "downloading...", "at": time.time()}
-    threading.Thread(target=_run_fetch, args=(job_id, name, ident), daemon=True).start()
-
-
-REFRESH_SECONDS = 120         # an open market is downloaded again at most this often
-
-
-def market_venue(ident):
-    """("kalshi_candles" | "poly_candles", still open?) for a market, or (None, None)."""
-    r = db.query("""SELECT 'kalshi_candles' AS t, (close_time IS NULL OR close_time > now()) AS open
-                    FROM kalshi_markets WHERE ticker = %s
-                    UNION ALL
-                    SELECT 'poly_candles', NOT COALESCE(closed, false) AND (end_date IS NULL OR end_date > now())
-                    FROM poly_markets WHERE condition_id = %s LIMIT 1""", (ident, ident))
-    return (r[0]["t"], bool(r[0]["open"])) if r else (None, None)
-
-
-def auto_fetch(ident, have):
-    """Candles on demand: when a chart or market page opens a market, download
-    what it is missing -- everything if nothing is stored, else (if it is
-    still open) what is new since. Returns the job's state for this market:
-    "running", "done" (just finished) or None."""
-    if settings.ALWAYS_COLLECT or not ident:
-        return None
-    name, is_open = market_venue(ident)
-    if not name:
-        return None
-    job_id = f"{name}:{ident}"
-    with JOBS_LOCK:
-        job = dict(JOBS.get(job_id) or {})
-    if job.get("state") == "running":
-        return "running"
-    recent = time.time() - job.get("at", 0) < REFRESH_SECONDS
-    if not recent and (not have or is_open):
-        start_fetch(name, ident)
-        return "running"
-    return job.get("state") if recent else None
+    threading.Thread(target=_run_download, args=(job_id, info, step, a, b), daemon=True,
+                     name="download").start()
+    return info, h, "running"
 
 
 @app.route("/job")
 def job_state():
-    """Progress for one download, polled by the page."""
-    key = f"{request.args.get('table','')}:{request.args.get('ticker','')}"
+    """Progress of one market's download, polled by its page."""
+    ident = request.args.get("ticker", "")
     with JOBS_LOCK:
-        job = JOBS.get(key)
+        jobs = [j for k, j in JOBS.items() if k.rsplit(":", 1)[0] == ident]
+    running = [j for j in jobs if j["state"] == "running"]
+    job = running[0] if running else max(jobs, key=lambda j: j["at"]) if jobs else None
     return jsonify(job or {"state": "idle", "message": ""})
 
 
 @app.route("/fetch")
 def fetch():
-    name = request.args.get("table", "kalshi_candles")
-    ident = request.args.get("ticker", "")
-    job_id = f"{name}:{ident}"
+    """The old download button: a market's page downloads by itself now."""
+    return redirect(f"/table/{request.args.get('table', 'kalshi_candles')}"
+                    f"?ticker={quote(request.args.get('ticker', ''))}")
 
-    start_fetch(name, ident)
 
-    return redirect(f"/table/{name}?dim={request.args.get('dim', '')}"
-                    f"&asset={request.args.get('asset', '')}&ticker={ident}&job=1")
+def market_candle_rows(info, h, limit=None, offset=0):
+    """A market's one-minute candles from what is held, newest first, as
+    table rows."""
+    if not h:
+        return []
+    keys = sorted(h["rows"], reverse=True)
+    if limit is not None:
+        keys = keys[offset:offset + limit]
+    key = "ticker" if info["venue"] == "kalshi" else "condition_id"
+    out = []
+    for t in keys:
+        o, hi, lo, c, v, oi = h["rows"][t]
+        row = {key: info["ticker"], "ts": datetime.fromtimestamp(t, timezone.utc),
+               "open": o, "high": hi, "low": lo, "close": c, "volume": v}
+        if info["venue"] == "kalshi":
+            row["open_interest"] = oi
+        out.append(row)
+    return out
 
 
 def _human_delta(delta):
@@ -4538,10 +3813,7 @@ def _table_query(name, asset, ticker, dim, q):
         where += (" AND " if where else " WHERE ") + f"({clause})"
         params = tuple(params) + tuple(f"%{q}%" for _ in text_cols)
 
-    # Candles are a time series, newest first -- the recent end is what anyone
-    # opening a market wants to see. Everything else orders by its primary key.
-    order = " ORDER BY ts DESC" if name.endswith("_candles") else f" ORDER BY {key}"
-    return where, params, order
+    return where, params, f" ORDER BY {key}"
 
 
 def _table_rows(name, asset, ticker, dim, q, limit, offset=0):
@@ -4554,7 +3826,7 @@ def _table_rows(name, asset, ticker, dim, q, limit, offset=0):
 def table_rows():
     """Next page of a table view, rendered as <tr> and appended by the page."""
     name = request.args.get("table", "kalshi_markets")
-    if name not in [t for t, _ in table_list()]:
+    if name not in [t for t, _ in table_list()] and name not in MARKET_PAGES:
         return jsonify({"html": "", "count": 0})
     offset = int(request.args.get("offset", 0))
     cap = request.args.get("limit", "all")
@@ -4562,9 +3834,13 @@ def table_rows():
     if page == 0:
         return jsonify({"html": "", "count": 0, "page": TABLE_PAGE})
 
-    rows = _table_rows(name, request.args.get("asset"), request.args.get("ticker"),
-                       request.args.get("dim", ""), (request.args.get("q") or "").strip(),
-                       page, offset)
+    if name in MARKET_PAGES:
+        info, h, _ = held(request.args.get("ticker", ""), start_download=False)
+        rows = market_candle_rows(info, h, page, offset) if info else []
+    else:
+        rows = _table_rows(name, request.args.get("asset"), request.args.get("ticker"),
+                           request.args.get("dim", ""), (request.args.get("q") or "").strip(),
+                           page, offset)
     cols = [c for c in (rows[0].keys() if rows else []) if c != "raw"]
     candle_table = {"kalshi_markets": "kalshi_candles", "poly_markets": "poly_candles"}.get(name)
     tmpl = app.jinja_env.from_string(TABLE_ROWS)
@@ -4613,7 +3889,16 @@ def _csv_response(lines, name):
 @app.route("/csv/<name>")
 def table_csv(name):
     """A table view as a CSV file: the same filters as the page, every
-    matching row (to CSV_ROWS), read from the database as it is sent."""
+    matching row (to CSV_ROWS), read from the database as it is sent. A
+    market's page gives the one-minute candles held for it."""
+    if name in MARKET_PAGES:
+        info, h, _ = held(request.args.get("ticker", ""), start_download=False)
+        if not info:
+            return Response("no such market", 404)
+        rows = market_candle_rows(info, h)[:CSV_ROWS]
+        cols = list(rows[0].keys()) if rows else ["ts"]
+        return _csv_response(_csv_lines(cols, [[list(r.values()) for r in rows]]),
+                             f"{info['ticker']}-candles")
     if name not in [t for t, _ in table_list()]:
         return Response("no such table", 404)
     dims = DIMENSIONS.get(name, [])
@@ -4646,6 +3931,11 @@ def table_csv(name):
 
 @app.route("/table/<name>")
 def table(name):
+    if name in MARKET_PAGES:
+        ticker = (request.args.get("ticker") or "").strip()
+        if not ticker:
+            return redirect(f"/table/{MARKET_PAGES[name]}_markets")
+        return market_page(name, ticker)
     if name not in [t for t, _ in table_list()]:
         return render(error=f"no such table: {name}")
 
@@ -4678,80 +3968,11 @@ def table(name):
     # Clicking a ticker in a market table jumps to that market's candles.
     candle_table = {"kalshi_markets": "kalshi_candles", "poly_markets": "poly_candles"}.get(name)
 
-    # A candle table shows only ids and numbers, so say what the market is.
-    detail = None
-    if ticker and name == "kalshi_candles":
-        found = db.query("SELECT title, result, close_time, volume,"
-                         " raw -> 'yes_sub_title' AS yes_sub_title"
-                         " FROM kalshi_markets WHERE ticker = %s", (ticker,))
-        detail = found[0] if found else None
-    elif ticker and name == "poly_candles":
-        found = db.query("SELECT question AS title, end_date AS close_time, volume,"
-                         " slug AS yes_sub_title, NULL AS result, closed AS is_closed"
-                         " FROM poly_markets WHERE condition_id = %s", (ticker,))
-        detail = found[0] if found else None
-
-    # Volume alone hides how the trading was spread: 780 contracts could be one
-    # minute or seven. Count the candles, and how many of them actually traded.
-    if detail:
-        if name == "poly_candles":
-            spread = db.query("SELECT count(*) AS bars, NULL::bigint AS traded,"
-                              " min(ts) AS first, max(ts) AS last"
-                              " FROM poly_candles WHERE condition_id = %s", (ticker,))
-        else:
-            spread = db.query("SELECT count(*) AS bars,"
-                              " count(*) FILTER (WHERE volume > 0) AS traded,"
-                              " min(ts) AS first, max(ts) AS last"
-                              " FROM kalshi_candles WHERE ticker = %s", (ticker,))
-        detail = dict(detail, **spread[0])
-
-        # "closed" and "settled" are different things, and an empty result means
-        # the market has not settled -- not that it settled to an outcome called
-        # OPEN, which is what the page used to claim.
-        close = detail.get("close_time")
-        detail["live"] = bool(close and close > datetime.now(close.tzinfo))
-        detail["outcome"] = (detail.get("result") or "").strip() or None
-        if name == "poly_candles":
-            detail["live"] = detail["live"] and not detail.get("is_closed")
-        detail["closes_in"] = _human_delta(close - datetime.now(close.tzinfo))             if detail["live"] else None
-
-    # Title matching and the odds / expiry filter fill themselves in from
-    # /matching and /nearby once the page is up, so the page never waits.
     near = matching = None
-    if ticker and name in ("kalshi_markets", "poly_markets", "kalshi_candles", "poly_candles"):
+    if ticker and name in ("kalshi_markets", "poly_markets"):
         matching = True
         near = {"by": "time", "hours": 1, "points": 5, "same_category": True,
                 "loading": True, "rows": []}
-
-    # Offer a download when a single market is open and has nothing stored.
-    fetchable = bool(ticker) and name.endswith("_candles") and not rows
-    fetch_estimate = None
-    if fetchable:
-        # One request covers ~4000 candles, and a candle is a minute, so the
-        # cost follows how long the market has been open.
-        span = db.query(
-            "SELECT EXTRACT(EPOCH FROM (LEAST(close_time, now()) - open_time))/60 AS mins"
-            " FROM kalshi_markets WHERE ticker = %s" if name not in POLY else
-            "SELECT EXTRACT(EPOCH FROM (LEAST(end_date, now())"
-            " - COALESCE((raw->>'startDate')::timestamptz, end_date - interval '30 days')))/60"
-            " AS mins FROM poly_markets WHERE condition_id = %s", (ticker,))
-        mins = float(span[0]["mins"]) if span and span[0]["mins"] else 0
-        if mins > 0:
-            seconds = max(1, round(mins / 4000 * 0.8))
-            fetch_estimate = (f"{seconds}s" if seconds < 90
-                              else f"{seconds/60:.0f} min")
-            fetch_estimate += f", {mins/1440:.0f} days of history" if mins > 2880 else ""
-    job = None
-    # Opening a market's candles downloads what it is missing (candles on demand).
-    auto = (auto_fetch(ticker, bool(rows))
-            if ticker and name in ("kalshi_candles", "poly_candles") else None)
-    if ticker and (request.args.get("job") or auto):
-        with JOBS_LOCK:
-            job = dict(JOBS.get(f"{name}:{ticker}") or {}) or None
-        if job and job["state"] == "done" and rows:
-            job = None          # its rows are on the page; the record stays, so no re-download at once
-        if job and job["state"] == "running":
-            fetchable = False
 
     # raw is the full API payload -- tens of fields per row. It is worth
     # keeping (36 of its keys exist nowhere else) but rendering 500 copies of
@@ -4766,14 +3987,75 @@ def table(name):
     return render(rows=rows, cols=cols, raw_doc=raw_doc,
                   panels=build_panels(name, asset, ticker, dim),
                   selection=ticker or asset, table_name=name,
-                  candle_table=candle_table, detail=detail, near=near,
-                  matching=matching,
-                  msg=request.args.get("msg"), fetchable=fetchable, job=job,
+                  candle_table=candle_table, near=near, matching=matching,
+                  msg=request.args.get("msg"),
                   linked=(linkview.linked(ticker) if ticker and name in LINKABLE else []),
-                  fetch_estimate=fetch_estimate,
                   q=q, limit=cap, table_more=table_more, table_qs=table_qs,
                   dim=dim, asset_value=asset or "", ticker_value=ticker or "",
                   sql=f'SELECT * FROM "{name}" LIMIT 200')
+
+
+def market_page(name, ticker):
+    """One market: what it is, the same market on the other venue, related
+    markets, and its one-minute candles -- downloaded from the venue as the
+    page opens, if they are not in the cache already."""
+    venue = MARKET_PAGES[name]
+    if venue == "kalshi":
+        found = db.query("SELECT title, result, close_time, volume, event_ticker,"
+                         " raw -> 'yes_sub_title' AS yes_sub_title, raw FROM kalshi_markets"
+                         " WHERE ticker = %s", (ticker,))
+    else:
+        found = db.query("SELECT question AS title, end_date AS close_time, volume, event_id,"
+                         " slug AS yes_sub_title, NULL AS result, closed AS is_closed, raw"
+                         " FROM poly_markets WHERE condition_id = %s", (ticker,))
+    if not found:
+        return render(error=f"no such market in the catalogue: {ticker}", table_name=name)
+    detail = dict(found[0])
+    raw_doc = detail.pop("raw")
+    info, h, state = held(ticker)
+
+    # "closed" and "settled" are different things, and an empty result means
+    # the market has not settled -- not that it settled to an outcome called OPEN.
+    close = detail.get("close_time")
+    detail["live"] = bool(close and close > datetime.now(close.tzinfo))
+    if venue == "poly":
+        detail["live"] = detail["live"] and not detail.get("is_closed")
+    detail["outcome"] = (detail.get("result") or "").strip() or None
+    detail["closes_in"] = (_human_delta(close - datetime.now(close.tzinfo))
+                           if detail["live"] else None)
+    if h:
+        traded = sorted(h["rows"])
+        detail.update(bars=len(traded), traded=None,
+                      first=datetime.fromtimestamp(h["from"], timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                      last=datetime.fromtimestamp(h["to"], timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                      partial=bool(h.get("partial")))
+
+    raw_limit = request.args.get("limit", "")
+    cap = None if raw_limit == "all" else (min(int(raw_limit), 10000) if raw_limit.isdigit() else 500)
+    limit = TABLE_PAGE if cap is None else min(cap, TABLE_PAGE)
+    rows = market_candle_rows(info, h, limit)
+    table_more = bool(h) and len(h["rows"]) > limit and (cap is None or cap > limit)
+    table_qs = urlencode({"table": name, "ticker": ticker, "limit": "all" if cap is None else cap})
+    job = None
+    if state == "running":
+        job = {"state": "running", "message": "downloading..."}
+    else:
+        with JOBS_LOCK:
+            last = JOBS.get(f"{ticker}:1") or {}
+        if last.get("state") == "error":
+            job = last
+    dims = DIMENSIONS.get(f"{venue}_markets", [])
+    return render(rows=rows, cols=list(rows[0].keys()) if rows else [], raw_doc=raw_doc,
+                  panels=build_panels(f"{venue}_markets", None, ticker, dims[0] if dims else ""),
+                  selection=ticker, table_name=name, candle_table=None, detail=detail,
+                  near={"by": "time", "hours": 1, "points": 5, "same_category": True,
+                        "loading": True, "rows": []},
+                  matching=True, msg=request.args.get("msg"), job=job,
+                  linked=linkview.linked(ticker),
+                  q="", limit=cap, table_more=table_more, table_qs=table_qs,
+                  dim="", asset_value="", ticker_value=ticker,
+                  sql=f"SELECT * FROM {venue}_markets WHERE "
+                      f"{'ticker' if venue == 'kalshi' else 'condition_id'} = '{ticker}'")
 
 
 VISUALISE_PAGE = """
@@ -4840,7 +4122,7 @@ VISUALISE_PAGE = """
 <p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id and pick a match:
   it opens in a new tab. On a market's tab, <b>Merge with</b> another open tab draws both as lines on one chart, on
   one time axis; tick <b>1 &minus; p</b> on a line to turn it round (a Polymarket match is often priced as the other
-  player). Merged tabs use the stored candles. Tabs are kept in this browser.</p>
+  player). Each market's candles are downloaded from its venue as its tab opens. Tabs are kept in this browser.</p>
 
 <span class="ch-find">
   <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
@@ -4851,16 +4133,16 @@ VISUALISE_PAGE = """
 <section class="panel" id="panel"></section>
 
 <div class="top20">
-  <b>Markets with the most candles stored</b>
+  <b>Busiest open markets</b> <span class="meta">by the last day's volume; any market can be charted: its candles download when it opens</span>
   <table>
-    <tr><th>market</th><th>candles</th><th>from</th><th>to</th></tr>
+    <tr><th>market</th><th>volume, last day</th><th>closes</th></tr>
     {% for a in top %}
       <tr><td><a href="/visualise?ticker={{ a.id|urlencode }}" data-open="{{ a.id }}" data-venue="{{ a.venue }}"
               data-title="{{ a.title or a.id }}"><span class="venue {{ 'v-p' if a.venue == 'poly' else 'v-k' }}">{{
               'P' if a.venue == 'poly' else 'K' }}</span>{{ (a.title or a.id)[:90] }}</a></td>
-          <td class="n">{{ '{:,}'.format(a.n) }}</td><td>{{ a.first }}</td><td>{{ a.last }}</td></tr>
+          <td class="n">{{ '{:,.0f}'.format(a.n or 0) }}{{ ' $' if a.venue == 'poly' else '' }}</td><td>{{ a.last }}</td></tr>
     {% else %}
-      <tr><td colspan="4">nothing downloaded yet &mdash; use <a href="/manage">manage</a> to fetch a market</td></tr>
+      <tr><td colspan="3">the catalogue is empty</td></tr>
     {% endfor %}
   </table>
 </div>
@@ -5023,11 +4305,12 @@ var BOOT = {{ boot|tojson }};
     var status = document.getElementById('status');
     candles(t.ticker, t.interval).then(function (d) {
       if (byId(S.active) !== t) return;
-      if (!d.bars.length) { status.textContent = 'no candles stored for this market'; return; }
+      if (!d.bars.length) { status.textContent = 'no trades in this market’s history'; return; }
       current = candleChart(document.getElementById('cv'), document.getElementById('tip'), d.bars);
       status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' + d.interval_label + '</b> from <b>' +
-        d.source.toLocaleString() + '</b> stored candles &middot; <b>' + d.traded.toLocaleString() + '</b> bars had a trade &middot; ' +
+        d.source.toLocaleString() + '</b> downloaded candles &middot; ' +
         stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]) +
+        (d.partial ? ' &middot; <span class="err">the newest part only: more trades than one download reads</span>' : '') +
         (d.updating ? ' &middot; downloading the newest trades&hellip;' : '');
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
   }
@@ -5247,7 +4530,7 @@ var BOOT = {{ boot|tojson }};
         list.innerHTML = !rows.length ? '<span class="none">nothing matches</span>' : rows.map(function (m, i) {
           return '<a href="' + (m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) : m.page) + '" data-i="' + i + '">' +
             badge(m.venue) + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) +
-            ' &middot; ' + (m.n ? m.n.toLocaleString() + ' candles: opens in a new tab' : 'no candles yet: opens its page') + '</small></a>';
+            ' &middot; opens in a new tab</small></a>';
         }).join('');
         list.style.display = 'block';
       }).catch(function (e) { if (!e || e.name !== 'AbortError') { asked = ''; enterWaiting = false; } });
@@ -5930,66 +5213,31 @@ STEP_MINUTES = {"1 minute": 1, "5 minutes": 5, "15 minutes": 15,
 TARGET_BARS = 400
 
 
-def candle_source(ident):
-    """Which candle table holds this id, if any."""
-    if db.query("SELECT 1 FROM kalshi_candles WHERE ticker = %s LIMIT 1", (ident,)):
-        return "kalshi_candles", "ticker", "kalshi"
-    if db.query("SELECT 1 FROM poly_candles WHERE condition_id = %s LIMIT 1", (ident,)):
-        return "poly_candles", "condition_id", "poly"
-    return None, None, None
-
-
-COUNT_VIEWS = ("kalshi_candle_counts", "poly_candle_counts")
-
-
-def refresh_counts(cur):
-    """Both candle-count views brought up to date (filled the first time)."""
-    for view in COUNT_VIEWS:
-        cur.execute("SELECT ispopulated FROM pg_matviews WHERE matviewname = %s", (view,))
-        populated = cur.fetchone()
-        if populated is not None:
-            cur.execute("REFRESH MATERIALIZED VIEW"
-                        + (" CONCURRENTLY" if populated[0] else "") + f" {view}")
-
-
-def counts_ready():
-    """Fill the candle-count views if the viewer's background refresh has not
-    yet (only right after it starts)."""
-    if _cache.get(("counts ready",)):
-        return
-    for view in COUNT_VIEWS:
-        ready = db.query("SELECT ispopulated FROM pg_matviews WHERE matviewname = %s", (view,))
-        if ready and not ready[0]["ispopulated"]:
-            db.execute(f"REFRESH MATERIALIZED VIEW {view}")
-    _cache[("counts ready",)] = True
-
-
 def _plottable():
-    counts_ready()
+    """The busiest open markets on both venues by the last day's volume (in
+    each venue's own unit), for the chart page's list."""
     return db.query("""
-        (SELECT c.ticker AS id, 'kalshi' AS venue, c.n,
-                c.first_ts::date::text AS first, c.last_ts::date::text AS last, m.title
-         FROM kalshi_candle_counts c LEFT JOIN kalshi_markets m ON m.ticker = c.ticker
-         ORDER BY c.n DESC LIMIT 2000)
+        (SELECT m.ticker AS id, 'kalshi' AS venue, (m.raw->>'volume_24h_fp')::numeric AS n,
+                m.close_time::date::text AS last, m.title
+         FROM kalshi_markets m WHERE m.close_time > now()
+         ORDER BY (m.raw->>'volume_24h_fp')::numeric DESC NULLS LAST LIMIT 20)
         UNION ALL
-        (SELECT c.condition_id, 'poly', c.n, c.first_ts::date::text, c.last_ts::date::text,
-                p.question
-         FROM poly_candle_counts c LEFT JOIN poly_markets p ON p.condition_id = c.condition_id
-         ORDER BY c.n DESC LIMIT 2000)
-        ORDER BY n DESC
-        LIMIT 2000""")      # the busiest; any other ticker can be typed in
+        (SELECT m.condition_id, 'poly', (m.raw->>'volume24hr')::numeric,
+                m.end_date::date::text, m.question
+         FROM poly_markets m WHERE m.closed IS NOT TRUE
+         ORDER BY (m.raw->>'volume24hr')::numeric DESC NULLS LAST LIMIT 20)""")
 
 
 def plottable():
-    """The markets with the most candles, for the picker and the list."""
+    """The busiest open markets, for the chart page's list."""
     return _cached(("plottable",), 900, _plottable)
 
 
 def find_markets(q, limit=12):
     """Markets on either venue whose title has `q`, or whose ticker or
-    condition id starts with it: the ones with candles first, then the
-    busiest. Each: id, venue, title, sub (Kalshi's yes side), n (candles
-    stored) and page (its market page)."""
+    condition id starts with it, the busiest first. Each: id, venue, title,
+    sub (Kalshi's yes side), n (1: any market can be charted, its candles
+    are downloaded when it opens) and page (its market page)."""
     q = q.strip()
     if len(q) < 2:
         return []
@@ -6000,7 +5248,7 @@ def find_markets(q, limit=12):
         with db.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = 8000")
             cur.execute(f"""
-                SELECT x.id, x.venue, x.title, x.sub, COALESCE(k.n, p.n, 0) AS n FROM (
+                SELECT x.id, x.venue, x.title, x.sub FROM (
                     (SELECT m.ticker AS id, 'kalshi' AS venue, m.title,
                             COALESCE(m.raw->>'yes_sub_title', '') AS sub, m.volume
                      FROM kalshi_markets m
@@ -6010,9 +5258,7 @@ def find_markets(q, limit=12):
                     (SELECT m.condition_id, 'poly', m.question, '', m.volume
                      FROM poly_markets m WHERE {poly_where}
                      ORDER BY m.volume DESC NULLS LAST, m.condition_id LIMIT %(pool)s)) x
-                LEFT JOIN kalshi_candle_counts k ON x.venue = 'kalshi' AND k.ticker = x.id
-                LEFT JOIN poly_candle_counts p ON x.venue = 'poly' AND p.condition_id = x.id
-                ORDER BY (COALESCE(k.n, p.n, 0) > 0) DESC, x.volume DESC NULLS LAST, x.id
+                ORDER BY x.volume DESC NULLS LAST, x.id
                 LIMIT %(n)s""", {"has": f"%{safe}%", "start": f"{safe.lower() if q.lower().startswith('0x') else safe}%",
                                  "pool": limit * 3, "n": limit})
             rows = cur.fetchall()
@@ -6020,7 +5266,7 @@ def find_markets(q, limit=12):
         return []
     return [{"id": r["id"], "venue": r["venue"], "title": r["title"] or r["id"],
              "sub": r["sub"] if r["sub"] and r["sub"].lower() not in ("yes", "no") else "",
-             "n": int(r["n"]),
+             "n": 1,
              "page": f"/table/{'poly' if r['venue'] == 'poly' else 'kalshi'}_candles?ticker={quote(r['id'])}"}
             for r in rows]
 
@@ -6064,55 +5310,46 @@ def visualise():
             boot["open"] = m
         else:
             boot["q"] = typed
-    return render_template_string(VISUALISE_PAGE, boot=boot, top=plottable()[:20])
+    return render_template_string(VISUALISE_PAGE, boot=boot,
+                                  top=sorted(plottable(), key=lambda r: -float(r["n"] or 0))[:20])
 
 
 @app.route("/visualise/data")
 def visualise_data():
-    """OHLC buckets for the chart.
-
-    Aggregated in the database rather than in the browser: a two-year market is
-    ~100k one-minute rows, which is both a slow response and an unreadable chart.
-    """
+    """OHLC buckets for the chart, from the market's candles downloaded on
+    demand (and kept in the cache a while). The interval decides what is
+    downloaded: Kalshi's hour or day candles for long intervals, so a year-long
+    market charts by the day without reading every minute of it."""
     ident = (request.args.get("ticker") or "").strip()
-    table, key, _ = candle_source(ident)
-    job = auto_fetch(ident, bool(table))
-    if not table:
-        if job == "running" or (job == "done" and ident.startswith("0x")):
-            # Polymarket's candles are made from its trades a few seconds after.
-            return jsonify({"pending": True, "bars": [],
-                            "message": "downloading this market’s history…"})
-        with JOBS_LOCK:
-            j = JOBS.get(f"{market_venue(ident)[0]}:{ident}") or {}
-        return jsonify({"error": j.get("message") if j.get("state") == "error"
-                        else "no trades in this market’s history", "bars": []})
-
+    info = market_info(ident)
+    if not info:
+        return jsonify({"error": "not in the catalogue", "bars": []})
     interval = request.args.get("interval", "auto")
-    span = db.query(f"SELECT count(*) n, min(ts) f, max(ts) l FROM {table}"
-                    f" WHERE {key} = %s", (ident,))[0]
     if interval not in STEP_MINUTES:
-        minutes = max((span["l"] - span["f"]).total_seconds() / 60, 1)
+        a, b = life(info, 86400)
+        minutes = max((b - a) / 60, 1)
         interval = next((step for step in STEP_MINUTES
                          if minutes / STEP_MINUTES[step] <= TARGET_BARS), "1 day")
-
-    rows = db.query(f"""
-        SELECT date_bin(%s::interval, ts, TIMESTAMPTZ '2001-01-01') AS bucket,
-               (array_agg(open ORDER BY ts))[1] AS open,
-               max(high) AS high, min(low) AS low,
-               (array_agg(close ORDER BY ts DESC))[1] AS close,
-               coalesce(sum(volume), 0) AS volume
-        FROM {table} WHERE {key} = %s
-        GROUP BY bucket ORDER BY bucket""", (interval, ident))
-
-    bars = [[int(r["bucket"].timestamp() * 1000), float(r["open"]), float(r["high"]),
-             float(r["low"]), float(r["close"]), float(r["volume"])] for r in rows]
-    return jsonify({"bars": bars, "interval": interval, "updating": job == "running",
+    step = STEP_MINUTES[interval] * 60
+    info, h, state = held(ident, step)
+    if not h:
+        if state == "running":
+            return jsonify({"pending": True, "bars": [],
+                            "message": "downloading this market\u2019s history\u2026"})
+        with JOBS_LOCK:
+            j = JOBS.get(f"{ident}:{ondemand.period_for(info, step)}") or {}
+        return jsonify({"error": j.get("message") if j.get("state") == "error"
+                        else "no trades in this market\u2019s history", "bars": []})
+    a, b = life(info, step)
+    got = ondemand.bucket(h["rows"], step, int(a // step * step), int(b))
+    bars = [[int(t * 1000), o, hi, lo, c, v] for t, o, hi, lo, c, v, _ in got]
+    return jsonify({"bars": bars, "interval": interval, "updating": state == "running",
                     "interval_label": dict(INTERVALS).get(interval, interval),
-                    "source": span["n"],
-                    "traded": sum(1 for b in bars if b[5] > 0)})
+                    "source": len(h["rows"]), "partial": bool(h.get("partial")),
+                    "traded": len(bars)})
 
 
-STALE_SECONDS = 15 * 60       # data this far behind puts a line under the top bar
+STALE_SECONDS = 15 * 60       # a catalogue this far behind puts a line under the top bar
 
 
 def _behind(s):
@@ -6124,33 +5361,27 @@ def _behind(s):
     return f"{s // 86400} d {s % 86400 // 3600} h"
 
 
-def _freshness():
-    """How far behind Kalshi's live candles and the Polymarket feed are, in seconds."""
-    kalshi = None
+def catalogue_ages():
+    """{venue: seconds since discovery last read its open markets in full}."""
     try:
-        live = ratelimit.client().get(ratelimit.KEY + "live")
-        if live:
-            kalshi = time.time() - json.loads(live)["minute"]
+        raw = ratelimit.client().get(settings.REDIS_PREFIX + "catalogue:read_at")
+        read_at = json.loads(raw) if raw else {}
     except Exception:
-        pass
-    if kalshi is None:
-        r = db.query("SELECT EXTRACT(EPOCH FROM now() - max(ts)) AS s FROM kalshi_candles"
-                     " WHERE ts > now() - interval '7 days'")
-        kalshi = float(r[0]["s"]) if r and r[0]["s"] is not None else 7 * 86400
-    r = db.query("SELECT EXTRACT(EPOCH FROM now() - covered_to) AS s FROM poly_feed")
-    poly = float(r[0]["s"]) if r and r[0]["s"] is not None else None
-    late = [f"{name} {_behind(v)}" for name, v in (("Kalshi", kalshi), ("Polymarket", poly))
-            if v is not None and v > STALE_SECONDS]
-    return {"kalshi_s": round(kalshi), "poly_s": None if poly is None else round(poly),
-            "stale": bool(late), "text": "Data is behind: " + ", ".join(late) + "." if late else ""}
+        read_at = {}
+    now = time.time()
+    return {v: (now - read_at[v]) if read_at.get(v) else None for v in settings.VENUES}
+
+
+def _freshness():
+    ages = catalogue_ages()
+    late = [f"{'Kalshi' if v == 'kalshi' else 'Polymarket'} {_behind(s)}"
+            for v, s in ages.items() if s is not None and s > STALE_SECONDS]
+    return {"stale": bool(late), "text": "Markets last read: " + ", ".join(late) + " ago." if late else ""}
 
 
 @app.route("/freshness")
 def freshness():
-    """Is collection current? For the line every page shows when it is not.
-    With candles on demand there is nothing to be behind."""
-    if not settings.ALWAYS_COLLECT:
-        return jsonify({"stale": False})
+    """Is the catalogue current? For the line every page shows when it is not."""
     try:
         return jsonify(_cached(("freshness",), 60, _freshness))
     except Exception:
@@ -6182,9 +5413,9 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1",
                         help="use 0.0.0.0 to allow other machines on your LAN")
     args = parser.parse_args()
-    # Downloads started from the page share the Kalshi budget below live's hot
-    # markets and above backfill.
-    ratelimit.DEFAULT = "warm"
+    # Downloads started from a page: someone is waiting, so they share the
+    # top of each venue's budget with discovery.
+    ratelimit.DEFAULT = "viewer"
     # The minute-by-minute record behind /api-usage's charts (monitor.py).
     threading.Thread(target=monitor.run, args=(threading.Event(),), daemon=True,
                      name="monitor").start()

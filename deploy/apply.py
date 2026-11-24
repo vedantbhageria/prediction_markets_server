@@ -2,12 +2,12 @@
 
     bash deploy/apply.sh                 # restart the programs whose code changed
     bash deploy/apply.sh --dry-run       # say what would restart, change nothing
-    bash deploy/apply.sh --all           # restart all ten
-    bash deploy/apply.sh --force         # ...even those that need Kalshi while it is unreachable
+    bash deploy/apply.sh --all           # restart all six
+    bash deploy/apply.sh --force         # ...even discovery while the venues are unreachable
 
 deploy.sh on the laptop pushes and then runs this. In order:
 
-  1. the database layout, if schema.sql, timescale.sql or vector.sql changed
+  1. the database layout, if schema.sql or vector.sql changed
      (store.ensure_schema: nothing at all when they have not);
   2. for each program, the files changed between the commit it was started
      on and the commit on disk, against the files that program imports
@@ -17,9 +17,9 @@ deploy.sh on the laptop pushes and then runs this. In order:
      request in hand), and systemd starts it again on the new code;
   4. an entry in the viewer's log, when a title was given.
 
-The programs that fetch from the venues are not restarted while Kalshi is
-unreachable (a restart closes the connections they are getting by on); they
-are restarted by the next run once it is back. What each program runs is kept
+Discovery is not restarted while the venues are unreachable (a restart closes
+the connections it is getting by on); the next run restarts it once they are
+back. What each program runs is kept
 in data/state/deployed.json, so running this twice does nothing the second
 time.
 """
@@ -40,15 +40,14 @@ ROOT = Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
 
-PROGRAMS = {"discover": "discover.py", "activity": "activity.py", "live": "live.py",
-            "trades": "trades.py", "aggregate": "aggregate.py", "backfill": "backfill.py",
-            "match": "match.py", "check": "check.py", "api": "api/main.py",
-            "viewer": "viewer.py", "scan": "scan.py"}
-import settings  # noqa: E402
-if not settings.ALWAYS_COLLECT:                 # candles on demand: these stay stopped
-    PROGRAMS = {k: v for k, v in PROGRAMS.items() if k not in settings.COLLECTORS}
-NEEDS_VENUES = {"discover", "activity", "live", "trades", "backfill"}
-LAYOUT = {"schema.sql", "timescale.sql", "vector.sql"}
+PROGRAMS = {"discover": "discover.py", "match": "match.py", "check": "check.py",
+            "api": "api/main.py", "viewer": "viewer.py", "scan": "scan.py"}
+# Programs that collected candles and trades all the time, until 25 Nov 2026:
+# their code is gone, and their services are stopped and removed by
+# install-services.sh.
+RETIRED = ("activity", "live", "trades", "aggregate", "backfill")
+NEEDS_VENUES = {"discover"}
+LAYOUT = {"schema.sql", "vector.sql"}
 STATE = ROOT / "data" / "state" / "deployed.json"
 STOP_SECONDS = 150              # the services allow 90 to stop, then start
 
@@ -114,14 +113,15 @@ def changed(old, new):
 
 
 def venues_reachable():
-    """Is Kalshi answering the programs? Judged by live's own record of the
-    newest minute it stored: a connection test from here would need a DNS
-    lookup, which this network blocks (the programs go through the proxy)."""
+    """Are the venues answering discovery? Judged by when it last finished
+    reading Kalshi's open markets (it does every minute or so): a connection
+    test from here would need a DNS lookup, which some networks block."""
     try:
+        import discover
         import ratelimit
-        live = ratelimit.client().get(ratelimit.KEY + "live")
-        if live:
-            return time.time() - json.loads(live)["minute"] < 600
+        read_at = ratelimit.client().get(discover.READ_AT_KEY)
+        if read_at:
+            return time.time() - json.loads(read_at).get("kalshi", 0) < 600
     except Exception:
         pass
     try:
@@ -193,6 +193,11 @@ def main():
         print("NOTE requirements.txt changed: install the packages before the programs need them")
     services = sorted(f for f in every_change if f.startswith("deploy/") and
                       f.endswith((".service", ".conf")))
+    retired = [n for n in RETIRED
+               if sh("systemctl", "is-active", unit(n)) in ("active", "activating")]
+    if retired:
+        print("NOTE retired programs still running (" + ", ".join(retired) + "): run"
+              "  sudo bash deploy/install-services.sh --force  to stop and remove them")
     if services:
         print("NOTE service files changed (" + ", ".join(services)
               + "): run  sudo bash deploy/install-services.sh --force  to install them")
@@ -216,7 +221,7 @@ def main():
     held = set()
     if any(n in NEEDS_VENUES for n in plan) and not args.force and not venues_reachable():
         held = {n for n in plan if n in NEEDS_VENUES}
-        print("Kalshi is unreachable from the server right now: not restarting "
+        print("the venues look unreachable from the server right now: not restarting "
               + ", ".join(sorted(held)) + " (run the deploy again later, or with --force)")
 
     restarted, failed, busy = [], [], []
@@ -253,7 +258,7 @@ def main():
         import logbook
         note = "Restarted: " + (", ".join(restarted) or "nothing") + "."
         if held:
-            note += " Held until Kalshi is reachable: " + ", ".join(sorted(held)) + "."
+            note += " Held until the venues are reachable: " + ", ".join(sorted(held)) + "."
         if busy:
             note += " Restarting once they finish their current work: " + ", ".join(busy) + "."
         if failed:

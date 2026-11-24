@@ -10,16 +10,9 @@ Rows go down the chain the schema enforces, parent first:
     Polymarket:                   poly_events   -> poly_markets
 
 Writes only touch rows whose watched fields changed, so a re-run over data
-already stored costs reads, not writes.
-
-Kalshi reads also record what they saw -- each market's volume, and when
-Kalshi was asked for it -- in kalshi_observations, tagged with the discovery
-scan they belong to. activity.py turns those into activity scores.
-
-Polymarket reads write their volumes straight into poly_tracking instead
-(_track_poly): Polymarket needs no scores -- its feed carries every market --
-only to know which markets traded, and roughly when, in case the feed missed
-it.
+already stored costs reads, not writes. A market's raw payload (its last
+price, 24-hour volume, ...) is therefore as of its last watched change: in
+practice its last trade.
 """
 
 import queue
@@ -28,7 +21,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from psycopg2.extras import Json, execute_values
+from psycopg2.extras import Json
 
 import db
 import settings
@@ -179,24 +172,8 @@ def _kalshi_rows(page, categories=None):
 VOLUME = MARKET_COLS.index("volume")
 
 
-def _observe(cur, markets, scan, asked, answered):
-    """Record each market's volume and the window it was true in: no earlier
-    than just before the request (less OBSERVATION_LAG, in case Kalshi's
-    listing runs a little behind its trades) and no later than the answer.
-    activity.py needs both ends to treat "volume unchanged" as "no trades"."""
-    if scan is None or not markets:
-        return
-    lo = datetime.fromtimestamp(asked - settings.OBSERVATION_LAG, timezone.utc)
-    hi = datetime.fromtimestamp(answered, timezone.utc)
-    rows = [(scan, m[0], m[VOLUME], lo, hi) for m in markets if m[VOLUME] is not None]
-    execute_values(cur, "INSERT INTO kalshi_observations"
-                        " (scan_id, ticker, volume, asked_at, answered_at) VALUES %s",
-                   rows, page_size=1000)
-
-
-def _write_kalshi(events, markets, scan=None, asked=None, answered=None):
-    """Series (placeholders until the daily series sync), events, markets --
-    and, inside a scan, what was observed."""
+def _write_kalshi(events, markets):
+    """Series (placeholders until the daily series sync), events, markets."""
     with connection() as conn:
         with conn.cursor() as cur:
             series = sorted({e[1] for e in events if e[1]})
@@ -206,7 +183,6 @@ def _write_kalshi(events, markets, scan=None, asked=None, answered=None):
             store.upsert(cur, "kalshi_events", EVENT_COLS, events, "event_ticker", EVENT_WATCH)
             written = store.upsert(cur, "kalshi_markets", MARKET_COLS, markets,
                                    "ticker", MARKET_WATCH)
-            _observe(cur, markets, scan, asked, answered)
             return written
 
 
@@ -280,7 +256,7 @@ def sync_series(stop=None):
                                                   "fee_multiplier", "tags"])
 
 
-def sync_kalshi(stop=None, categories=None, scan=None, progress=None, checkpoint=None):
+def sync_kalshi(stop=None, categories=None, progress=None, checkpoint=None):
     """Everything open now, then a re-read of stored markets that left the
     open list since -- which is how their final status and result land.
 
@@ -298,7 +274,7 @@ def sync_kalshi(stop=None, categories=None, scan=None, progress=None, checkpoint
                     return total
                 events, markets = _kalshi_rows(page, categories)
                 seen.update(row[0] for row in markets)
-                total += _write_kalshi(events, markets, scan, asked, answered)
+                total += _write_kalshi(events, markets)
                 progress["cursor"] = cursor or "done"
                 if checkpoint:
                     checkpoint()
@@ -309,31 +285,23 @@ def sync_kalshi(stop=None, categories=None, scan=None, progress=None, checkpoint
             progress.pop("cursor", None)
             if checkpoint:
                 checkpoint()
-            return total + sync_kalshi(stop, categories, scan, progress, checkpoint)
+            return total + sync_kalshi(stop, categories, progress, checkpoint)
     if _stopped(stop):
         return total
 
-    # Markets this scan has already read, including pages read before a
-    # restart: they are in its observations.
-    if scan is not None:
-        seen.update(r["ticker"] for r in db.query(
-            "SELECT DISTINCT ticker FROM kalshi_observations WHERE scan_id = %s", (scan,)))
     stale = [r["ticker"] for r in db.query(
         "SELECT ticker FROM kalshi_markets WHERE COALESCE(result, '') = ''"
         " ORDER BY close_time DESC") if r["ticker"] not in seen]
     stale = _this_pass(stale)
-    asked = time.time()
     rows = [_market_row(m) for m in venues.kalshi_markets(stale, timeout=30, attempts=5)]
-    answered = time.time()
     with connection() as conn:
         with conn.cursor() as cur:
             total += store.upsert(cur, "kalshi_markets", MARKET_COLS, rows,
                                   "ticker", MARKET_WATCH)
-            _observe(cur, rows, scan, asked, answered)
     return total
 
 
-def import_kalshi_closed(stop=None, since=None, progress=None, checkpoint=None, scan=None):
+def import_kalshi_closed(stop=None, since=None, progress=None, checkpoint=None):
     """Every market whose event closed or settled since `since` (unix time).
 
     `progress` is a dict the caller persists, and `checkpoint` is called after
@@ -355,7 +323,7 @@ def import_kalshi_closed(stop=None, since=None, progress=None, checkpoint=None, 
                                                                                  cursor)), stop):
             if _stopped(stop):
                 return total
-            total += _write_kalshi(*_kalshi_rows(page), scan, asked, answered)
+            total += _write_kalshi(*_kalshi_rows(page))
             # After the last page, point at the next listing instead.
             nxt = (status, cursor) if cursor else (statuses[i + 1] if i + 1 < len(statuses) else "done", None)
             progress.update(status=nxt[0], cursor=nxt[1])
@@ -389,78 +357,17 @@ def _poly_rows(page):
     return events, markets
 
 
-def _start(m):
-    """When a Polymarket market started, as unix time, or None."""
-    for key in ("startDate", "createdAt"):
-        try:
-            return datetime.fromisoformat(m[key].replace("Z", "+00:00")).timestamp()
-        except (KeyError, AttributeError, TypeError, ValueError):
-            continue
-    return None
-
-
-def _track_poly(cur, markets, answered):
-    """Each market's volumes as read, into poly_tracking.
-
-    A market seen for the first time starts with its coverage at the moment it
-    was read -- or, if it began while the trade feed was already running, at
-    its start, which the feed has covered since. One never seen trading has
-    no history to fetch. A market already tracked whose total or 24-hour
-    volume went up is marked as having traded by the time of this reading.
-    """
-    if not markets:
-        return
-    floor = time.time() - settings.BACKFILL_DAYS * 86400
-    rows = []
-    for m in markets:
-        raw = m[-1].adapted
-        start = _start(raw)
-        rows.append((m[0], num(raw.get("volume")) or 0, num(raw.get("volume24hr")) or 0,
-                     datetime.fromtimestamp(max(floor, min(start or answered, answered)),
-                                            timezone.utc)))
-    rows.sort()
-    seen = cur.mogrify("%s::timestamptz", (datetime.fromtimestamp(answered, timezone.utc),)).decode()
-    cur.execute("SELECT 1 FROM poly_tracking WHERE condition_id = ANY(%s)"
-                " ORDER BY condition_id FOR UPDATE", ([r[0] for r in rows],))
-    execute_values(cur, f"""
-        INSERT INTO poly_tracking AS t (condition_id, volume, volume_24h, moved_at,
-                                        history_from, trades_from, trades_to)
-        SELECT v.c, v.vol::numeric, v.v24::numeric,
-               CASE WHEN v.vol::numeric > 0 OR v.v24::numeric > 0 THEN {seen} END,
-               v.hf::timestamptz,
-               CASE WHEN v.vol::numeric = 0 AND v.v24::numeric = 0 THEN v.hf::timestamptz
-                    WHEN v.hf::timestamptz >= f.covered_from THEN v.hf::timestamptz
-                    ELSE {seen} END,
-               CASE WHEN (v.vol::numeric > 0 OR v.v24::numeric > 0)
-                         AND v.hf::timestamptz >= f.covered_from THEN v.hf::timestamptz
-                    ELSE {seen} END
-        FROM (VALUES %s) AS v(c, vol, v24, hf)
-        LEFT JOIN poly_feed f ON true
-        WHERE EXISTS (SELECT 1 FROM poly_markets m WHERE m.condition_id = v.c)
-        ORDER BY v.c
-        ON CONFLICT (condition_id) DO UPDATE SET
-            volume = EXCLUDED.volume, volume_24h = EXCLUDED.volume_24h,
-            moved_at = CASE WHEN EXCLUDED.volume > t.volume OR EXCLUDED.volume_24h > t.volume_24h
-                            THEN GREATEST(t.moved_at, {seen}) ELSE t.moved_at END
-        WHERE t.volume IS DISTINCT FROM EXCLUDED.volume
-           OR t.volume_24h IS DISTINCT FROM EXCLUDED.volume_24h""", rows, page_size=1000)
-
-
-def _write_poly(events, markets, answered=None):
-    """Events first, then the markets that point at them, then -- for a read
-    made at `answered` -- what it says about their trading."""
+def _write_poly(events, markets):
+    """Events first, then the markets that point at them."""
     with connection() as conn:
         with conn.cursor() as cur:
             store.upsert(cur, "poly_events", POLY_EVENT_COLS, events, "event_id",
                          POLY_EVENT_WATCH)
-            n = store.upsert(cur, "poly_markets", POLY_COLS, markets,
-                             "condition_id", POLY_WATCH)
-            if answered is not None:
-                _track_poly(cur, markets, answered)
-            return n
+            return store.upsert(cur, "poly_markets", POLY_COLS, markets,
+                                "condition_id", POLY_WATCH)
 
 
-def sync_poly(stop=None, scan=None):
+def sync_poly(stop=None):
     """Everything open now, then a re-read of stored markets that left the
     open list since -- which is how their closed flag gets set."""
     seen, total = set(), 0
@@ -469,7 +376,7 @@ def sync_poly(stop=None, scan=None):
             return total
         events, markets = _poly_rows(page)
         seen.update(row[0] for row in markets)
-        total += _write_poly(events, markets, answered)
+        total += _write_poly(events, markets)
 
     stale = {r["condition_id"]: r["event_id"] for r in db.query(
         "SELECT condition_id, event_id FROM poly_markets"
@@ -478,16 +385,14 @@ def sync_poly(stop=None, scan=None):
     rows = [_poly_row(m, stale[m["conditionId"]])
             for m in venues.poly_markets(_this_pass(stale))
             if m.get("conditionId") in stale]
-    answered = time.time()
     with connection() as conn:
         with conn.cursor() as cur:
             total += store.upsert(cur, "poly_markets", POLY_COLS, rows,
                                   "condition_id", POLY_WATCH)
-            _track_poly(cur, rows, answered)
     return total
 
 
-def import_poly_closed(stop=None, since=None, progress=None, checkpoint=None, scan=None):
+def import_poly_closed(stop=None, since=None, progress=None, checkpoint=None):
     """Every closed event whose end date is after `since` (unix time), with
     its markets. Resumable through `progress`, as for Kalshi."""
     progress = progress if progress is not None else {}
@@ -498,7 +403,7 @@ def import_poly_closed(stop=None, since=None, progress=None, checkpoint=None, sc
             closed=True, end_date_min=since, cursor=progress.get("cursor"))), stop):
         if _stopped(stop):
             return total
-        total += _write_poly(*_poly_rows(page), answered)
+        total += _write_poly(*_poly_rows(page))
         progress.update(cursor=cursor or "done")
         if checkpoint:
             checkpoint()

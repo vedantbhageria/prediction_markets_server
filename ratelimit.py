@@ -1,7 +1,7 @@
 """One request budget per venue, shared by every program through Redis.
 
-discover.py, live.py and backfill.py each take a token before every Kalshi
-request, from a single bucket kept in Redis. However many of them run, the
+discover.py, the viewer, the API and the scanner each take a token before
+every Kalshi request, from a single bucket kept in Redis. However many of them run, the
 total stays inside KALSHI_REQUESTS_PER_MIN:
 
     bucket      refills at (budget - size) / 60 per second and holds `size`
@@ -10,9 +10,9 @@ total stays inside KALSHI_REQUESTS_PER_MIN:
                 second can either (Kalshi limits per second: a burst past it
                 is a 429, and a 429 halves everyone's budget)
     priority    a caller may only take a token while the bucket holds enough:
-                discover and hot need 1, warm needs a quarter of the bucket
-                spare, backfill half -- so backfill only runs on what the
-                others leave
+                discovery and the viewer's downloads (someone is waiting) need
+                1, the API a quarter of the bucket spare, the scanner half --
+                so the scanner only runs on what the others leave
     429         one "too many requests" halves the budget for everyone at once;
                 it grows back 10% per quiet 10 minutes
 
@@ -35,7 +35,7 @@ import settings
 log = logging.getLogger("ratelimit")
 
 # Share of the bucket a priority may draw down.
-SHARE = {"discover": 1.0, "hot": 1.0, "warm": 0.75, "api": 0.75, "backfill": 0.5, "scan": 0.5}
+SHARE = {"discover": 1.0, "viewer": 1.0, "api": 0.75, "scan": 0.5}
 KEY = settings.REDIS_PREFIX + "kalshi:"
 MIN_FACTOR = 0.1
 FALLBACK_SHARE = 1 / 3      # of the budget, per process, while Redis is away

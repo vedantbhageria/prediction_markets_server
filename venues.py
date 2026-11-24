@@ -339,27 +339,6 @@ def kalshi_events(status, min_close_ts=None, cursor=None):
         params["cursor"] = cursor
 
 
-def kalshi_candles(tickers, start, end, timeout=30, attempts=3, stop=None):
-    """{ticker: [candlestick payloads]} for one-minute candles ending in
-    [start, end] (unix seconds, both inclusive, as Kalshi reads them).
-
-    A ticker Kalshi did not answer for is missing from the result, which is
-    different from one that is present with no candles.
-    """
-    tickers = list(tickers)
-    if len(tickers) > KALSHI_BATCH:
-        raise ValueError(f"{len(tickers)} tickers in one candle request")
-    if len(tickers) * ((end - start) // 60 + 1) > KALSHI_MAX_CANDLES:
-        raise ValueError(f"{len(tickers)} tickers x {(end - start) // 60 + 1} minutes"
-                         " is more than one candle request may ask for")
-    data = call("GET", KALSHI + "/markets/candlesticks",
-                params={"market_tickers": ",".join(tickers), "start_ts": int(start),
-                        "end_ts": int(end), "period_interval": 1},
-                timeout=timeout, attempts=attempts, stop=stop)
-    return {m.get("market_ticker"): m.get("candlesticks") or []
-            for m in data.get("markets") or []}
-
-
 def kalshi_series():
     return call("GET", KALSHI + "/series", timeout=120, attempts=6).get("series") or []
 

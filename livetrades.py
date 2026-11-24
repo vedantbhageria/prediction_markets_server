@@ -43,7 +43,6 @@ from datetime import datetime
 import requests
 
 import db
-import poly
 import ratelimit
 import settings
 import venues
@@ -243,7 +242,9 @@ def _poly_fill():
     for ident, w in todo:
         got, newest = [], None
         try:
-            for page in poly.pages(ident, w["filled_to"]):
+            cursor = None
+            while True:
+                page, cursor = venues.poly_trades(ident, cursor)
                 for t in page:
                     ts = int(t["timestamp"])
                     newest = ts if newest is None else max(newest, ts)
@@ -252,6 +253,8 @@ def _poly_fill():
                         got.append({"t": float(ts), "p": p if str(t["token_id"]) == str(w["yes"])
                                     else round(1 - p, 6), "s": float(t["size"]), "side": t.get("side"),
                                     "id": f"{t.get('transaction_hash')}-{t['token_id']}-{t['size']}"})
+                if not cursor or not page or int(page[-1]["timestamp"]) < w["filled_to"]:
+                    break
         except Exception:
             continue
         _store("poly", ident, got)

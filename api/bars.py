@@ -5,8 +5,8 @@
 Kalshi's candles stop at one minute, so a Kalshi market's bars come from its
 trade list (GET /markets/trades), downloaded for the window there and then:
 one request per 1,000 trades, from the shared budget at the API's priority.
-Polymarket's trades are already stored one by one (trades.py), so its bars are
-read from poly_trades and Polymarket is not asked at all.
+A Polymarket market's come from its trade list too (data API v2, newest first,
+1,000 a page), read back to the window's start.
 
 Prices are on the candles' scale: Kalshi's YES price, and for Polymarket the
 market's first outcome (yes_token_id; a trade in the other outcome at p counts
@@ -62,28 +62,32 @@ def _kalshi_trades(ticker, a, b):
                    " Kalshi trades in this window: ask for a shorter one")
 
 
-def _poly_trades(cur, cid, a, b):
+def _poly_trades(cid, yes, a, b):
     """[(unix seconds, first-outcome price, shares)], oldest first, for [a, b)."""
-    cur.execute("SELECT yes_token_id FROM poly_markets WHERE condition_id = %s", (cid,))
-    m = cur.fetchone()
-    if not m:
-        not_found("market", cid)
-    cur.execute("""
-        SELECT EXTRACT(EPOCH FROM ts) AS t, token_id, price, size FROM poly_trades
-        WHERE condition_id = %s AND ts >= to_timestamp(%s) AND ts < to_timestamp(%s)
-        ORDER BY ts, trade_id""", (cid, a, b))
-    yes = m["yes_token_id"]
-    return [(float(r["t"]), float(r["price"]) if yes is None or r["token_id"] == yes
-             else 1 - float(r["price"]), float(r["size"])) for r in cur.fetchall()]
+    out, cursor = [], None
+    for _ in range(KALSHI_MAX_PAGES):
+        try:
+            page, cursor = venues.poly_trades(cid, cursor)
+        except (venues.VenueError, requests.RequestException) as exc:
+            raise ApiError(502, "venue_error", f"Polymarket did not answer for its trades: {exc}") from None
+        for t in page:
+            ts = int(t["timestamp"])
+            if a <= ts < b:
+                p = float(t["price"])
+                out.append((ts, p if yes is None or str(t.get("token_id")) == str(yes) else 1 - p,
+                            float(t["size"])))
+        if not cursor or not page or int(page[-1]["timestamp"]) < a:
+            out.reverse()                   # the venue lists newest first
+            return out
+    raise ApiError(400, "window_too_busy", f"more than {KALSHI_MAX_PAGES * KALSHI_PAGE:,}"
+                   " Polymarket trades since this window began: ask for a more recent one")
 
 
 def _window(cur, ticker, start, end):
     """(start, end, venue, facts) with the market's own life as the bounds."""
     if ticker.startswith("0x"):
-        cur.execute("""SELECT t.trades_from, poly_covered_to(t.trades_to) AS covered_to,
-                              m.end_date AS closes
-                       FROM poly_markets m LEFT JOIN poly_tracking t USING (condition_id)
-                       WHERE m.condition_id = %s""", (ticker,))
+        cur.execute("SELECT end_date AS closes, yes_token_id AS yes FROM poly_markets"
+                    " WHERE condition_id = %s", (ticker,))
         venue = "poly"
     else:
         cur.execute("SELECT close_time AS closes FROM kalshi_markets WHERE ticker = %s", (ticker,))
@@ -142,15 +146,14 @@ def bars(ticker, seconds, start, end, fill):
             raise ApiError(400, "window_too_long", f"at most {MAX_SPAN // 3600} hours and"
                            f" {MAX_BARS:,} bars per request: {seconds}-second bars allow"
                            f" {min(MAX_SPAN, MAX_BARS * seconds) / 3600:g} hours")
-        trades = _poly_trades(cur, ticker, a, b) if venue == "poly" else None
+    # Outside the cursor: downloading can take a while.
     if venue == "kalshi":
-        trades = _kalshi_trades(ticker, a, b)       # outside the cursor: it can take a while
+        trades = _kalshi_trades(ticker, a, b)
         source = "downloaded from Kalshi for this request"
-        complete = True
     else:
-        source = "stored Polymarket trades"
-        complete = bool(m["trades_from"] and m["covered_to"] and m["trades_from"].timestamp() <= a
-                        and m["covered_to"].timestamp() >= min(b, time.time()))
+        trades = _poly_trades(ticker, m["yes"], a, b)
+        source = "downloaded from Polymarket for this request"
+    complete = True
     meta = {"ticker": ticker, "venue": venue, "seconds": seconds,
             "start": datetime.fromtimestamp(a, timezone.utc), "end": datetime.fromtimestamp(b, timezone.utc),
             "fill": fill, "trades": len(trades), "source": source, "complete": complete}

@@ -217,7 +217,7 @@ def main():
     check("note with nothing to add is refused", daily.answer("note")[0] == "Nothing added")
     title, body = daily.answer("status")
     check("status answers with programs and venues",
-          title == "Status" and "Kalshi data" in body and "Disk" in body, body)
+          title == "Status" and "Kalshi markets read" in body and "Disk" in body, body)
     check("check answers", daily.answer("check")[0] == "Daily check")
 
     # ---- the viewer

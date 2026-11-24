@@ -5,13 +5,13 @@ Run on the server:
 
 Uses its own schema (pm_monitor_test), Redis prefix and state folder, and checks:
 
-  1  a minute's line: requests by program from Redis, the limit, Kalshi up
-     or down, and the backfill count
+  1  a minute's line: requests by program from Redis for both venues, the
+     limit, each venue up or down, and the database's size
   2  reading: lines in order across days; a line cut short is skipped
   3  a restart: the minutes missed are filled in from Redis, none twice
   4  files older than 30 days are deleted
-  5  the page: the budget chart, the limit line, the outage shading and the
-     backfill progress are drawn from the files
+  5  the page: both budget charts, the limit line, the outage shading and
+     the database's size are drawn from the files
 """
 
 import json
@@ -56,32 +56,22 @@ def setup():
     stale = list(r.scan_iter("pmmontest:*"))
     if stale:
         r.delete(*stale)
-    # Three markets, two with history still to fetch.
-    db.execute("INSERT INTO kalshi_series (series_ticker) VALUES ('S')")
-    db.execute("INSERT INTO kalshi_events (event_ticker, series_ticker, raw) VALUES ('E', 'S', '{}')")
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    for ticker, start in (("A", now - timedelta(days=1)), ("B", now - timedelta(hours=5)),
-                          ("C", now - timedelta(days=3))):
-        db.execute("INSERT INTO kalshi_markets (ticker, event_ticker, open_time, close_time, raw)"
-                   " VALUES (%s, 'E', %s, %s, '{}')", (ticker, now - timedelta(days=3),
-                                                        now + timedelta(days=1)))
-        db.execute("INSERT INTO kalshi_tracking (ticker, volume, volume_measured_at,"
-                   " candles_fetched_from, candles_fetched_to) VALUES (%s, 1, %s, %s, %s)",
-                   (ticker, now, start, now))
 
 
-def count(source, minute, n):
+def count(source, minute, n, venue="kalshi"):
     r = ratelimit.client()
-    r.set(f"{ratelimit.KEY}used:{source}:{minute // 60}", n, ex=7200)
+    r.set(f"{ratelimit.prefix(venue)}used:{source}:{minute // 60}", n, ex=7200)
 
 
 def test_line():
     minute = (int(time.time()) // 60 - 2) * 60
-    count("hot", minute, 5)
-    count("backfill", minute, 7)
-    line = monitor.snapshot(minute, with_left=True)
-    check(line["used"] == {"hot": 5, "backfill": 7} and line["limit"] == settings.KALSHI_REQUESTS_PER_MIN
-          and line["up"] is True and line["left"] == 2,
+    count("viewer", minute, 5)
+    count("scan", minute, 7)
+    count("discover", minute, 3, "poly")
+    line = monitor.snapshot(minute, with_size=True)
+    check(line["used"] == {"viewer": 5, "scan": 7} and line["poly"] == {"discover": 3}
+          and line["limit"] == settings.KALSHI_REQUESTS_PER_MIN
+          and line["up"] is True and line["poly_up"] is True and line["db"] > 0,
           f"1 a minute's line: {line}")
     ratelimit.client().set(f"{settings.REDIS_PREFIX}down:{HOST}", time.time(), ex=60)
     check(monitor.snapshot(minute)["up"] is False, "1 Kalshi marked down while the link is")
@@ -93,7 +83,7 @@ def test_read():
     shutil.rmtree(monitor.DIR, ignore_errors=True)
     today = int(time.time()) // 86400 * 86400
     for t in (today - 120, today - 60, today, today + 60):     # across midnight UTC
-        monitor.append({"t": t, "used": {"hot": 1}})
+        monitor.append({"t": t, "used": {"viewer": 1}})
     with open(monitor.DIR / f"{datetime.fromtimestamp(today, timezone.utc):%Y-%m-%d}.jsonl",
               "a") as f:
         f.write('{"t": 12')                                     # cut short
@@ -108,7 +98,7 @@ def test_restart():
     stopped_at = now_minute - 5 * 60
     monitor.append({"t": stopped_at, "used": {}})
     for back in range(1, 5):
-        count("hot", now_minute - back * 60, 10 + back)
+        count("viewer", now_minute - back * 60, 10 + back)
     stop = threading.Event()
     th = threading.Thread(target=monitor.run, args=(stop,), daemon=True)
     th.start()
@@ -121,10 +111,10 @@ def test_restart():
     if ts[-1] > now_minute:             # the clock ticked over a minute meanwhile
         want.append(ts[-1])
     check(ts == want, f"3 every missed minute once, in order: {[(t - stopped_at) // 60 for t in ts]}")
-    filled = {line["t"]: line["used"].get("hot") for line in lines}
+    filled = {line["t"]: line["used"].get("viewer") for line in lines}
     check(all(filled[now_minute - b * 60] == 10 + b for b in range(1, 5)),
           "3 the missed minutes carry their request counts from Redis")
-    check("left" in lines[-1] and "up" in lines[-1], "3 the newest line is a full one")
+    check("db" in lines[-1] and "up" in lines[-1], "3 the newest line is a full one")
 
 
 def test_prune():
@@ -140,18 +130,18 @@ def test_page():
     minute = (int(time.time()) // 60 - 1) * 60
     for back in range(30, 0, -1):
         t = minute - back * 60
-        monitor.append({"t": t, "used": {"hot": 60, "backfill": 100 + back}, "limit": 240,
-                        "factor": 1.0, "up": back not in (10, 11), "behind": 110 + back,
-                        "hot": 5000, **({"left": 1000 - 10 * (30 - back)} if back % 10 == 0 else {})})
+        monitor.append({"t": t, "used": {"discover": 60, "viewer": 100 + back},
+                        "poly": {"discover": 40}, "limit": 240, "factor": 1.0,
+                        "up": back not in (10, 11), "poly_up": True,
+                        **({"db": 2 ** 30 * (5 + back / 100)} if back % 10 == 0 else {})})
     import viewer
     viewer.LOGIN_USER = None
     page = viewer.app.test_client().get("/status?window=1h&refresh=off")
     text = page.get_data(as_text=True)
     check(page.status_code == 200, f"5 /api-usage renders ({page.status_code})")
-    check("Request budget" in text and "stroke-dasharray" in text and "#f6d5d4" in text,
+    check("Request budget" in text and "stroke-dasharray" in text and "var(--down)" in text,
           "5 the budget chart has its limit line and the outage shading")
-    check("markets left" in text and "% <span" in text and "about" in text,
-          "5 backfill progress with a pace")
+    check("Space by table" in text and "catalogue" in text, "5 the database and catalogue sections")
     check(text.count("<svg") >= 4, f"5 charts drawn: {text.count('<svg')}")
 
 

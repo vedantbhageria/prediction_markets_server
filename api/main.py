@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException
 import db
 import ratelimit
 import store
-from api import __version__, config, jobs, usage
+from api import __version__, config, usage
 from api.common import ApiError, error_response
 from api.routes import health, v1
 
@@ -37,8 +37,6 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         # The database may be starting too; /health says so until it is up.
         log.warning("could not check the schema: %s: %s", type(exc).__name__, exc)
-    worker = jobs.Worker(config.JOB_WORKERS)
-    worker.start()
     writer = usage.Writer()
     writer.start()
     stop = threading.Event()
@@ -48,14 +46,15 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop.set()
-        worker.shutdown()
         writer.shutdown()
         db.close_pool()
 
 
 app = FastAPI(title="prediction_markets API", version=__version__, lifespan=lifespan,
-              description="Kalshi markets and one-minute trade candles. Send your key in the"
-                          " X-API-Key header. Lists take format=json, csv or parquet.")
+              description="Kalshi and Polymarket markets, the pairs that are the same market"
+                          " on both, and candles downloaded from the venues when asked."
+                          " Send your key in the X-API-Key header. Lists take format=json,"
+                          " csv or parquet.")
 app.include_router(health.router)
 app.include_router(v1.router)
 
