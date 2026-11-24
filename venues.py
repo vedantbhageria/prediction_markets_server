@@ -210,7 +210,11 @@ UNREACHABLE = (requests.ConnectionError,)
 # Requests that reached the link but kept failing once it was back up give up
 # after this many tries, so one bad request cannot wait forever.
 MAX_UNREACHABLE = 5
-QUICK_RETRIES = 3           # immediate retries of a dropped connection, 0.5 s, 1 s, 1.5 s apart
+# Immediate retries of a dropped connection before the host counts as down.
+# The mobile network here resets up to half of all new HTTPS connections to
+# the venues during the handshake (measured 24 Nov 2026), so a few tries are
+# not enough: 8 more make 9 failures in a row ~0.2% at that rate.
+QUICK_RETRIES = settings.QUICK_RETRIES
 
 
 def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None):
@@ -260,7 +264,7 @@ def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None)
             # every request to it wait for the next 30 s check).
             if blips < QUICK_RETRIES:
                 blips += 1
-                time.sleep(0.5 * blips)
+                time.sleep(min(0.3 * blips, 2.0))
                 continue
             blips = 0
             unreachable += 1

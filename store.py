@@ -33,10 +33,17 @@ def _schema_mark():
 
 
 def _schema_applied():
-    """The mark of the layout this database last had applied, or None."""
-    if not db.query("SELECT to_regclass('schema_applied') AS t")[0]["t"]:
+    """The mark of the layout this schema last had applied, or None.
+
+    Looked up in the current schema only: the tests put their own schema in
+    front of public on the search path, and an unqualified name would find
+    public's mark -- the layout would then never be made in the test's schema,
+    and every write would land in the real tables (25 Nov 2026)."""
+    r = db.query("SELECT current_schema() AS s,"
+                 " to_regclass(quote_ident(current_schema()) || '.schema_applied') AS t")[0]
+    if not r["t"]:
         return None
-    rows = db.query("SELECT mark FROM schema_applied")
+    rows = db.query(f'SELECT mark FROM "{r["s"]}".schema_applied')
     return rows[0]["mark"] if rows else None
 
 

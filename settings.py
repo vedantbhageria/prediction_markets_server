@@ -25,6 +25,9 @@ REDIS_PREFIX = os.environ.get("REDIS_PREFIX", "pm:")   # tests use their own
 # While a venue cannot be reached, every request to it waits and one check
 # tries to connect this often; the moment it works they all carry on.
 NET_PROBE_SECONDS = _num("NET_PROBE_SECONDS", 30, float)
+# ...and before that, a dropped connection is tried again at once this many
+# times (the network here resets many new connections to the venues).
+QUICK_RETRIES = _num("QUICK_RETRIES", 8)
 # A proxy (Cloudflare WARP in proxy mode: socks5h://127.0.0.1:40000) that
 # requests to these hosts go through by preference. If it cannot connect they
 # go direct, and try it again after VPN_RETRY_SECONDS; if the direct line
