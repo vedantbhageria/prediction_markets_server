@@ -4311,18 +4311,70 @@ var BOOT = {{ boot|tojson }};
         d.source.toLocaleString() + '</b> downloaded candles &middot; ' +
         stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]) +
         (d.partial ? ' &middot; <span class="err">the newest part only: more trades than one download reads</span>' : '') +
-        (d.updating ? ' &middot; downloading the newest trades&hellip;' : '');
+        (d.updating ? ' &middot; downloading the newest trades&hellip;' : '') +
+        ' &middot; <span class="hint">drag to pan, wheel to zoom, shift+wheel to scroll, double-click for all</span>';
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
+  }
+
+  // ---- pan, zoom and scroll, shared by both charts ----------------------------
+  // view = {a, b}: the stretch shown, in the chart's own units (bar index or
+  // milliseconds), inside [lo, hi]. Drag pans; the wheel zooms around the
+  // cursor; shift+wheel or a sideways swipe scrolls; double-click shows all.
+  function panZoom(cv, view, lo, hi, minSpan, plot, redraw) {
+    var drag = null;
+    function clamp() {
+      var span = Math.min(Math.max(view.b - view.a, minSpan), hi - lo);
+      if (view.a < lo) view.a = lo;
+      view.b = view.a + span;
+      if (view.b > hi) { view.b = hi; view.a = hi - span; }
+    }
+    function unitAt(px) { var g = plot(); return view.a + (px - g.left) / g.plotW * (view.b - view.a); }
+    cv.addEventListener('wheel', function (e) {
+      e.preventDefault();
+      var g = plot(), r = cv.getBoundingClientRect(), span = view.b - view.a;
+      var sideways = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+      if (sideways) {
+        var d = (Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY);
+        var shift = d / g.plotW * span;
+        view.a += shift; view.b += shift;
+      } else {
+        var at = unitAt(e.clientX - r.left), f = Math.exp(e.deltaY * 0.0015);
+        var next = Math.min(Math.max(span * f, minSpan), hi - lo);
+        view.a = at - (at - view.a) * next / span; view.b = view.a + next;
+      }
+      clamp(); redraw();
+    }, {passive: false});
+    cv.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      drag = {x: e.clientX, a: view.a, b: view.b};
+      cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing';
+    });
+    cv.addEventListener('pointermove', function (e) {
+      if (!drag) return;
+      var g = plot(), shift = (drag.x - e.clientX) / g.plotW * (drag.b - drag.a);
+      view.a = drag.a + shift; view.b = drag.b + shift; clamp(); redraw();
+    });
+    function end(e) { if (drag) { drag = null; cv.style.cursor = 'grab'; } }
+    cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+    cv.addEventListener('dblclick', function () { view.a = lo; view.b = hi; redraw(); });
+    cv.style.cursor = 'grab'; cv.style.touchAction = 'none';
+    return {dragging: function () { return !!drag; }};
   }
 
   function candleChart(cv, tip, bars) {
     var ctx = cv.getContext('2d'), geom = null, PADL = 54, PADR = 14, PADT = 12, PADB = 26, VOL = 70;
-    var lo = Math.min.apply(null, bars.map(function (b) { return b[3]; }));
-    var hi = Math.max.apply(null, bars.map(function (b) { return b[2]; }));
-    var padv = (hi - lo) * 0.08 || 0.01;
-    lo = Math.max(0, lo - padv); hi = Math.min(1, hi + padv);
-    if (hi - lo < 0.02) { var c = (hi + lo) / 2; lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02); }
-    var vmax = Math.max.apply(null, bars.map(function (b) { return b[5]; }));
+    var view = {a: 0, b: bars.length}, lo, hi, vmax, i0, i1;
+    function fit() {                              // the price axis follows what is in view
+      i0 = Math.max(0, Math.floor(view.a)); i1 = Math.min(bars.length, Math.ceil(view.b));
+      var shown = bars.slice(i0, i1);
+      if (!shown.length) shown = bars;
+      lo = Math.min.apply(null, shown.map(function (b) { return b[3]; }));
+      hi = Math.max.apply(null, shown.map(function (b) { return b[2]; }));
+      var padv = (hi - lo) * 0.08 || 0.01;
+      lo = Math.max(0, lo - padv); hi = Math.min(1, hi + padv);
+      if (hi - lo < 0.02) { var c = (hi + lo) / 2; lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02); }
+      vmax = Math.max.apply(null, shown.map(function (b) { return b[5]; }));
+    }
     function layout() {
       var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
       cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -4330,17 +4382,18 @@ var BOOT = {{ boot|tojson }};
       geom = {w: w, h: h, top: PADT, priceH: priceH, volTop: PADT + priceH + 10, left: PADL, plotW: w - PADL - PADR};
     }
     function y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.priceH; }
-    function x(i) { return geom.left + (i + 0.5) * (geom.plotW / bars.length); }
+    function x(i) { return geom.left + (i + 0.5 - view.a) * (geom.plotW / (view.b - view.a)); }
     function draw() {
-      layout(); ctx.clearRect(0, 0, geom.w, geom.h);
-      var bw = geom.plotW / bars.length, body = Math.max(1, Math.min(bw * 0.7, 14));
+      layout(); fit(); ctx.clearRect(0, 0, geom.w, geom.h);
+      var bw = geom.plotW / (view.b - view.a), body = Math.max(1, Math.min(bw * 0.7, 14));
       ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.font = '11px system-ui'; ctx.textAlign = 'right';
       for (var g = 0; g <= 4; g++) {
         var v = lo + (hi - lo) * g / 4, py = Math.round(y(v)) + 0.5;
         ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
         ctx.fillText(P(v), geom.left - 6, py + 3);
       }
-      for (var i = 0; i < bars.length; i++) {
+      ctx.save(); ctx.beginPath(); ctx.rect(geom.left, 0, geom.plotW, geom.h); ctx.clip();
+      for (var i = i0; i < i1; i++) {
         var b = bars[i], cx = x(i), up = b[4] > b[1], flat = b[4] === b[1];
         ctx.strokeStyle = ctx.fillStyle = flat ? C('--faint') : (up ? '#1a9c5b' : '#cc3d3d');
         ctx.beginPath(); ctx.moveTo(Math.round(cx) + 0.5, y(b[2])); ctx.lineTo(Math.round(cx) + 0.5, y(b[3])); ctx.stroke();
@@ -4349,19 +4402,23 @@ var BOOT = {{ boot|tojson }};
       }
       if (vmax > 0) {
         ctx.fillStyle = C('--accent-line');
-        for (var j = 0; j < bars.length; j++) {
+        for (var j = i0; j < i1; j++) {
           var vh = bars[j][5] / vmax * VOL;
           if (vh > 0) ctx.fillRect(x(j) - body / 2, geom.volTop + VOL - vh, body, vh);
         }
-        ctx.fillStyle = C('--faint'); ctx.textAlign = 'right'; ctx.fillText(fmt(vmax), geom.left - 6, geom.volTop + 10);
       }
+      ctx.restore();
+      if (vmax > 0) { ctx.fillStyle = C('--faint'); ctx.textAlign = 'right'; ctx.fillText(fmt(vmax), geom.left - 6, geom.volTop + 10); }
       ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
-      var step = Math.max(1, Math.floor(bars.length / 5));
-      for (var k = 0; k < bars.length; k += step) ctx.fillText(stamp(bars[k][0], true), x(k), geom.h - 8);
+      var step = Math.max(1, Math.floor((i1 - i0) / 5)), wide = bars[i1 - 1][0] - bars[i0][0] > 3 * 86400e3;
+      for (var k = i0; k < i1; k += step) ctx.fillText(wide ? stamp(bars[k][0], true) : clock(new Date(bars[k][0])) + ' ' + day(new Date(bars[k][0])).slice(5), x(k), geom.h - 8);
     }
+    var pz = panZoom(cv, view, 0, bars.length, Math.min(10, bars.length), function () { return geom; },
+                     function () { tip.style.display = 'none'; draw(); });
     cv.addEventListener('mousemove', function (e) {
-      var r = cv.getBoundingClientRect(), i = Math.floor((e.clientX - r.left - geom.left) / (geom.plotW / bars.length));
-      if (i < 0 || i >= bars.length) { tip.style.display = 'none'; draw(); return; }
+      if (pz.dragging()) return;
+      var r = cv.getBoundingClientRect(), i = Math.floor(view.a + (e.clientX - r.left - geom.left) / (geom.plotW / (view.b - view.a)));
+      if (i < i0 || i >= i1) { tip.style.display = 'none'; draw(); return; }
       var b = bars[i]; draw();
       ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
       ctx.moveTo(Math.round(x(i)) + 0.5, geom.top); ctx.lineTo(Math.round(x(i)) + 0.5, geom.top + geom.priceH); ctx.stroke(); ctx.setLineDash([]);
@@ -4417,13 +4474,14 @@ var BOOT = {{ boot|tojson }};
                             ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); }));
         status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; ' + ds.map(function (d, i) {
           return esc(short(t.items[i].title, 30)) + ' ' + d.bars.length.toLocaleString() + ' bars'; }).join(' &middot; ') +
-          ' &middot; hover for both values at one moment';
+          ' &middot; hover for both values at one moment &middot; <span class="hint">drag to pan, wheel to zoom,' +
+          ' shift+wheel to scroll, double-click for all</span>';
       });
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
   }
 
   function lineChart(cv, tip, t, raw) {
-    var ctx = cv.getContext('2d'), geom = null, series = [], x0, x1, lo, hi;
+    var ctx = cv.getContext('2d'), geom = null, series = [], x0, x1, lo, hi, view = {a: 0, b: 0}, pz = null;
     var COL = ['--ln-a', '--ln-b'];
     function build() {
       series = raw.map(function (pts, i) {
@@ -4432,8 +4490,16 @@ var BOOT = {{ boot|tojson }};
       });
       x0 = Math.min(series[0][0][0], series[1][0][0]);
       x1 = Math.max(series[0][series[0].length - 1][0], series[1][series[1].length - 1][0]);
+      if (!view.b) { view.a = x0; view.b = x1; }
+    }
+    function fit() {                              // the price axis follows what is in view
       lo = 1; hi = 0;
-      series.forEach(function (s) { s.forEach(function (p) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }); });
+      series.forEach(function (s) {
+        var before = at(s, view.a);
+        if (before) { lo = Math.min(lo, before[1]); hi = Math.max(hi, before[1]); }
+        s.forEach(function (p) { if (p[0] >= view.a && p[0] <= view.b) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; } });
+      });
+      if (hi < lo) { lo = 0; hi = 1; }
       var padv = (hi - lo) * 0.08 || 0.01;
       lo = Math.max(0, lo - padv); hi = Math.min(1, hi + padv);
       if (hi - lo < 0.02) { var c = (hi + lo) / 2; lo = Math.max(0, c - 0.01); hi = Math.min(1, lo + 0.02); lo = Math.max(0, hi - 0.02); }
@@ -4443,7 +4509,7 @@ var BOOT = {{ boot|tojson }};
       cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       geom = {w: w, h: h, top: 12, plotH: h - 12 - 30, left: 54, plotW: w - 54 - 14};
     }
-    function X(ms) { return geom.left + (ms - x0) / ((x1 - x0) || 1) * geom.plotW; }
+    function X(ms) { return geom.left + (ms - view.a) / ((view.b - view.a) || 1) * geom.plotW; }
     function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.plotH; }
     function at(s, ms) {                         // the last point at or before ms
       var a = 0, b = s.length - 1;
@@ -4452,7 +4518,7 @@ var BOOT = {{ boot|tojson }};
       return s[a];
     }
     function draw(cross) {
-      layout(); ctx.clearRect(0, 0, geom.w, geom.h);
+      layout(); fit(); ctx.clearRect(0, 0, geom.w, geom.h);
       ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.font = '11px system-ui'; ctx.textAlign = 'right';
       for (var g = 0; g <= 4; g++) {
         var v = lo + (hi - lo) * g / 4, py = Math.round(Y(v)) + 0.5;
@@ -4460,11 +4526,12 @@ var BOOT = {{ boot|tojson }};
         ctx.fillText(P(v), geom.left - 6, py + 3);
       }
       ctx.textAlign = 'center';
-      var span = x1 - x0;
+      var span = view.b - view.a;
       for (var k = 0; k <= 5; k++) {
-        var ms = x0 + span * k / 5, d = new Date(ms);
+        var ms = view.a + span * k / 5, d = new Date(ms);
         ctx.fillText(span <= 36 * 3600e3 ? clock(d) : day(d), X(ms), geom.h - 10);
       }
+      ctx.save(); ctx.beginPath(); ctx.rect(geom.left, 0, geom.plotW, geom.h); ctx.clip();
       series.forEach(function (s, i) {
         ctx.strokeStyle = C(COL[i]); ctx.lineWidth = 1.4; ctx.beginPath();
         for (var j = 0; j < s.length; j++) {          // steps: a price holds until the next one
@@ -4473,6 +4540,7 @@ var BOOT = {{ boot|tojson }};
         }
         ctx.stroke(); ctx.lineWidth = 1;
       });
+      ctx.restore();
       if (cross != null) {
         ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
         ctx.moveTo(Math.round(X(cross)) + 0.5, geom.top); ctx.lineTo(Math.round(X(cross)) + 0.5, geom.top + geom.plotH);
@@ -4480,9 +4548,10 @@ var BOOT = {{ boot|tojson }};
       }
     }
     cv.addEventListener('mousemove', function (e) {
+      if (pz && pz.dragging()) return;
       var r = cv.getBoundingClientRect(), px = e.clientX - r.left;
       if (px < geom.left || px > geom.left + geom.plotW) { tip.style.display = 'none'; draw(); return; }
-      var ms = x0 + (px - geom.left) / geom.plotW * (x1 - x0);
+      var ms = view.a + (px - geom.left) / geom.plotW * (view.b - view.a);
       draw(ms);
       tip.innerHTML = '<b>' + stamp(ms) + '</b>' + series.map(function (s, i) {
         var p = at(s, ms);
@@ -4491,7 +4560,12 @@ var BOOT = {{ boot|tojson }};
       place(tip, e, r, geom.w);
     });
     cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
-    build(); draw();
+    build(); layout();
+    // At least a few bars' worth of time in view.
+    var minSpan = Math.max(60e3, Math.min(x1 - x0, ((series[0][1] || series[0][0])[0] - series[0][0][0]) * 10 || 60e3));
+    pz = panZoom(cv, view, x0, x1, minSpan, function () { return geom; },
+                 function () { tip.style.display = 'none'; draw(); });
+    draw();
     return {series: true, draw: function () { draw(); }, redraw: function (tt) { t = tt; build(); draw(); }};
   }
 
@@ -4647,6 +4721,13 @@ LIVE_PAGE = """
  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: middle; }
  .live-dot.on { background: var(--ok); }
  @media (max-width: 900px) { .lv-grid { grid-template-columns: 1fr; } .tape { max-height: 300px; } canvas { height: 340px; } }
+ .lv-busy { margin: 12px 0; }
+ .busy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+ table.busy { border-collapse: collapse; width: 100%; font-size: 13px; }
+ table.busy th, table.busy td { border-bottom: 1px solid var(--line2); padding: 3px 6px; text-align: right; white-space: nowrap; }
+ table.busy th.l, table.busy td.l { text-align: left; white-space: normal; }
+ table.busy th { color: var(--muted); font-weight: normal; font-size: 12px; }
+ @media (max-width: 800px) { .busy-grid { grid-template-columns: 1fr; } }
 </style>
 
 {{ topbar('live') }}
@@ -4665,6 +4746,23 @@ LIVE_PAGE = """
   <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
   <span class="sugg" id="sugg"></span>
 </span>
+
+<details class="fold lv-busy" id="busy"{% if not ms %} open{% endif %}><summary>Busiest markets now
+  <small class="help">open markets with the most trading in the last day, each venue; &ldquo;both&rdquo; opens a market with its pair on the other venue</small></summary><div class="in">
+<div class="busy-grid">
+{% for venue, rows in busy %}
+  <table class="busy">
+    <tr><th class="l">{{ 'Kalshi' if venue == 'kalshi' else 'Polymarket' }}</th><th>last day</th><th>closes</th><th></th></tr>
+    {% for r in rows %}
+    <tr><td class="l"><a href="/live?ticker={{ r.id|urlencode }}" title="{{ r.id }}">{{ r.title[:70] }}{% if r.sub %} &mdash; {{ r.sub[:30] }}{% endif %}</a></td>
+        <td>{{ '{:,.0f}'.format(r.v24 or 0) }}{{ ' $' if venue == 'poly' else '' }}</td>
+        <td>{{ r.closes }}</td>
+        <td>{% if r.pair %}<a href="/live?ticker={{ r.pair.k|urlencode }}&with={{ r.pair.p|urlencode }}{{ '&inv=1' if r.pair.inv else '' }}">both</a>{% endif %}</td></tr>
+    {% else %}<tr><td colspan="4" class="help">none open</td></tr>{% endfor %}
+  </table>
+{% endfor %}
+</div>
+</div></details>
 
 {% if ms %}
 {% for m in ms %}
@@ -5037,7 +5135,45 @@ def live_page():
             ms.append(m)
     partner = linkview.linked(ms[0]["id"])[:1] if len(ms) == 1 else []
     return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST,
-                                  inv=request.args.get("inv") == "1", partner=partner)
+                                  inv=request.args.get("inv") == "1", partner=partner,
+                                  busy=_cached(("busy",), 120, _busy, stale=True))
+
+
+BUSY_ROWS = 15
+
+
+def _busy():
+    """The open markets with the most trading in the last day on each venue
+    (the catalogue's 24-hour volume), each with its pair on the other venue if
+    it has one: what is worth watching live."""
+    out = []
+    for venue, sql in (("kalshi", f"""
+            SELECT m.ticker AS id, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub,
+                   (m.raw->>'volume_24h_fp')::numeric AS v24, m.close_time AS closes_at
+            FROM kalshi_markets m WHERE m.close_time > now()
+            ORDER BY (m.raw->>'volume_24h_fp')::numeric DESC NULLS LAST LIMIT {BUSY_ROWS}"""),
+                       ("poly", f"""
+            SELECT m.condition_id AS id, m.question AS title, '' AS sub,
+                   (m.raw->>'volume24hr')::numeric AS v24, m.end_date AS closes_at
+            FROM poly_markets m WHERE m.closed IS NOT TRUE
+            ORDER BY (m.raw->>'volume24hr')::numeric DESC NULLS LAST LIMIT {BUSY_ROWS}""")):
+        rows = [dict(r) for r in db.query(sql)]
+        key = "kalshi_ticker" if venue == "kalshi" else "condition_id"
+        pairs = {}
+        if rows:
+            for p in db.query(f"""SELECT kalshi_ticker, condition_id, poly_index FROM market_links
+                                  WHERE status <> 'rejected' AND {key} = ANY(%s)""",
+                              ([r["id"] for r in rows],)):
+                pairs.setdefault(p[key], {"k": p["kalshi_ticker"], "p": p["condition_id"],
+                                          "inv": p["poly_index"] == 1})
+        for r in rows:
+            sub = (r["sub"] or "").strip()
+            r["sub"] = "" if sub.lower() in ("yes", "no") or sub.lower() in (r["title"] or "").lower() else sub
+            r["title"] = r["title"] or r["id"]
+            r["closes"] = _when(r["closes_at"]) if r["closes_at"] else ""
+            r["pair"] = pairs.get(r["id"])
+        out.append((venue, rows))
+    return out
 
 
 LINKABLE = ("kalshi_candles", "poly_candles", "kalshi_markets", "poly_markets")
@@ -5349,7 +5485,9 @@ def visualise_data():
                     "traded": len(bars)})
 
 
-STALE_SECONDS = 15 * 60       # a catalogue this far behind puts a line under the top bar
+# A full read of a venue's open markets takes minutes (Polymarket's ~8), so its
+# age runs up to twice that in the normal way of things.
+STALE_SECONDS = 30 * 60       # a catalogue this far behind puts a line under the top bar
 
 
 def _behind(s):
