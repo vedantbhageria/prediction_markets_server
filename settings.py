@@ -85,7 +85,15 @@ POLY_GAMMA_URL = os.environ.get("POLY_GAMMA_URL", "").strip() or "https://gamma-
 POLY_DATA_URL = os.environ.get("POLY_DATA_URL", "").strip() or "https://data-api.polymarket.com"
 
 # --- Stake (stake.py): a third set of odds, read-only -------------------------
-# Where its odds come from; empty = off. "file" is the only source so far.
+# Where its odds come from: "oddspapi" (oddspapi.py) or "file"; empty = off.
 STAKE_SOURCE = os.environ.get("STAKE_SOURCE", "").strip()
 STAKE_FILE = os.environ.get("STAKE_FILE", "").strip() or "data/stake.json"
+# Never more often than this; OddsPapi's monthly allowance makes it far rarer.
 STAKE_POLL_SECONDS = _num("STAKE_POLL_SECONDS", 300, float)
+STAKE_LEAGUES = [x.lower() for x in _list("STAKE_LEAGUES")]     # empty = all of oddspapi.LEAGUES
+ODDSPAPI_KEY = os.environ.get("ODDSPAPI_KEY", "").strip()
+# The proxy its requests go through (names are looked up there too); without
+# one it does not connect at all.
+ODDSPAPI_PROXY = (os.environ.get("ODDSPAPI_PROXY", "").strip() or VPN_PROXY
+                  or os.environ.get("POLY_WS_PROXY", "").strip())
+ODDSPAPI_URL = os.environ.get("ODDSPAPI_URL", "").strip() or "https://api.oddspapi.io"

@@ -244,6 +244,7 @@ def _stake(state):
     """Stake's odds, read once. A source that fails leaves the last odds where
     they are, with their own time: they go stale, they are not deleted."""
     v = state.setdefault("stake", {})
+    v["tried_at"] = time.time()
     try:
         read_at, events, outcomes = stake.sync()
         v.update(synced_at=time.time(), error="")
@@ -255,9 +256,9 @@ def _stake(state):
 
 
 def _stake_loop(state, stop):
-    while not stop.is_set():
+    while not stop.wait(stake.due_in(state.get("stake", {}).get("tried_at"))):
         _stake(state)
-        stop.wait(max(5.0, settings.STAKE_POLL_SECONDS))
+        stop.wait(5)
 
 
 def run(stop, prune=True, after_pass=None):
@@ -299,7 +300,7 @@ def run_once(stop, prune=True):
         t.start()
     for t in threads:
         t.join()
-    if stake.enabled() and not stop.is_set():
+    if stake.enabled() and not stop.is_set() and not stake.due_in(None):
         _stake(state)
     if prune and settings.MARKET_RETENTION_DAYS > 0 and not stop.is_set():
         _prune(stop)

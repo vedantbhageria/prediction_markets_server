@@ -356,7 +356,7 @@ def check_stake(ctx):
         return OK, "off", {}
     s = stake.summary()
     age = s["age_s"]
-    return (_level(age if age is not None else 1e9, 3600, 6 * 3600),
+    return ((OK, WARN, FAIL)[s["late"]],
             f"odds read {_age(age)}, {s['events']:,} events, {s['linked']:,} outcomes linked",
             {"age_s": age, "events": s["events"], "linked": s["linked"]})
 

@@ -42,6 +42,7 @@ import ondemand
 import paths
 from db import connection
 import linkview
+import oddspapi
 import stake
 import logbook
 import ratelimit
@@ -2022,7 +2023,7 @@ STATUS_PAGE = """
   <div class="tile {{ 'warn' if pr.unreviewed else '' }}"><b>{{ '{:,}'.format(pr.unreviewed) }}</b><span>pairs not reviewed yet</span></div>
   <div class="tile {{ 'good' if sc.age is not none and sc.age < 1800 else 'warn' if sc.age is not none else '' }}"><b>{{ sc.age_text }}</b>
     <span>since the scanner's last round &middot; {{ sc.after_fees }} findings after fees</span></div>
-  {% if sk.enabled %}<div class="tile {{ 'bad' if sk.age_s is none or sk.age_s > 21600 else 'warn' if sk.age_s > 3600 or sk.error else 'good' }}"><b>{{ sk.age_text }}</b>
+  {% if sk.enabled %}<div class="tile {{ 'bad' if sk.late == 2 else 'warn' if sk.late or sk.error else 'good' }}"><b>{{ sk.age_text }}</b>
     <span><a href="/stake">Stake</a> odds read &middot; {{ sk.events }} events, {{ sk.linked }} linked{% if sk.error %} &middot; {{ sk.error }}{% endif %}</span></div>{% endif %}
   <div class="tile"><b>{{ dl.markets }}</b><span>markets' candles in the cache &middot; {{ dl.memory }}</span></div>
   <div class="tile"><b>{{ d.size }}</b><span>database on disk</span></div>
@@ -2373,6 +2374,9 @@ def _stake_state():
         s["error"] = json.loads(paths.state("discovery.json").read_text()).get("stake", {}).get("error") or ""
     except (OSError, ValueError):
         s["error"] = ""
+    s["usage"] = oddspapi.usage() if s["source"] == "oddspapi" else None
+    if s["usage"] and s["usage"]["next_at"]:
+        s["usage"]["next"] = _when(datetime.fromtimestamp(s["usage"]["next_at"], timezone.utc))
     s["age_text"] = _behind(s["age_s"]) + " ago" if s["age_s"] is not None else "never"
     return s
 
@@ -5413,12 +5417,11 @@ STAKE_PAGE_HTML = """<!doctype html>
 </style>
 {{ topbar('stake') }}
 <main class="pm-main">
-<div class="pm-head"><h1>Stake</h1><span class="sub">{% if sk.enabled %}source: {{ sk.source }} &middot; odds read {{ sk.age_text }}{% else %}not connected{% endif %}</span></div>
+<div class="pm-head"><h1>Stake</h1><span class="sub">{% if sk.enabled %}source: {{ sk.source }} &middot; odds read {{ sk.age_text }}{% if sk.usage %} &middot; next read {{ sk.usage.next }} &middot; {{ sk.usage.used }} of {{ sk.usage.limit }} requests used this month{% endif %}{% else %}not connected{% endif %}</span></div>
 {% if not sk.enabled %}
-<div class="msg why"><b>No odds source is set, so nothing is being read.</b> Stake has no public odds API. Set
-  <code>STAKE_SOURCE=file</code> in the server's <code>.env</code> and have something write
-  <code>data/stake.json</code> in the form described at the top of <code>stake.py</code>; a paid feed would be added
-  there as one more source. This page only reads: no login, no account, no bets.</div>
+<div class="msg why"><b>No odds source is set, so nothing is being read.</b> Stake has no public odds API, so they
+  come through OddsPapi: put <code>ODDSPAPI_KEY</code> and <code>STAKE_SOURCE=oddspapi</code> in the server's
+  <code>.env</code> and restart. This page only reads: no login, no account, no bets.</div>
 {% elif sk.error %}<div class="msg">The last read failed: {{ sk.error }}. What is below is from the read before.</div>{% endif %}
 {% if sk.enabled or rows %}
 <p class="help">One row per outcome. <b>Implied</b> is 1 / odds; <b>fair</b> takes the book's <b>margin</b> out.

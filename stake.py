@@ -8,11 +8,8 @@ public odds API, so the odds come from a *source*: one function in SOURCES
 that returns (read_at, events). STAKE_SOURCE in .env picks it; empty means
 off, and then nothing runs.
 
-  file    STAKE_FILE, a JSON file something else writes (the form below)
-
-A paid odds feed is added as one more function beside read_file, named in
-SOURCES, taking its key from .env. None is written yet: which one to use is
-not decided, and a guessed request format would only look finished.
+  oddspapi   oddspapi.py: the OddsPapi service, with ODDSPAPI_KEY
+  file       STAKE_FILE, a JSON file something else writes (the form below)
 
 The form every source returns (the file is exactly this):
 
@@ -47,6 +44,7 @@ from pathlib import Path
 from psycopg2.extras import execute_values
 
 import db
+import oddspapi
 import paths
 import settings
 
@@ -135,7 +133,20 @@ def read_file(path=None):
     return parse(doc)
 
 
-SOURCES = {"file": read_file}
+SOURCES = {"file": read_file, "oddspapi": lambda: parse(oddspapi.read())}
+
+
+def due_in(last):
+    """Seconds until the next read is due, `last` being when one was last
+    tried (unix seconds, or None). OddsPapi keeps its own, across restarts."""
+    if settings.STAKE_SOURCE == "oddspapi":
+        return oddspapi.due_in()
+    return max(0.0, last + settings.STAKE_POLL_SECONDS - datetime.now(timezone.utc).timestamp()) if last else 0.0
+
+
+def every():
+    """About how long there is between reads, in seconds."""
+    return (oddspapi.every() if settings.STAKE_SOURCE == "oddspapi" else None) or settings.STAKE_POLL_SECONDS
 
 
 def fetch():
@@ -284,7 +295,8 @@ def summary():
                             WHERE l.status <> 'rejected') AS linked,
                            (SELECT max(read_at) FROM stake_outcomes) AS read_at""")[0]
     age = (datetime.now(timezone.utc) - r["read_at"]).total_seconds() if r["read_at"] else None
-    return {"enabled": enabled(), "source": settings.STAKE_SOURCE or None, "events": r["events"],
+    late = 0 if age is not None and age < 2 * every() + 3600 else 1 if age is not None and age < 6 * every() + 6 * 3600 else 2
+    return {"late": late, "every_s": round(every()), "enabled": enabled(), "source": settings.STAKE_SOURCE or None, "events": r["events"],
             "outcomes": r["outcomes"], "linked": r["linked"], "read_at": r["read_at"],
             "age_s": round(age) if age is not None else None}
 

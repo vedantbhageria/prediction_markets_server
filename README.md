@@ -184,7 +184,8 @@ the request: up to 24 hours and 20,000 bars a request.
   on one axis
 - **Stake** (`/stake`, `pm.stake()`, `/v1/stake/odds`): Stake's sportsbook odds
   beside the Kalshi market that asks the same. Off until `STAKE_SOURCE` is set
-  (`stake.py` has the form a source returns); reads only, never signs in or bets,
+  (`oddspapi`, with `ODDSPAPI_KEY`: reads are spaced to fit its monthly
+  allowance; `python oddspapi.py` says how often; or `file`); reads only, never signs in or bets,
   and the scanner ignores it. `stakelinks.py` makes the links, from `scan.py`
 - **Pairs**, and **Catalogue** (both venues by sector, the pairs by matcher)
 - **`/scan`**: the scanner's findings, each with its working and the fee rule
