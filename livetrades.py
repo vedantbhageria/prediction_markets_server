@@ -81,7 +81,8 @@ POLY_COMMAND = 1.0              # seconds between subscribe / unsubscribe comman
 SHOWN = 3600                    # how far back a page looks
 FILL_FOR = 15 * 60              # ...by when Polymarket's trade list is taken to have caught up
 KALSHI_QUIET = 8.0              # seconds without an answer that count as no connection
-POLY_QUIET = 25.0               # ...(Polymarket answers a PING every ~10 s)
+POLY_QUIET = 10.0               # ...(a PING is sent every POLY_PING, so a live line is never silent this long)
+POLY_PING = 3.0
 POLY_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 POLY_WS_PROXY = os.environ.get("POLY_WS_PROXY", "").strip()
 PREFIX = settings.REDIS_PREFIX + "live:"
@@ -504,7 +505,7 @@ async def _poly_session():
     they are opened and closed. Returns once none has been wanted for a while."""
     import websockets
     on, token_to, fresh = {}, {}, set()     # what it carries; token -> (market, first outcome?); added, not heard from yet
-    kwargs = {"open_timeout": 20, "ping_interval": None}
+    kwargs = {"open_timeout": 8, "ping_interval": None, "close_timeout": 1}
     if POLY_WS_PROXY:
         kwargs["proxy"] = POLY_WS_PROXY
     async with websockets.connect(POLY_WS, **kwargs) as ws:
@@ -538,7 +539,7 @@ async def _poly_session():
                         token_to.update({t: (i, t == want[i][1]) for t in want[i][0]})
                     fresh |= set(new)
                 commanded = now
-            if now - last_ping > 10:            # the venue expects a PING every ~10 s
+            if now - last_ping > POLY_PING:     # the venue expects one every ~10 s at least
                 await ws.send("PING")
                 last_ping = now
             try:
@@ -589,15 +590,18 @@ async def _poly_session():
 
 def _poly_loop():
     async def run():
+        wait = 0.5
         while True:
             if not _poly_subscriptions():
                 await asyncio.sleep(0.5)
                 continue
+            began = time.time()
             try:
                 await _poly_session()
             except Exception as exc:
+                wait = 0.5 if time.time() - began > 30 else min(wait * 2, 5.0)   # at once after a good one; slower if it keeps failing
                 _poly_error(f"Polymarket's live feed dropped ({type(exc).__name__}); reconnecting")
-                await asyncio.sleep(3)
+                await asyncio.sleep(wait)
     asyncio.run(run())
 
 
