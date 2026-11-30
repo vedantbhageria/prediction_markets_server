@@ -230,6 +230,10 @@
         for (var q = from; q <= end; q++) points(q).forEach(function (x, k) { ss[k].update(x, q < last); });
       }
       last = end;
+      if (sum) {                                     // no label on the axis where there is no sum now
+        var has = total(end) != null;
+        if (sum.has !== has) { sum.has = has; sum.applyOptions({lastValueVisible: has}); }
+      }
       if (!leg.over) label(null);
     }
     function show(win, end) {

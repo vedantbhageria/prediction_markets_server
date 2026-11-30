@@ -5423,6 +5423,7 @@ LIVE_PAGE = """
           MS[i].inv = e.target.checked;
           history.replaceState(null, '', liveUrl(MS.map(function (m) { return m.id; }), turned()));
           retab(function (t) { t.inv = turnedIds(); });
+          retape();                                 // its rows too are of 1 - p now
         } else if (e.target.classList.contains('ins')) MS[i].insum = e.target.checked;
         else return;
         want.reset = true; books(); stats(); draw();
@@ -5498,7 +5499,7 @@ LIVE_PAGE = """
       return '<div class="book">' + head +
         asks.slice().reverse().map(function (x) { return row(x, 'ask'); }).join('') +
         '<div class="spread">' + (q.b != null && q.a != null ? 'spread ' + ((q.a - q.b) * 100).toFixed(1) + ' &middot; mid ' + P((q.a + q.b) / 2)
-                                  : 'one side empty') + '</div>' +
+                                  : q.b == null && q.a == null ? 'empty' : q.a == null ? 'no one selling' : 'no one buying') + '</div>' +
         bids.map(function (x) { return row(x, 'bid'); }).join('') + '</div>';
     }).join('');
   }
@@ -5515,7 +5516,9 @@ LIVE_PAGE = """
     var body = document.getElementById('tape');
     body.querySelectorAll('tr.new').forEach(function (r) { r.className = ''; });
     body.insertAdjacentHTML('afterbegin', fresh.slice(-(most || 80)).reverse().map(function (x) {
-      var t = x.t, side = (t.side || '').toLowerCase(), cls = side === 'buy' || side === 'yes' ? 'buy' : side === 'sell' || side === 'no' ? 'sell' : '';
+      var t = x.t, side = (t.side || '').toLowerCase();
+      if (x.m.inv) side = {buy: 'sell', sell: 'buy', yes: 'no', no: 'yes'}[side] || side;      // buying p is selling 1 - p
+      var cls = side === 'buy' || side === 'yes' ? 'buy' : side === 'sell' || side === 'no' ? 'sell' : '';
       var i = MS.indexOf(x.m);
       return '<tr class="new"><td class="l w" style="max-width:none;width:auto">' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + clock(t.t * 1000) +
         '</td><td class="' + cls + '">' + esc(side) + '</td><td>' + P(price(x.m, t.p)) + '</td><td>' + fmt(t.s) + '</td></tr>'; }).join(''));
