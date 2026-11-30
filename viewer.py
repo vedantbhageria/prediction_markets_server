@@ -5116,7 +5116,8 @@ LIVE_PAGE = """
   </div>
 </div>
 <div class="bar"><span class="band" style="background:rgba(214,64,58,.45)"></span>no connection
-  <span class="band" style="background:rgba(217,164,0,.45)"></span>connected, this stretch is still filling in
+  <span class="band" style="background:rgba(217,164,0,.45)"></span>missed in a drop, still filling in
+  <span class="band" style="background:rgba(128,128,128,.35)"></span>not followed then
   <span class="band" style="border:1px solid var(--line)"></span>connected: an empty stretch had no trades
   &middot; dashed <span style="color:#cc3d3d">red</span> best ask, <span style="color:#1a9c5b">green</span> best bid</div>
 <div class="bar" id="note"></div>
@@ -5233,9 +5234,9 @@ LIVE_PAGE = """
   function note() {
     var kinds = MS.map(function (m) { return m.venue; });
     document.getElementById('note').textContent =
-      (kinds.indexOf('kalshi') >= 0 ? 'Kalshi: its trade list and order book read every 2 seconds; trades start 15 minutes back. ' : '') +
-      (kinds.indexOf('poly') >= 0 ? 'Polymarket: trades and the order book pushed over its live feed; the 15 minutes before the market ' +
-        'was opened here come from its trade history, which runs about 7 minutes behind, so that stretch fills in over the first minutes.' : '');
+      (kinds.indexOf('kalshi') >= 0 ? 'Kalshi: its trade list and order book read every 2 seconds. ' : '') +
+      (kinds.indexOf('poly') >= 0 ? 'Polymarket: trades and the order book pushed over its live feed. ' : '') +
+      'A market is followed from when it is opened: earlier trades are not fetched, only those missed in a dropped connection.';
   }
   // How far the price has moved in the last five minutes, or since the first trade held.
   function moved(m, now, bare) {
@@ -5406,7 +5407,8 @@ LIVE_PAGE = """
       m.gaps.forEach(function (g) { all.push([g[0], Math.min(g[1], now), g[2]]); });
       if (now - m.heard > 5) all.push([m.heard, now, 'down']);
     });
-    return all.sort(function (a, b) { return (a[2] === 'down') - (b[2] === 'down'); });
+    var order = {unwatched: 0, filling: 1, down: 2};
+    return all.sort(function (a, b) { return order[a[2]] - order[b[2]]; });
   }
   function pick(k, quiet) {
     kind = k;
@@ -5444,7 +5446,7 @@ LIVE_PAGE = """
     ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
     bands(from, to, now);
     if (hi < lo) { ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
-      ctx.fillText(cur.state === 'down' ? 'no connection' : cur.state === 'filling' ? 'filling in\\u2026' : 'connected, no trades', w / 2, h / 2); return; }
+      ctx.fillText(cur.state === 'down' ? 'no connection' : cur.state === 'filling' ? 'filling in\\u2026' : 'connected, no trades yet', w / 2, h / 2); return; }
     var pd = Math.max((hi - lo) * 0.1, 0.005); lo = Math.max(0, lo - pd); hi = Math.min(1, hi + pd);
     function X(sec) { return geom.left + (sec - from) / (to - from) * geom.plotW; }
     function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.priceH; }
@@ -5502,7 +5504,7 @@ LIVE_PAGE = """
     }
   }
   // Where "no trades" does not mean quiet: red, no connection; amber, not read yet.
-  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)'};
+  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)', unwatched: 'rgba(128, 128, 128, 0.07)'};
   function bands(from, to, now) {
     var all = [];
     MS.forEach(function (m) {
@@ -5510,7 +5512,7 @@ LIVE_PAGE = """
       if (now - m.heard > 5) all.push([m.heard, now, 'down']);      // this page has had no answer
     });
     cur.state = '';
-    ['filling', 'down'].forEach(function (kind) {
+    ['unwatched', 'filling', 'down'].forEach(function (kind) {
       ctx.fillStyle = BAND[kind];
       all.forEach(function (g) {
         if (g[2] !== kind) return;

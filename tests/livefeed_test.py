@@ -60,6 +60,96 @@ def clean():
         r.delete(k)
 
 
+def sockets():
+    """One Polymarket connection, on which markets come and go."""
+    import asyncio
+    import json
+    import threading
+
+    import websockets
+    from websockets.asyncio.server import serve
+
+    got, conns, up, lp, live = [], [], threading.Event(), {}, set()
+
+    async def handler(ws):
+        conns.append(ws)
+        live.add(ws)
+        subs = set()
+        try:
+            async for raw in ws:
+                if raw == "PING":
+                    await ws.send("PONG")
+                    continue
+                m = json.loads(raw)
+                got.append((len(conns), time.time(), m))
+                if m.get("operation") == "unsubscribe":
+                    subs -= set(m["assets_ids"])
+                    continue
+                subs |= set(m["assets_ids"])
+                for a in m["assets_ids"]:
+                    await ws.send(json.dumps([{"event_type": "book", "asset_id": a, "timestamp": str(int(time.time() * 1000)),
+                                               "bids": [{"price": "0.4", "size": "5"}], "asks": [{"price": "0.5", "size": "5"}]}]))
+                    await ws.send(json.dumps({"event_type": "last_trade_price", "asset_id": a, "price": "0.45", "size": "3",
+                                              "side": "BUY", "timestamp": str(int(time.time() * 1000))}))
+        finally:
+            live.discard(ws)
+
+    async def serve_it():
+        async with serve(handler, "127.0.0.1", 0) as s:
+            lp["port"], lp["loop"] = s.sockets[0].getsockname()[1], asyncio.get_running_loop()
+            up.set()
+            await asyncio.Future()
+    threading.Thread(target=lambda: asyncio.run(serve_it()), daemon=True).start()
+    up.wait(5)
+    L.POLY_WS, L.POLY_WS_PROXY, L.POLY_COMMAND = f"ws://127.0.0.1:{lp['port']}", "", 0.4
+    L.venues.poly_trades = lambda ident, cursor: ([], None)
+    L.db.query = lambda sql, p: [{"yes_token_id": p[0] + "-y", "tokens": json.dumps([p[0] + "-y", p[0] + "-n"])}]
+    L._watch.clear()
+    L._books.clear()
+    threading.Thread(target=L._poly_loop, daemon=True).start()
+
+    def until(what, sec=6):
+        end = time.time() + sec
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        return what()
+    L.watch("poly", "0xa")
+    check("the first market opens the connection and gets its book", until(lambda: L.book("poly", "0xa")), got)
+    check("...and is followed from then, with nothing to fill", until(lambda: L._watch[("poly", "0xa")]["alive"])
+          and L._watch[("poly", "0xa")]["fills"] == [] and "down" not in [x[2] for x in L.stretches("poly", "0xa")])
+    a0 = dict(L._watch[("poly", "0xa")])
+    for i in range(30):
+        L.watch("poly", f"0xm{i}")
+    check("thirty more get theirs", until(lambda: all(L.book("poly", f"0xm{i}") for i in range(30))))
+    check("...on the same connection, in a command or two, not thirty", len(conns) == 1 and len(got) <= 4, (len(conns), len(got)))
+    check("...each once", sorted(t for _, _, m in got for t in m["assets_ids"]) == sorted(
+        f"{x}-{y}" for x in ["0xa"] + [f"0xm{i}" for i in range(30)] for y in "yn"))
+    check("the first one never noticed", L._watch[("poly", "0xa")]["fills"] == [] and L._watch[("poly", "0xa")]["since"] == a0["since"])
+    for i in range(29):
+        del L._watch[("poly", f"0xm{i}")]
+    check("closing takes them off it", until(lambda: any(m.get("operation") == "unsubscribe" for _, _, m in got)) and until(
+        lambda: sum(len(m["assets_ids"]) for _, _, m in got if m.get("operation") == "unsubscribe") == 58) and len(conns) == 1)
+    # Closed and opened again faster than the connection looked: its book comes again.
+    del L._watch[("poly", "0xm29")]
+    L._books.pop(("poly", "0xm29"), None)
+    L.watch("poly", "0xm29")
+    check("closed and opened at once, it has its book", until(lambda: L.book("poly", "0xm29")))
+    times = [t for _, t, _ in got]
+    check("commands are spaced", len(conns) == 1 and all(b - a >= 0.3 for a, b in zip(times, times[2:])), times)
+    held = {x["id"] for x in L.trades_since("poly", "0xa", 0)}
+    check("a trade is kept once", len(held) == len(L.trades_since("poly", "0xa", 0)) >= 1)
+    # The connection drops: everything wanted is asked for in one go, and what was missed is to be filled.
+    time.sleep(1.2)
+    n = len(got)
+    for ws in list(live):
+        asyncio.run_coroutine_threadsafe(ws.close(), lp["loop"])
+    check("a drop: one new connection, one command with all of them", until(lambda: len(conns) == 2 and len(got) > n, 12)
+          and set(got[n][2]["assets_ids"]) == {"0xa-y", "0xa-n", "0xm29-y", "0xm29-n"} and got[n][2].get("type") == "market", got[n:])
+    check("...and only then something to fill, from when it dropped", until(lambda: len(L._watch[("poly", "0xa")]["fills"]) == 1)
+          and [x[2] for x in L.stretches("poly", "0xa") if x[2] == "filling"] == ["filling"])
+    L._watch.clear()
+
+
 def main():
     clean()
     L._kalshi_get = venue
@@ -118,18 +208,21 @@ def main():
     L._kalshi_read, L.KALSHI_MOST = keep, most
     L._watch.clear()
     L.watch("kalshi", "T")
-    last = max(t for t, _ in V if t < time.time())
-    check("opened again, it carries on from the last trade held",
-          abs(L._watch[("kalshi", "T")]["from"] - max(t for t, _ in V)) < 1, (L._watch[("kalshi", "T")]["from"], last))
+    check("opened again: nothing before now is fetched", abs(L._watch[("kalshi", "T")]["from"] - time.time()) < 2)
+    g = L.stretches("kalshi", "T")
+    check("...and the time away is marked, from the last trade held", [x[2] for x in g] == ["unwatched"]
+          and abs(g[0][0] - max(t for t, _ in V)) < 1 and abs(g[0][1] - time.time()) < 2, g)
     L.watch("kalshi", "NEW")
-    check("a market never opened starts 15 minutes back",
-          abs(L._watch[("kalshi", "NEW")]["from"] - (time.time() - L.START_BACK)) < 2)
+    g = L.stretches("kalshi", "NEW")
+    check("a market never opened: from now on, the hour before marked", abs(L._watch[("kalshi", "NEW")]["from"] - time.time()) < 2
+          and [x[2] for x in g] == ["unwatched"] and abs(g[0][1] - g[0][0] - L.SHOWN) < 2, g)
 
     # What an empty stretch on the chart means.
     L._watch.clear()
     L.watch("kalshi", "Q")
     q = L._watch[("kalshi", "Q")]
-    check("just opened, nothing is said to be down", L.stretches("kalshi", "Q") == [])
+    check("just opened, nothing is said to be down", "down" not in [g[2] for g in L.stretches("kalshi", "Q")])
+    q["before"] = q["since"] - 60
     q["since"] -= 60
     q["front"] = time.time()
     check("never answered: no connection", [g[2] for g in L.stretches("kalshi", "Q")] == ["down"])
@@ -152,6 +245,7 @@ def main():
     check("only the missed stretch is taken from the history, turned to the first outcome",
           [(int(t["t"]), t["p"], t["side"]) for t in got] == [(at - 60, 0.7, "SELL")], got)
     check("and it is done once the list is past it", w["fills"] == [] and L.stretches("poly", "0x2") == [])
+    sockets()
     clean()
     print("all passed" if not failures else f"{len(failures)} failed")
     sys.exit(1 if failures else 0)

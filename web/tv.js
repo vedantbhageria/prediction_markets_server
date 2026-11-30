@@ -5,7 +5,7 @@
 (function () {
   'use strict';
   var L = window.LightweightCharts, UP = '#1a9c5b', DOWN = '#cc3d3d';
-  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)'};
+  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)', unwatched: 'rgba(128, 128, 128, 0.07)'};
   function C(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }

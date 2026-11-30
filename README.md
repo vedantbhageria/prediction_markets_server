@@ -192,8 +192,9 @@ the request: up to 24 hours and 20,000 bars a request.
   hours in Redis (`pm:live:*`) and drops them. Kalshi's come from its trade list
   every 2 s (at most 2 markets, from the shared budget); Polymarket's from its
   market WebSocket, through Cloudflare WARP's local proxy when `POLY_WS_PROXY`
-  is set. The 15 minutes before a Polymarket market is opened are read from its
-  REST trade list. Each market also has its **order book** (YES side); changes
+  is set. A market is followed from when it is opened; nothing earlier is fetched, only
+  what a dropped connection missed. All Polymarket markets (up to 50) share one
+  connection, on which they come and go without reconnecting. Each market also has its **order book** (YES side); changes
   of the best bid and ask are drawn as dashed lines on the chart.
 - **`/status`**: when each venue was last read, the pairs and the scanner, the
   downloads in the cache, both venues' budgets, the database and the API. Its
