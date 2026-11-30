@@ -76,7 +76,6 @@ import ondemand
 import paths
 import ratelimit
 import settings
-import stake
 import store
 
 log = logging.getLogger("check")
@@ -350,21 +349,10 @@ def check_disk(ctx):
                            "days_left": round(days) if days else None}
 
 
-def check_stake(ctx):
-    """Stake's odds, when a source is set: how old they are."""
-    if not stake.enabled():
-        return OK, "off", {}
-    s = stake.summary()
-    age = s["age_s"]
-    return ((OK, WARN, FAIL)[s["late"]],
-            f"odds read {_age(age)}, {s['events']:,} events, {s['linked']:,} outcomes linked",
-            {"age_s": age, "events": s["events"], "linked": s["linked"]})
-
-
 CHECKS = [("catalogue", check_catalogue), ("programs", check_programs),
           ("ondemand", check_ondemand), ("venue_api", check_venue_api),
           ("matching", check_matching), ("pairs", check_pairs), ("scanner", check_scanner),
-          ("stake", check_stake), ("api", check_api), ("disk", check_disk)]
+          ("api", check_api), ("disk", check_disk)]
 
 
 # ---------------------------------------------------------------------------

@@ -44,8 +44,6 @@ import ondemand
 import paths
 from db import connection
 import linkview
-import oddspapi
-import stake
 import logbook
 import ratelimit
 import settings
@@ -349,8 +347,8 @@ GZIP_TYPES = {"text/html", "text/plain", "text/css", "text/csv", "text/javascrip
 # nothing else: a market's own page starts downloads, and /live, /status and
 # every feed are never kept.
 KEEP_PAGES = (  # path or prefix ending in *, fresh, stale
-    ("/pairs", 20, 280), ("/scan", 20, 280), ("/stake", 20, 100), ("/matching", 600, 3000), ("/nearby", 60, 240),
-    ("/stats", 60, 540), ("/table/kalshi_markets", 20, 280), ("/table/poly_markets", 20, 280),
+    ("/pairs", 20, 280), ("/scan", 20, 280), ("/matching", 600, 3000), ("/nearby", 60, 240),
+    ("/table/kalshi_markets", 20, 280), ("/table/poly_markets", 20, 280),
     ("/table/kalshi_events", 20, 280), ("/table/poly_events", 20, 280), ("/table/kalshi_series", 60, 540))
 KEEP_MOST, KEEP_BYTES = 200, 40 * 1024 * 1024
 NEVER_TAG = {"/live/feed"}
@@ -510,9 +508,7 @@ MARKET_PAGES = {"kalshi_candles": "kalshi", "poly_candles": "poly"}
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
              ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("pairs", "Pairs", "/pairs"),
-             ("stake", "Stake", "/stake"),
              ("scanner", "Scanner", "/scan"),
-             ("catalogue", "Catalogue", "/stats"),
              ("status", "Status", "/status"),
              ("log", "Log", "/log"), ("docs", "Docs", "/docs")]
 
@@ -854,7 +850,7 @@ document.addEventListener('DOMContentLoaded', function () {
   if (!nav || (navigator.connection && navigator.connection.saveData)) return;
   function ahead(a) {
     var path = a.getAttribute('href');
-    var ok = ['/pairs', '/scan', '/stake', '/stats', '/log', '/docs', '/table/kalshi_markets'].indexOf(path.split('?')[0]) >= 0;
+    var ok = ['/pairs', '/scan', '/log', '/docs', '/table/kalshi_markets'].indexOf(path.split('?')[0]) >= 0;
     if (!ok || a.classList.contains('on')) return;
     if (done[path] && Date.now() - done[path] < 15000) return;
     done[path] = Date.now();
@@ -949,11 +945,11 @@ def tv_loader():
 })();
 </script>
 <style>
- .tv { position: relative; height: 480px; } .tv.two { height: 560px; }
+ .tv { position: relative; height: var(--ch, 480px); }
  .tv-legend { position: absolute; left: 8px; top: 6px; z-index: 3; font-size: 12px; color: var(--muted); pointer-events: none;
               max-width: calc(100%% - 80px); font-variant-numeric: tabular-nums; }
  .tv-legend b { color: var(--ink); font-weight: 600; } .tv-legend span b { color: inherit; }
- @media (max-width: 900px) { .tv, .tv.two { height: 360px; } }
+ @media (max-width: 900px) { .tv { height: 380px; } }
 </style>""" % (json.dumps(urls[0]), json.dumps(urls[1])))
 
 
@@ -994,8 +990,7 @@ def key_col(name):
     # The grouping tables key on their own column, not a market id. A table
     # with neither (the API's own, say) is ordered by its first column.
     grouping = {"kalshi_series": "series_ticker", "kalshi_events": "event_ticker",
-                "poly_events": "event_id", "stake_events": "event_id", "stake_outcomes": "event_id",
-                "stake_links": "event_id"}
+                "poly_events": "event_id"}
     key = grouping.get(name, "condition_id" if name in POLY else "ticker")
     columns = _columns(name)
     return key if not columns or key in columns else columns[0]
@@ -1021,7 +1016,6 @@ TABLE_GROUPS = [
     ["kalshi_series", "kalshi_events", "kalshi_markets"],
     ["poly_events", "poly_markets"],
     ["market_links"],
-    ["stake_events", "stake_outcomes", "stake_links"],
 ]
 
 PAGE = """
@@ -1853,102 +1847,6 @@ def run(sql):
         return cur.fetchall()
 
 
-STATS_PAGE = """
-<!doctype html>
-{{ THEME|safe }}
-<title>stats</title>
-<style>
- header { display: flex; align-items: baseline; gap: 18px; }
- header h2 { margin: 0 0 6px; } header h2 a { text-decoration: none; color: inherit; }
- header .links a { font-size: 13px; margin-right: 12px; }
- .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 18px; }
- .col { border: 1px solid var(--line); border-radius: 6px; padding: 14px 16px; }
- .col.k { border-top: 3px solid var(--accent); } .col.p { border-top: 3px solid #99542a; }
- .col h3 { margin: 0 0 2px; font-size: 16px; }
- .col h3 a { font-size: 12px; font-weight: normal; margin-left: 8px; }
- .col .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
- .big { font-size: 22px; font-weight: 700; }
- dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0 0 14px; }
- dt { color: var(--muted); font-size: 13px; }
- dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
- table { border-collapse: collapse; width: 100%; font-size: 13px; }
- th, td { border-bottom: 1px solid var(--line2); padding: 3px 4px; text-align: right; }
- th:first-child, td:first-child { text-align: left; }
- th { color: var(--muted); font-weight: normal; font-size: 12px; }
- .bar { background: var(--accent-line); display: inline-block; height: 8px; border-radius: 2px; }
- .bar.p { background: var(--bad-soft); }
- .note { background: var(--soft); border-left: 3px solid var(--line); padding: 10px 14px;
-         font-size: 13px; margin: 20px 0 0; }
- h4 { margin: 16px 0 4px; font-size: 13px; color: var(--muted); }
- @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
-</style>
-
-{{ topbar('catalogue') }}
-<main class="pm-main narrow">
-<div class="pm-head"><h1>Catalogue</h1><span class="sub">every market on each venue, and the ones that are the same on both</span></div>
-
-<div class="two">
-  <div class="col k">
-    <h3>Kalshi <a href="https://kalshi.com" target="_blank" rel="noopener">kalshi.com &rarr;</a></h3>
-    <div class="sub">Regulated exchange &middot; binary contracts settling $0 or $1</div>
-    <dl>
-      <dt>series</dt><dd>{{ '{:,}'.format(k.series) }}</dd>
-      <dt>events</dt><dd>{{ '{:,}'.format(k.events) }}</dd>
-      <dt>markets</dt><dd class="big">{{ '{:,}'.format(k.markets) }}</dd>
-      <dt>open now</dt><dd>{{ '{:,}'.format(k.open) }}</dd>
-      <dt>with a search record</dt><dd>{{ '{:,}'.format(k.records) }}</dd>
-      <dt>paired with Polymarket</dt><dd>{{ '{:,}'.format(k.paired) }}</dd>
-      <dt>open markets last read</dt><dd>{{ k.read }}</dd>
-    </dl>
-    <h4>markets by sector</h4>
-    <table>
-      <tr><th>sector</th><th>markets</th><th></th></tr>
-      {% for r in k.sectors %}
-      <tr><td>{{ r.category or 'uncategorised' }}</td>
-          <td>{{ '{:,}'.format(r.n) }}</td>
-          <td style="width:38%"><span class="bar" style="width:{{ r.pct }}%"></span></td></tr>
-      {% endfor %}
-    </table>
-  </div>
-
-  <div class="col p">
-    <h3>Polymarket <a href="https://polymarket.com" target="_blank" rel="noopener">polymarket.com &rarr;</a></h3>
-    <div class="sub">On-chain order book &middot; one token per outcome</div>
-    <dl>
-      <dt>events</dt><dd>{{ '{:,}'.format(p.events) }}</dd>
-      <dt>markets</dt><dd class="big">{{ '{:,}'.format(p.markets) }}</dd>
-      <dt>open now</dt><dd>{{ '{:,}'.format(p.open) }}</dd>
-      <dt>with a search record</dt><dd>{{ '{:,}'.format(p.records) }}</dd>
-      <dt>paired with Kalshi</dt><dd>{{ '{:,}'.format(p.paired) }}</dd>
-      <dt>open markets last read</dt><dd>{{ p.read }}</dd>
-    </dl>
-    <h4>markets by sector</h4>
-    <table>
-      <tr><th>sector</th><th>markets</th><th></th></tr>
-      {% for r in p.sectors %}
-      <tr><td>{{ r.category or 'uncategorised' }}</td>
-          <td>{{ '{:,}'.format(r.n) }}</td>
-          <td style="width:38%"><span class="bar p" style="width:{{ r.pct }}%"></span></td></tr>
-      {% endfor %}
-    </table>
-  </div>
-</div>
-
-<div class="col" style="margin-top:18px">
-  <h3>Pairs <a href="/pairs">all pairs &rarr;</a></h3>
-  <div class="sub">The same market on both venues (links.py), by how it was matched</div>
-  <table>
-    <tr><th>matched on</th><th>pairs</th><th>confirmed</th><th>not reviewed</th><th>rejected</th><th>settle differently</th></tr>
-    {% for r in pairs %}
-    <tr><td>{{ r.method }}</td><td>{{ '{:,}'.format(r.n) }}</td><td>{{ '{:,}'.format(r.confirmed) }}</td>
-        <td>{{ '{:,}'.format(r.auto) }}</td><td>{{ '{:,}'.format(r.rejected) }}</td><td>{{ '{:,}'.format(r.differs) }}</td></tr>
-    {% else %}<tr><td colspan="6">no pairs yet</td></tr>{% endfor %}
-  </table>
-</div>
-</main>
-"""
-
-
 TABLE_ROWS = """
 {% for r in rows %}<tr>
   <td class="idx">{{ (start or 0) + loop.index }}</td>
@@ -2019,6 +1917,18 @@ HOME_PAGE = """
          font-size: 13px; margin: 14px 0; }
  code { background: var(--soft); padding: 1px 4px; border-radius: 3px; font-size: 12px; }
  .sub .links a { margin-left: 10px; font-size: 13px; }
+ .cat { margin-bottom: 26px; }
+ table.facts, table.secs { border-collapse: collapse; width: 100%; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+ table.facts th, table.facts td, table.secs th, table.secs td { border-bottom: 1px solid var(--line2); padding: 6px 8px; text-align: right; }
+ table.facts th, table.secs th { color: var(--muted); font-weight: normal; font-size: 12px; }
+ table.facts th:first-child, table.facts td:first-child, table.secs th:first-child, table.secs td:first-child { text-align: left; }
+ table.facts a { color: inherit; text-decoration: none; } table.facts a:hover { color: var(--link); }
+ .vdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; }
+ .vdot.k, .secs .b .k { background: var(--accent); } .vdot.p, .secs .b .p { background: #99542a; }
+ .sect { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+ .secs td { padding: 3px 8px; } .secs .b { width: 34%; } .secs .b span { display: block; height: 7px; border-radius: 3px; }
+ .cat details { margin-top: 10px; }
+ @media (max-width: 760px) { .sect { grid-template-columns: 1fr; } .cat { overflow-x: auto; } }
 </style>
 
 {{ topbar('overview') }}
@@ -2034,6 +1944,40 @@ HOME_PAGE = """
 <p class="help">Each tile opens the part of the status page behind it. Green is fine, amber is worth
   a look, red needs attention.</p>
 
+<h2 class="sec" id="catalogue">Catalogue <a href="/table/kalshi_markets?dim=category">Kalshi &rarr;</a><a href="/table/poly_markets?dim=category">Polymarket &rarr;</a></h2>
+{% if st %}
+<div class="cat">
+  <table class="facts">
+    <tr><th></th><th>markets</th><th>open</th><th>events</th><th>series</th><th>paired</th></tr>
+    {% for name, v, href in [('Kalshi', st.k, '/table/kalshi_markets?dim=category'), ('Polymarket', st.p, '/table/poly_markets?dim=category')] %}
+    <tr><td><a href="{{ href }}"><span class="vdot {{ 'k' if loop.first else 'p' }}"></span>{{ name }}</a></td>
+        <td>{{ '{:,}'.format(v.markets) }}</td><td><b>{{ '{:,}'.format(v.open) }}</b></td><td>{{ '{:,}'.format(v.events) }}</td>
+        <td>{{ '{:,}'.format(v.series) if v.series is defined else '–' }}</td><td>{{ '{:,}'.format(v.paired) }}</td></tr>
+    {% endfor %}
+  </table>
+  <details class="fold" id="sectors"><summary>Markets by sector <small class="help">the 12 largest on each venue</small></summary><div class="in sect">
+    {% for name, v in [('Kalshi', st.k), ('Polymarket', st.p)] %}
+    <table class="secs">
+      <tr><th>{{ name }}</th><th></th><th>markets</th></tr>
+      {% for r in v.sectors %}
+      <tr><td>{{ r.category or 'uncategorised' }}</td>
+          <td class="b"><span class="{{ 'k' if name == 'Kalshi' else 'p' }}" style="width:{{ r.pct }}%"></span></td><td>{{ '{:,}'.format(r.n) }}</td></tr>
+      {% endfor %}
+    </table>
+    {% endfor %}
+  </div></details>
+  <details class="fold" id="pairkinds"><summary>Pairs by how they were matched <small class="help">the same market on both venues</small></summary><div class="in">
+    <table class="facts">
+      <tr><th></th><th>pairs</th><th>confirmed</th><th>not reviewed</th><th>rejected</th><th>settle differently</th></tr>
+      {% for r in st.pairs %}
+      <tr><td><a href="/pairs?method={{ r.method }}">{{ r.method }}</a></td><td>{{ '{:,}'.format(r.n) }}</td><td>{{ '{:,}'.format(r.confirmed) }}</td>
+          <td>{{ '{:,}'.format(r.auto) }}</td><td>{{ '{:,}'.format(r.rejected) }}</td><td>{{ '{:,}'.format(r.differs) }}</td></tr>
+      {% else %}<tr><td colspan="6">no pairs yet</td></tr>{% endfor %}
+    </table>
+  </div></details>
+</div>
+{% else %}<p class="sub">being counted; here in a minute</p>{% endif %}
+
 {% if latest %}
 <h2 class="sec">Latest changes <a href="/log">the whole log &rarr;</a></h2>
 <div class="latest">
@@ -2045,19 +1989,6 @@ HOME_PAGE = """
 
 <h2 class="sec">Browse</h2>
 <div class="grid">
-  <a class="card k" href="/table/kalshi_markets?dim=category">
-    <h3>Kalshi markets</h3>
-    <p class="help">Binary yes/no contracts. Browse by category, strike type or status.</p>
-    <div class="rows"><b>{{ '{:,}'.format(counts.kalshi_markets) }}</b> markets &middot;
-      <b>{{ '{:,}'.format(counts.kalshi_series) }}</b> series &middot;
-      <b>{{ '{:,}'.format(counts.kalshi_events) }}</b> events</div>
-  </a>
-  <a class="card p" href="/table/poly_markets?dim=category">
-    <h3>Polymarket markets</h3>
-    <p class="help">The same idea on-chain. Grouped under events rather than series.</p>
-    <div class="rows"><b>{{ '{:,}'.format(counts.poly_markets) }}</b> markets &middot;
-      <b>{{ '{:,}'.format(counts.poly_events) }}</b> events</div>
-  </a>
   <a class="card" href="/pairs">
     <h3>Pairs</h3>
     <p class="help">The same market on both venues: which outcome pays when, how each
@@ -2068,11 +1999,6 @@ HOME_PAGE = """
     <h3>Charts</h3>
     <p class="help">A candlestick chart of any market, its candles downloaded from the
        venue as it opens; two markets drawn together.</p>
-  </a>
-  <a class="card" href="/stats">
-    <h3>Catalogue</h3>
-    <p class="help">Both venues side by side: series, events and markets, markets by
-       sector, and the pairs by how they were matched.</p>
   </a>
   <a class="card" href="/status">
     <h3>Status</h3>
@@ -2246,8 +2172,6 @@ STATUS_PAGE = """
   <div class="tile {{ 'warn' if pr.unreviewed else '' }}"><b>{{ '{:,}'.format(pr.unreviewed) }}</b><span>pairs not reviewed yet</span></div>
   <div class="tile {{ 'good' if sc.age is not none and sc.age < 1800 else 'warn' if sc.age is not none else '' }}"><b>{{ sc.age_text }}</b>
     <span>since the scanner's last round &middot; {{ sc.after_fees }} findings after fees</span></div>
-  {% if sk.enabled %}<div class="tile {{ 'bad' if sk.late == 2 else 'warn' if sk.late or sk.error else 'good' }}"><b>{{ sk.age_text }}</b>
-    <span><a href="/stake">Stake</a> odds read &middot; {{ sk.events }} events, {{ sk.linked }} linked{% if sk.error %} &middot; {{ sk.error }}{% endif %}</span></div>{% endif %}
   <div class="tile"><b>{{ dl.markets }}</b><span>markets' candles in the cache &middot; {{ dl.memory }}</span></div>
   <div class="tile"><b>{{ d.size }}</b><span>database on disk</span></div>
   {% if not missing %}
@@ -2266,7 +2190,7 @@ STATUS_PAGE = """
   </table>
   <p class="muted" style="font-size:13px">Every market, event and series the venues list, with its rules, close time,
     last price and volume. Nothing about a market's trading history is stored: its candles are downloaded when
-    its page or chart opens. <a href="/stats">The catalogue by sector &rarr;</a></p>
+    its page or chart opens. <a href="/#catalogue">The catalogue by sector &rarr;</a></p>
 </div>
 </div></details>
 <details class="fold" id="pairs"><summary><span class="vtag s">Server</span>Pairs and the scanner <small class="help">links.py finds the same market on both venues; scan.py prices them every few minutes</small></summary><div class="in">
@@ -2590,20 +2514,6 @@ def _caller(name, agent):
     return f"{name or 'no valid key'} · {who}"
 
 
-def _stake_state():
-    """stake.summary() with its age in words and the last read's error."""
-    s = stake.summary()
-    try:
-        s["error"] = json.loads(paths.state("discovery.json").read_text()).get("stake", {}).get("error") or ""
-    except (OSError, ValueError):
-        s["error"] = ""
-    s["usage"] = oddspapi.usage() if s["source"] == "oddspapi" else None
-    if s["usage"] and s["usage"]["next_at"]:
-        s["usage"]["next"] = _when(datetime.fromtimestamp(s["usage"]["next_at"], timezone.utc))
-    s["age_text"] = _behind(s["age_s"]) + " ago" if s["age_s"] is not None else "never"
-    return s
-
-
 def _venues():
     """Each venue: reachable, when its open markets were last read, its
     markets, its pairs, its budget -- from Redis, discovery's state file and
@@ -2802,7 +2712,7 @@ def _status_numbers(window):
     pr, sc = _pairing()
     page = dict(windows=list(USAGE_WINDOWS), window=window,
                 bucket_label=bucket_label, now=datetime.now(USAGE_TZ).strftime("%H:%M:%S"),
-                ms=_ms, size=_size, when=_when, venues=_venues(), d=_database(), pr=pr, sc=sc, sk=_stake_state(),
+                ms=_ms, size=_size, when=_when, venues=_venues(), d=_database(), pr=pr, sc=sc,
                 dl=_downloads(), retention=settings.MARKET_RETENTION_DAYS, missing=False,
                 m=_monitor_charts(starts, step), checks=_checks(),
                 first_label=_when(datetime.fromtimestamp(starts[0], timezone.utc)))
@@ -3479,7 +3389,8 @@ def docs_raw():
 
 @app.route("/stats")
 def stats():
-    return render_template_string(STATS_PAGE, **_cached(("stats",), 900, _stats_data))
+    """The catalogue page until 30 Nov 2026: now a part of the overview."""
+    return redirect("/#catalogue")
 
 
 def _stats_data():
@@ -3527,7 +3438,10 @@ def index():
                  "poly_events", "market_links"):
         counts.setdefault(name, 0)
     now, latest = _cached(("home",), 20, _home)
-    return render_template_string(HOME_PAGE, counts=counts, now=now, latest=latest)
+    # The counts take many seconds: only ever the ones keep_fresh() has made.
+    with _cache_lock:
+        kept = _cache.get(("stats",))
+    return render_template_string(HOME_PAGE, counts=counts, now=now, latest=latest, st=kept[1] if kept else None)
 
 
 def _home():
@@ -4326,7 +4240,7 @@ VISUALISE_PAGE = """
           text-align: center; border-radius: 3px; font-size: 10px; color: #fff; margin-right: 5px; }
  .v-k { background: var(--accent); } .v-p { background: #99542a; } .v-x { background: var(--muted); }
  .tabs { display: flex; gap: 2px; align-items: flex-end; margin-top: 14px; border-bottom: 1px solid var(--line);
-         overflow-x: auto; scrollbar-width: thin; }
+         overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
  .tab { display: inline-flex; align-items: center; gap: 2px; max-width: 300px; padding: 6px 6px 6px 10px;
         border: 1px solid var(--line); border-bottom: 0; border-radius: 6px 6px 0 0; background: var(--soft2);
         color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; flex: none; }
@@ -4336,15 +4250,42 @@ VISUALISE_PAGE = """
            font-size: 15px; line-height: 1; }
  .tab .x:hover { color: var(--bad); }
  .tab.add { color: var(--link); padding-right: 10px; }
- .panel { border: 1px solid var(--line); border-top: 0; padding: 10px; background: var(--bg); min-width: 0; }
- .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; margin-bottom: 8px; }
- .tools select, .tools button, .tools input { padding: 4px 7px; font-size: 13px; }
- .tools .head { color: var(--muted); flex: 1 1 100%; }
- .lines { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+ .panel { border: 1px solid var(--line); border-top: 0; border-radius: 0 0 8px 8px; padding: 4px 14px 12px; background: var(--bg); min-width: 0; }
+ .work { --ch: clamp(380px, calc(100vh - 290px), 1000px); }
+ .work:fullscreen { background: var(--bg); padding: 12px 16px; overflow: auto; --ch: calc(100vh - 150px); }
+ .tb { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; padding: 7px 10px;
+       border: 1px solid var(--line); border-radius: 8px 8px 0 0; background: var(--soft2); }
+ .tb .grow { flex: 1; }
+ .tb label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--muted); }
+ .tb select, .tb input { padding: 4px 7px; font-size: 13px; min-width: 0; max-width: min(340px, 60vw); }
+ .tb label, .tb > span { min-width: 0; max-width: 100%; }
+ .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); }
+ .seg button { border: 0; border-right: 1px solid var(--line2); background: none; color: var(--muted); padding: 4px 10px;
+               font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+ .seg button:last-child { border-right: 0; }
+ .seg button:hover { color: var(--ink); background: var(--soft); }
+ .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+ .icob { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--muted); padding: 3px 9px;
+         font-size: 14px; line-height: 1.3; cursor: pointer; }
+ .icob:hover { color: var(--ink); }
+ .quote { display: flex; flex-wrap: wrap; gap: 6px 26px; align-items: flex-end; margin: 4px 0 12px; font-variant-numeric: tabular-nums; }
+ .quote .px { font-size: 28px; font-weight: 700; line-height: 1.05; }
+ .quote .chg { font-size: 13px; font-weight: 600; margin-left: 8px; } .up { color: #1a9c5b; } .dn { color: #cc3d3d; }
+ .kv small { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--faint); margin-bottom: 1px; }
+ .kv b { font-size: 14.5px; font-weight: 600; }
+ .mhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 14px 0 6px; font-size: 17px; font-weight: 600; }
+ .mhead small { font-weight: normal; font-size: 12px; color: var(--faint); overflow-wrap: anywhere; min-width: 0; }
+ .mhead a { font-weight: normal; font-size: 12.5px; }
+ .tb .menu { position: relative; } .tb .menu summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px;
+          background: var(--bg); color: var(--muted); font-size: 12.5px; } .tb .menu summary::-webkit-details-marker { display: none; }
+ .tb .menu summary:hover { color: var(--ink); }
+ .tb .menu .lines { position: absolute; z-index: 12; top: calc(100% + 4px); left: 0; background: var(--bg); border: 1px solid var(--line);
+          border-radius: 6px; padding: 8px 12px; flex-direction: column; gap: 6px; white-space: nowrap; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+ .lines { display: flex; flex-wrap: wrap; gap: 6px 18px; min-width: 0; }
  .lines label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
  .sw { display: inline-block; width: 18px; height: 3px; border-radius: 2px; }
- .wrap { position: relative; }
- canvas { display: block; width: 100%; height: 480px; }
+ .wrap { position: relative; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 8px 8px; padding: 6px; }
+ canvas { display: block; width: 100%; height: 480px; } #cv { height: var(--ch); }
  #tip { position: absolute; pointer-events: none; display: none; background: var(--bg);
         border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; font-size: 12px;
         box-shadow: 0 1px 4px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
@@ -4354,12 +4295,13 @@ VISUALISE_PAGE = """
  .bar b { color: var(--ink); }
  .err { color: var(--bad); }
  .empty { padding: 14px 4px 4px; color: var(--muted); font-size: 13px; }
- .top20 { margin-top: 22px; font-size: 13px; }
- .top20 table { border-collapse: collapse; font-size: 13px; }
- .top20 th, .top20 td { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
- .top20 th { background: var(--soft); }
+ .top20 { margin-top: 22px; font-size: 13px; overflow-x: auto; }
+ .top20 table { border-collapse: collapse; font-size: 13px; width: 100%; max-width: 980px; margin-top: 6px; }
+ .top20 th, .top20 td { border-bottom: 1px solid var(--line2); padding: 6px 9px; text-align: left; }
+ .top20 th { color: var(--muted); font-weight: normal; font-size: 12px; } .top20 th:nth-child(2) { text-align: right; }
+ .top20 tr:hover td { background: var(--soft2); } .top20 td a { color: inherit; text-decoration: none; display: block; }
  .top20 td.n { text-align: right; font-variant-numeric: tabular-nums; }
- @media (max-width: 700px) { canvas { height: 360px; } }
+ @media (max-width: 900px) { .work { --ch: 380px; } .panel { padding: 2px 8px 8px; } }
 </style>
 
 {{ topbar('charts') }}
@@ -4452,8 +4394,37 @@ var BOOT = {{ boot|tojson }};
   if (kind === 'tv') window.pmTV().catch(function () {});       // on its way while the candles are
   function clearChart() { if (current && current.destroy) current.destroy(); current = null; }
   function kindBox() {
-    document.getElementById('kind').addEventListener('change', function (e) {
-      kind = e.target.value; try { localStorage.setItem('pm-chart-kind', kind); } catch (x) {} render(); });
+    document.getElementById('kind').addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b || b.getAttribute('data-k') === kind) return;
+      kind = b.getAttribute('data-k'); try { localStorage.setItem('pm-chart-kind', kind); } catch (x) {} render(); });
+    document.getElementById('fs').addEventListener('click', fullscreen);
+  }
+  function fullscreen(btn) {
+    var w = document.querySelector('.work');
+    if (document.fullscreenElement) document.exitFullscreen(); else if (w && w.requestFullscreen) w.requestFullscreen();
+  }
+  document.addEventListener('fullscreenchange', function () { setTimeout(function () { if (current) current.draw(); }, 60); });
+  document.addEventListener('click', function (e) {              // a menu closes when clicked away from
+    document.querySelectorAll('.tb .menu[open]').forEach(function (d) { if (!d.contains(e.target)) d.open = false; }); });
+  // The bar sizes as buttons; a word like "auto" or "1 hour", short.
+  function ivs(t) {
+    return '<span class="seg" id="iv" title="how long each bar is">' + STEPS.map(function (s) {
+      return '<button data-v="' + s[0] + '"' + (s[0] === t.interval ? ' class="on"' : '') + '>' +
+        s[1].replace(' hours', 'h').replace(' hour', 'h').replace(' min', 'm').replace(' day', 'd') + '</button>'; }).join('') + '</span>';
+  }
+  function ivBox(t) {
+    document.getElementById('iv').addEventListener('click', function (e) {
+      var b = e.target.closest('button'); if (!b) return;
+      t.interval = b.getAttribute('data-v'); save(); render(); });
+  }
+  function kv(k, v) { return '<span class="kv"><small>' + k + '</small><b>' + v + '</b></span>'; }
+  // The last price, how far it has come over what is downloaded, its range and volume.
+  function summary(bars) {
+    var a = bars[0][1], z = bars[bars.length - 1], hi = 0, lo = 1, vol = 0, d = (z[4] - a) * 100;
+    bars.forEach(function (b) { hi = Math.max(hi, b[2]); lo = Math.min(lo, b[3]); vol += b[5]; });
+    return '<span><span class="px">' + P(z[4]) + '</span><span class="chg ' + (d > 0 ? 'up' : d < 0 ? 'dn' : '') + '">' +
+      (d > 0 ? '&#9650; +' : d < 0 ? '&#9660; ' : '') + d.toFixed(1) + '</span></span>' +
+      kv('high', P(hi)) + kv('low', P(lo)) + kv('volume', fmt(vol)) + kv('since', stamp(bars[0][0])) + kv('last bar', stamp(z[0]));
   }
   // The chart for this tab: tv(PMTV, element) if TradingView's is chosen and loads, else classic().
   function show(t, tv, classic) {
@@ -4550,23 +4521,21 @@ var BOOT = {{ boot|tojson }};
   function renderMarket(t) {
     var others = S.tabs.filter(function (o) { return o.type === 'm' && o.id !== t.id; });
     panel.innerHTML =
-      '<div class="tools"><span class="head">' + badge(t.venue) + esc(t.title) + (t.sub ? ' &mdash; ' + esc(t.sub) : '') +
-      ' &middot; <a href="/table/' + (t.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(t.ticker) +
-      '">market page</a><span id="partner"></span></span>' +
-      '<label>Bars <select id="iv">' + STEPS.map(function (s) {
-        return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
-      '</select></label>' +
-      '<label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
+      '<div class="work"><div class="mhead">' + badge(t.venue) + esc(t.title) + (t.sub ? ' &mdash; ' + esc(t.sub) : '') +
+      ' <a href="/live?ticker=' + encodeURIComponent(t.ticker) + '">live</a> <a href="/table/' + (t.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(t.ticker) +
+      '">market page</a><span id="partner" style="font-size:12.5px;font-weight:normal"></span></div><div class="quote" id="cstats"></div>' +
+      '<div class="tb">' + ivs(t) +
+      (kind === 'tv' ? '<details class="menu"><summary>Indicators &#9662;</summary><span class="lines" id="ind"></span></details>' : '') +
+      '<span class="grow"></span><label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
       (others.length ? 'another tab\\u2026' : 'open another market first') + '</option>' +
       others.map(function (o) { return '<option value="' + o.id + '">' + esc(short(o.sub ? o.title + ' \\u2014 ' + o.sub : o.title, 70)) +
         ' (' + (o.venue === 'poly' ? 'Polymarket' : 'Kalshi') + ')</option>'; }).join('') + '</select></label>' +
-      '<label>Chart <select id="kind"><option value="tv"' + (kind === 'tv' ? ' selected' : '') + '>TradingView</option><option value="classic"' +
-      (kind === 'tv' ? '' : ' selected') + '>classic</option></select></label>' +
-      (kind === 'tv' ? '<span class="lines" id="ind"></span>' : '') + '</div>' +
+      '<span class="seg" id="kind">' + ['classic', 'tv'].map(function (k) { return '<button data-k="' + k + '"' + (k === kind ? ' class="on"' : '') + '>' +
+        (k === 'tv' ? 'TradingView' : 'Classic') + '</button>'; }).join('') + '</span><button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button>' +
+      '</div>' +
       '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
-      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
-    kindBox();
-    document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
+      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div></div>';
+    kindBox(); ivBox(t);
     document.getElementById('mergewith').addEventListener('change', function (e) { if (e.target.value) merge(t.id, e.target.value); });
     // The same market on the other venue, if one is linked: one click charts both.
     fetch('/links/of?id=' + encodeURIComponent(t.ticker)).then(function (r) { return r.json(); }).then(function (ls) {
@@ -4584,6 +4553,7 @@ var BOOT = {{ boot|tojson }};
     candles(t.ticker, t.interval).then(function (d) {
       if (byId(S.active) !== t) return;
       if (!d.bars.length) { status.textContent = 'no trades in this market’s history'; return; }
+      document.getElementById('cstats').innerHTML = summary(d.bars);
       show(t, function (T, el) {
         var box = document.getElementById('ind'), ch = T.one(el, d.bars, ind);
         box.innerHTML = T.INDICATORS.map(function (x) {
@@ -4730,21 +4700,17 @@ var BOOT = {{ boot|tojson }};
   function renderMerged(t) {
     if (t.interval === '5s') t.interval = 'auto';     // tabs saved before 5-second bars were taken out
     panel.innerHTML =
-      '<div class="tools"><div class="lines">' + t.items.map(function (it, i) {
+      '<div class="work"><div class="mhead" style="font-size:14px"><div class="lines">' + t.items.map(function (it, i) {
         return '<label title="' + esc(it.ticker) + '"><span class="sw" style="background:var(' + (i ? '--ln-b' : '--ln-a') + ')"></span>' +
           badge(it.venue) + esc(short(it.sub ? it.title + ' \\u2014 ' + it.sub : it.title, 60)) +
           ' <input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') +
           ' aria-label="Turn this line round: 1 minus the price"> 1 &minus; p</label>'; }).join('') +
-      '</div></div><div class="tools"><label>Bars <select id="iv">' +
-      STEPS.map(function (s) {
-        return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
-      '</select></label>' +
-      '<label>Chart <select id="kind"><option value="tv"' + (kind === 'tv' ? ' selected' : '') + '>TradingView</option><option value="classic"' +
-      (kind === 'tv' ? '' : ' selected') + '>classic</option></select></label></div>' +
+      '</div></div><div class="tb">' + ivs(t) + '<span class="grow"></span>' +
+      '<span class="seg" id="kind">' + ['classic', 'tv'].map(function (k) { return '<button data-k="' + k + '"' + (k === kind ? ' class="on"' : '') + '>' +
+        (k === 'tv' ? 'TradingView' : 'Classic') + '</button>'; }).join('') + '</span><button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button></div>' +
       '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
-      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
-    kindBox();
-    document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
+      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div></div>';
+    kindBox(); ivBox(t);
     panel.querySelectorAll('[data-inv]').forEach(function (box) {
       box.addEventListener('change', function () { t.items[+box.getAttribute('data-inv')].invert = box.checked; save();
         if (current && current.series) current.redraw(t); });
@@ -4972,26 +4938,42 @@ LIVE_PAGE = """
           border-radius: 3px; font-size: 10px; color: #fff; margin-right: 5px; }
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
  .sw { display: inline-block; width: 16px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
- .lv-head { margin: 14px 0 4px; font-size: 15px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
- .lv-head small { color: var(--faint); }
- .lv-head .rm { font-size: 12px; }
- .lv-stats { display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: 13px; color: var(--muted); margin: 6px 0 8px; }
- .lv-stats div { display: flex; flex-wrap: wrap; gap: 4px 18px; flex: 1 1 100%; }
- .lv-stats b { color: var(--ink); font-variant-numeric: tabular-nums; }
- .tools { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; margin-bottom: 8px; }
- .tools label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
- .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
- .seg button { border: 0; background: var(--bg); color: var(--muted); padding: 4px 10px; font-size: 13px; cursor: pointer; }
- .seg button.on { background: var(--accent-soft); color: var(--ink); }
- .lv-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 14px; align-items: start; }
- .wrap { position: relative; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
- canvas { display: block; width: 100%; height: 440px; }
- canvas.two { height: 560px; }
+ .work { --ch: clamp(380px, calc(100vh - 290px), 1000px); }
+ .work:fullscreen { background: var(--bg); padding: 12px 16px; overflow: auto; --ch: calc(100vh - 150px); }
+ .tb { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; padding: 7px 10px;
+       border: 1px solid var(--line); border-radius: 8px 8px 0 0; background: var(--soft2); }
+ .tb .grow { flex: 1; }
+ .tb label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; color: var(--muted); }
+ .tb select, .tb input { padding: 4px 7px; font-size: 13px; min-width: 0; max-width: min(340px, 60vw); }
+ .tb label, .tb > span { min-width: 0; max-width: 100%; }
+ .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: var(--bg); }
+ .seg button { border: 0; border-right: 1px solid var(--line2); background: none; color: var(--muted); padding: 4px 10px;
+               font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+ .seg button:last-child { border-right: 0; }
+ .seg button:hover { color: var(--ink); background: var(--soft); }
+ .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+ .icob { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--muted); padding: 3px 9px;
+         font-size: 14px; line-height: 1.3; cursor: pointer; }
+ .icob:hover { color: var(--ink); }
+ .quote { display: flex; flex-wrap: wrap; gap: 6px 26px; align-items: flex-end; margin: 4px 0 12px; font-variant-numeric: tabular-nums; }
+ .quote .px { font-size: 28px; font-weight: 700; line-height: 1.05; }
+ .quote .chg { font-size: 13px; font-weight: 600; margin-left: 8px; } .up { color: #1a9c5b; } .dn { color: #cc3d3d; }
+ .kv small { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--faint); margin-bottom: 1px; }
+ .kv b { font-size: 14.5px; font-weight: 600; }
+ .mhead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 14px 0 6px; font-size: 17px; font-weight: 600; }
+ .mhead small { font-weight: normal; font-size: 12px; color: var(--faint); overflow-wrap: anywhere; min-width: 0; }
+ .mhead a { font-weight: normal; font-size: 12.5px; }
+ .lv-grid { display: grid; grid-template-columns: minmax(0, 1fr) 216px 236px; gap: 10px; align-items: stretch; }
+ .wrap { position: relative; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 8px 8px; padding: 6px; }
+ #cv { display: block; width: 100%; height: var(--ch); }
+ .side-col { display: contents; }
+ #books { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; min-width: 0; max-height: calc(var(--ch) + 4px); overflow-y: auto; scrollbar-width: thin; }
+ .tape { margin-top: 10px; }
+ .head-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 4px; }
  #tip { position: absolute; pointer-events: none; display: none; background: var(--bg);
         border: 1px solid var(--line); border-radius: 4px; padding: 6px 9px; font-size: 12px;
         box-shadow: 0 1px 4px rgba(0,0,0,.15); white-space: nowrap; z-index: 2; }
  #tip span { color: var(--muted); }
- .side-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
  .book { border: 1px solid var(--line); border-radius: 6px; font-size: 12px; font-variant-numeric: tabular-nums; }
  .book h4 { margin: 0; padding: 5px 8px; font-size: 12px; font-weight: 500; background: var(--soft);
              border-bottom: 1px solid var(--line2); display: flex; justify-content: space-between; gap: 6px; }
@@ -5004,7 +4986,7 @@ LIVE_PAGE = """
  .book .spread { text-align: center; color: var(--muted); padding: 3px 8px; border-top: 1px solid var(--line2);
                   border-bottom: 1px solid var(--line2); }
  .book .none { padding: 8px; color: var(--faint); }
- .tape { border: 1px solid var(--line); border-radius: 6px; max-height: 452px; overflow-y: auto; font-size: 12px; }
+ .tape { border: 1px solid var(--line); border-radius: 8px; height: calc(var(--ch) + 3px); overflow-y: auto; font-size: 12px; scrollbar-width: thin; }
  .tape table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
  .tape th { position: sticky; top: 0; background: var(--soft); text-align: right; padding: 4px 8px; font-weight: 500; }
  .tape td { text-align: right; padding: 2px 8px; border-top: 1px solid var(--line2); }
@@ -5017,8 +4999,12 @@ LIVE_PAGE = """
  .live-dot.on { background: var(--ok); }
  .band { display: inline-block; width: 14px; height: 10px; margin: 0 5px 0 12px; vertical-align: -1px; border-radius: 2px; box-sizing: border-box; }
  .band:first-child { margin-left: 0; }
- @media (max-width: 900px) { .lv-grid { grid-template-columns: 1fr; } .tape { max-height: 300px; } canvas { height: 340px; } }
- .lv-busy { margin: 12px 0; }
+ @media (max-width: 1240px) {
+   .lv-grid { grid-template-columns: minmax(0, 1fr) 250px; }
+   .side-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; height: calc(var(--ch) + 14px); margin-top: 10px; }
+   #books { margin: 0; max-height: 62%; } .tape { margin: 0; height: auto; flex: 1; min-height: 120px; } }
+ @media (max-width: 900px) { .lv-grid { grid-template-columns: minmax(0, 1fr); } .side-col { height: auto; margin-top: 0; } .tape { height: 300px; flex: none; } #books { max-height: none; } .work { --ch: 340px; } }
+ details.lv-busy { margin: 0 !important; flex: 1 1 320px; } details.lv-busy[open] { flex: 1 1 100%; } details.lv-busy:not([open]) > summary { padding-top: 5px; padding-bottom: 5px; } .head-row { align-items: flex-start; }
  .busy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
  table.busy { border-collapse: collapse; width: 100%; font-size: 13px; }
  table.busy th, table.busy td { border-bottom: 1px solid var(--line2); padding: 3px 6px; text-align: right; white-space: nowrap; }
@@ -5040,11 +5026,11 @@ LIVE_PAGE = """
   the YES side's bids and asks now (Kalshi's read every 2 seconds, Polymarket's pushed as it changes); the chart's
   dashed lines are the best bid (green) and best ask (red) over time.</p>
 
+<div class="head-row">
 <span class="lv-find">
   <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
   <span class="sugg" id="sugg"></span>
 </span>
-
 <details class="fold lv-busy" id="busy"{% if not ms %} open{% endif %}><summary>Busiest markets now
   <small class="help">open markets with the most trading lately, each venue, worked out from the catalogue's volumes;
   &ldquo;both&rdquo; opens a market with its pair on the other venue</small></summary><div class="in">
@@ -5063,20 +5049,23 @@ LIVE_PAGE = """
 {% endfor %}
 </div>
 </div></details>
+</div>
 
 {% if ms %}
+<div class="work">
 {% for m in ms %}
-<div class="lv-head">{% if ms|length > 1 %}<span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>{% endif %}<span
+<div class="mhead">{% if ms|length > 1 %}<span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>{% endif %}<span
   class="venue {{ 'v-p' if m.venue == 'poly' else 'v-k' }}">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{{ m.title }}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}
   <small>{{ m.id }}</small>
   <a href="/table/{{ 'poly' if m.venue == 'poly' else 'kalshi' }}_candles?ticker={{ m.id|urlencode }}">market page</a>
   {% if ms|length > 1 %}<a class="rm" href="/live?ticker={{ ms[1 - loop.index0].id|urlencode }}">remove</a>{% endif %}</div>
 {% endfor %}
-<div class="lv-stats" id="stats"></div>
-<div class="tools">
-  <span>Bars <span class="seg" id="step"><button data-v="1">1 s</button><button data-v="5" class="on">5 s</button></span></span>
-  <span>Last <span class="seg" id="win"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">60 min</button></span></span>
-  <span>Chart <span class="seg" id="kind"><button data-k="classic" class="on">classic</button><button data-k="tv">TradingView</button></span></span>
+<div id="stats"></div>
+<div class="tb">
+  <span class="seg" id="step" title="how long each bar is"><button data-v="1">1 s</button><button data-v="5" class="on">5 s</button></span>
+  <span class="seg" id="win" title="how much to show"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">60 min</button></span>
+  <span class="seg" id="kind" title="which chart"><button data-k="classic" class="on">Classic</button><button data-k="tv">TradingView</button></span>
+  <span class="grow"></span>
   {% if ms|length > 1 %}
     {% for m in ms %}<label><input type="checkbox" class="inv" data-i="{{ loop.index0 }}"
       aria-label="Turn {{ m.title }} round: 1 minus the price"><span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>1 &minus; p</label>{% endfor %}
@@ -5084,8 +5073,9 @@ LIVE_PAGE = """
   {% for l in partner %}<a class="btn" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
     title="{{ l.poly.title if ms[0].venue == 'kalshi' else l.kalshi.title }}">with the same market on {{ 'Polymarket' if ms[0].venue == 'kalshi' else 'Kalshi' }}</a>{% endfor %}
   <span class="lv-find">Compare with <input id="find2" placeholder="a second market" autocomplete="off"
-    aria-label="Compare with a second market" style="width:min(300px,60vw)"><span class="sugg" id="sugg2"></span></span>
+    aria-label="Compare with a second market" style="width:min(230px,50vw)"><span class="sugg" id="sugg2"></span></span>
   {% endif %}
+  <button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button>
 </div>
 <div class="lv-grid">
   <div class="wrap"><canvas id="cv"></canvas><div class="tv{{ ' two' if ms|length > 1 else '' }}" id="tv" style="display:none"></div><div id="tip"></div></div>
@@ -5099,6 +5089,7 @@ LIVE_PAGE = """
   <span class="band" style="border:1px solid var(--line)"></span>connected: an empty stretch had no trades
   &middot; dashed <span style="color:#cc3d3d">red</span> best ask, <span style="color:#1a9c5b">green</span> best bid</div>
 <div class="bar" id="note"></div>
+</div>
 {% else %}
 <p class="help" style="margin-top:14px">No market picked yet.</p>
 {% endif %}
@@ -5216,6 +5207,12 @@ LIVE_PAGE = """
       if (!seen) { seen = true; note(); }
     });
   }
+  function fullscreen(btn) {
+    var w = document.querySelector('.work');
+    if (document.fullscreenElement) document.exitFullscreen(); else if (w && w.requestFullscreen) w.requestFullscreen();
+  }
+  document.getElementById('fs').addEventListener('click', fullscreen);
+  document.addEventListener('fullscreenchange', function () { setTimeout(function () { draw(); }, 60); });
   function note() {
     var kinds = MS.map(function (m) { return m.venue; });
     document.getElementById('note').textContent =
@@ -5223,6 +5220,17 @@ LIVE_PAGE = """
       (kinds.indexOf('poly') >= 0 ? 'Polymarket: trades and the order book pushed over its live feed; the 15 minutes before the market ' +
         'was opened here come from its trade history, which runs about 7 minutes behind, so that stretch fills in over the first minutes.' : '');
   }
+  // How far the price has moved in the last five minutes, or since the first trade held.
+  function moved(m, now) {
+    var ts = m.trades;
+    if (ts.length < 2) return '';
+    var then = ts[0];
+    for (var i = 0; i < ts.length && ts[i].t <= now - 300; i++) then = ts[i];
+    var d = (price(m, ts[ts.length - 1].p) - price(m, then.p)) * 100, mins = Math.max(1, Math.round(Math.min(300, now - then.t) / 60));
+    if (Math.abs(d) < 0.05) return '<span class="chg" style="color:var(--faint)">unchanged, ' + mins + ' min</span>';
+    return '<span class="chg ' + (d > 0 ? 'up' : 'dn') + '">' + (d > 0 ? '&#9650; +' : '&#9660; ') + d.toFixed(1) + '<small style="font-weight:normal;color:var(--faint)"> in ' + mins + ' min</small></span>';
+  }
+  function kv(k, v) { return '<span class="kv"><small>' + k + '</small><b>' + v + '</b></span>'; }
   function stats() {
     var now = Date.now() / 1000;
     document.getElementById('stats').innerHTML = MS.map(function (m, i) {
@@ -5230,16 +5238,14 @@ LIVE_PAGE = """
       var vol = minute.reduce(function (a, t) { return a + t.s; }, 0);
       var state = !m.ok ? '<span class="err">' + esc(m.msg) + '</span>' : m.error ? '<span class="err">' + esc(m.error) + '</span>' :
         (m.since ? 'following since ' + clock(m.since * 1000) : 'connecting\\u2026');
-      return '<div>' + (two ? '<span><span class="sw" style="background:var(' + COL[i] + ')"></span></span>' : '') +
-        '<span><span class="live-dot' + (m.ok && !m.error && m.since ? ' on' : '') + '"></span>' + state + '</span>' +
-        '<span>last <b>' + (lt ? P(price(m, lt.p)) : '&ndash;') + '</b>' + (lt ? ' at ' + clock(lt.t * 1000) : '') + '</span>' +
-        (function () {
-          var q = quote(m);
-          return '<span>bid <b style="color:#1a9c5b">' + (q.b != null ? P(q.b) : '&ndash;') + '</b> ask <b style="color:#cc3d3d">' +
-            (q.a != null ? P(q.a) : '&ndash;') + '</b>' + (q.b != null && q.a != null ? ' spread <b>' + ((q.a - q.b) * 100).toFixed(1) + '</b>' : '') + '</span>';
-        })() +
-        '<span>last minute <b>' + minute.length + '</b> trades, <b>' + fmt(vol) + '</b> ' + (m.venue === 'poly' ? 'shares' : 'contracts') + '</span>' +
-        '<span>held here <b>' + m.trades.length.toLocaleString() + '</b></span></div>';
+      var q = quote(m);
+      return '<div class="quote">' +
+        '<span><span class="px">' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + (lt ? P(price(m, lt.p)) : '&ndash;') + '</span>' + moved(m, now) + '</span>' +
+        kv('bid', '<span class="up">' + (q.b != null ? P(q.b) : '&ndash;') + '</span>') + kv('ask', '<span class="dn">' + (q.a != null ? P(q.a) : '&ndash;') + '</span>') +
+        kv('spread', q.b != null && q.a != null ? ((q.a - q.b) * 100).toFixed(1) : '&ndash;') +
+        kv('last minute', minute.length + ' <span style="font-weight:normal;color:var(--muted)">trades, ' + fmt(vol) + ' ' + (m.venue === 'poly' ? 'shares' : 'contracts') + '</span>') +
+        kv('last trade', lt ? clock(lt.t * 1000) : '&ndash;') +
+        kv('feed', '<span style="font-weight:normal;font-size:13px"><span class="live-dot' + (m.ok && !m.error && m.since ? ' on' : '') + '"></span>' + state + '</span>') + '</div>';
     }).join('');
   }
   // Best bid and ask now, in the market's drawn terms (1 - p turns the book round).
@@ -5626,35 +5632,6 @@ def links_review():
     return jsonify({"ok": True})
 
 
-STAKE_ROWS = 600
-
-
-@app.route("/stake")
-def stake_page():
-    """Stake's odds beside the Kalshi market that asks the same. Reads only."""
-    a = request.args
-    args = {"q": (a.get("q") or "").strip(), "league": a.get("league") or "",
-            "show": a.get("show") if a.get("show") in ("all", "linked", "rejected") else "all"}
-    rows = stake.outcomes(league=args["league"] or None, q=args["q"] or None,
-                          linked=True if args["show"] == "linked" else None,
-                          status=["rejected"] if args["show"] == "rejected" else None)
-    leagues = [r["league"] for r in db.query("SELECT DISTINCT league FROM stake_events"
-                                             " WHERE starts_at > now() ORDER BY 1")]
-    return render_template_string(STAKE_PAGE_HTML, rows=rows[:STAKE_ROWS], total=len(rows), leagues=leagues,
-                                  args=args, sk=_stake_state(), tz=USAGE_TZ,
-                                  qs=lambda **kw: urlencode({**args, **kw}))
-
-
-@app.route("/stake/review", methods=["POST"])
-def stake_review():
-    b = request.get_json(silent=True) or {}
-    try:
-        stake.review(b.get("e", ""), b.get("m", ""), b.get("l", 0), b.get("s", ""), b.get("status", ""))
-    except (ValueError, TypeError):
-        return jsonify({"ok": False}), 400
-    return jsonify({"ok": True})
-
-
 @app.route("/pairs")
 def pairs_page():
     """Every market listed on both venues: both prices, the gap, a review."""
@@ -5709,90 +5686,6 @@ def live_feed():
 
 
 PAIRS_PAGE = 200
-STAKE_PAGE_HTML = """<!doctype html>
-{{ THEME|safe }}
-<title>Stake</title>
-<style>
- .filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; margin: 8px 0 12px; }
- .filters input[name=q] { width: min(260px, 70vw); padding: 4px 8px; }
- .chips a { display: inline-block; padding: 2px 9px; border-radius: 10px; background: var(--soft); color: var(--muted);
-            text-decoration: none; margin-right: 3px; font-size: 12px; }
- .chips a.on { background: var(--accent-soft); color: var(--ink); }
- .wrapt { overflow-x: auto; }
- table.sk { border-collapse: collapse; width: 100%; font-size: 12.5px; }
- table.sk th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line);
-               padding: 5px 6px; white-space: nowrap; }
- table.sk td { border-bottom: 1px solid var(--line2); padding: 5px 6px; vertical-align: top; }
- table.sk .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
- table.sk tr.ev td { padding-top: 14px; border-bottom-color: var(--line); }
- table.sk a { text-decoration: none; color: var(--ink); }
- tr.off td { opacity: .5; }
- .pos { color: var(--ok); font-weight: 700; } .neg { color: var(--faint); }
- .acts button { font-size: 11.5px; margin: 0 3px 2px 0; padding: 1px 6px; }
- .why { max-width: 75ch; }
-</style>
-{{ topbar('stake') }}
-<main class="pm-main">
-<div class="pm-head"><h1>Stake</h1><span class="sub">{% if sk.enabled %}source: {{ sk.source }} &middot; odds read {{ sk.age_text }}{% if sk.usage %} &middot; next read {{ sk.usage.next }} &middot; {{ sk.usage.used }} of {{ sk.usage.limit }} requests used this month{% endif %}{% else %}not connected{% endif %}</span></div>
-{% if not sk.enabled %}
-<div class="msg why"><b>No odds source is set, so nothing is being read.</b> Stake has no public odds API, so they
-  come through OddsPapi: put <code>ODDSPAPI_KEY</code> and <code>STAKE_SOURCE=oddspapi</code> in the server's
-  <code>.env</code> and restart. This page only reads: no login, no account, no bets.</div>
-{% elif sk.error %}<div class="msg">The last read failed: {{ sk.error }}. What is below is from the read before.</div>{% endif %}
-{% if sk.enabled or rows %}
-<p class="help">One row per outcome. <b>Implied</b> is 1 / odds; <b>fair</b> takes the book's <b>margin</b> out.
-  Kalshi's bid / ask are in that outcome's terms. <b>Edge</b>: backing it on Stake and buying the opposite on Kalshi,
-  what is left of a dollar before fees; not shown once the odds are over 15 minutes old. <b>Nobody has checked that the
-  two settle alike</b> (overtime, ties, postponed games): read both rules before trusting an edge. The scanner ignores
-  these odds.</p>
-<form class="filters" method="get">
-  <input name="q" value="{{ args.q }}" placeholder="search a team">
-  <input type="hidden" name="league" value="{{ args.league }}"><input type="hidden" name="show" value="{{ args.show }}">
-  <span class="chips">{% for v, label in [('all', 'all'), ('linked', 'on Kalshi too'), ('rejected', 'rejected')] %}<a
-    class="{{ 'on' if args.show == v else '' }}" href="?{{ qs(show=v) }}">{{ label }}</a>{% endfor %}</span>
-  <span class="chips"><a class="{{ '' if args.league else 'on' }}" href="?{{ qs(league='') }}">every league</a>{% for l in leagues %}<a
-    class="{{ 'on' if args.league == l else '' }}" href="?{{ qs(league=l) }}">{{ l }}</a>{% endfor %}</span>
-</form>
-<p class="help">{{ '{:,}'.format(total) }} outcomes{% if total > rows|length %}, the first {{ rows|length }} shown{% endif %}</p>
-<div class="wrapt"><table class="sk">
-<tr><th>Outcome</th><th class="n">odds</th><th class="n">implied</th><th class="n">fair</th><th class="n">margin</th>
-  <th>Kalshi</th><th class="n">bid / ask</th><th class="n">edge</th><th></th></tr>
-{% set ns = namespace(ev=None) %}
-{% for o in rows %}
-{% if o.event_id != ns.ev %}{% set ns.ev = o.event_id %}<tr class="ev"><td colspan="9"><b>{{ o.home }} v {{ o.away }}</b>
-  <span class="lk">{{ o.league }}</span> <small>{{ o.starts_at.astimezone(tz).strftime('%d %b %H:%M') }}</small></td></tr>{% endif %}
-<tr class="{{ 'off' if o.suspended or o.stale else '' }}">
-  <td>{{ o.market }}: {% if o.market == 'total' %}{{ o.side }} {{ o.line }}{% elif o.side == 'draw' %}draw{% else %}{{ o[o.side] }}{% if o.market == 'spread' %} {{ '%+g'|format(o.line if o.side == 'home' else -o.line) }}{% endif %}{% endif %}
-    {% if o.suspended %}<span class="lk lk-warn">suspended</span>{% elif o.stale %}<span class="lk lk-warn">old</span>{% endif %}</td>
-  <td class="n">{{ '%.2f'|format(o.odds) }}</td><td class="n">{{ '%.1f'|format(o.implied * 100) }}</td>
-  <td class="n">{{ '%.1f'|format(o.fair * 100) if o.fair is not none else '' }}</td>
-  <td class="n">{{ '%.1f%%'|format(o.margin * 100) if o.margin is not none else '' }}</td>
-  {% if o.kalshi %}{% set k = o.kalshi %}
-  <td><a href="/table/kalshi_candles?ticker={{ k.ticker|urlencode }}">{{ k.title }}</a> <small>{{ k.yes or '' }}</small>
-    <span class="lk">{{ k.side|upper }}</span> <span class="lk lk-warn" title="{{ k.note }}">check rules</span>
-    {% if k.status != 'auto' %}<span class="lk lk-{{ k.status }}">{{ k.status }}</span>{% endif %}
-    {% for c in k.poly_condition_ids %}<a class="lk" href="/table/poly_candles?ticker={{ c|urlencode }}">Polymarket</a>{% endfor %}</td>
-  <td class="n">{{ '%.1f'|format(k.bid * 100) if k.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(k.ask * 100) if k.ask is not none else '&ndash;'|safe }}</td>
-  <td class="n {{ 'pos' if o.edge is not none and o.edge > 0 else 'neg' }}">{{ '%+.1f'|format(o.edge * 100) if o.edge is not none else '' }}</td>
-  <td class="acts" style="white-space:nowrap">{% for st, sign, tip in [('confirmed', '&#10003;', 'the same question'), ('rejected', '&#10007;', 'not the same'), ('auto', 'undo', 'undo the review')] %}{% if k.status != st %}<button class="btn" title="{{ tip }}"
-    data-e="{{ o.event_id }}" data-m="{{ o.market }}" data-l="{{ o.line }}" data-s="{{ o.side }}" data-status="{{ st }}">{{ sign|safe }}</button>{% endif %}{% endfor %}</td>
-  {% else %}<td></td><td></td><td></td><td></td>{% endif %}
-</tr>
-{% endfor %}
-</table></div>
-{% endif %}
-</main>
-<script>
-document.querySelectorAll('[data-status]').forEach(function (b) {
-  b.addEventListener('click', function () {
-    fetch('/stake/review', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({e: b.dataset.e, m: b.dataset.m, l: b.dataset.l, s: b.dataset.s, status: b.dataset.status})})
-      .then(function (r) { if (r.ok) location.reload(); });
-  });
-});
-</script>
-"""
-
 PAIRS_PAGE_HTML = """<!doctype html>
 {{ THEME|safe }}
 <title>Pairs</title>

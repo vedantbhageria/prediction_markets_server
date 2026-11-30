@@ -292,15 +292,6 @@ class Client:
                       format=_WIRE)
         return self._frame(r, "links")
 
-    def stake(self, league=None, q=None, linked=None, status=None, include_started=False, limit=5000):
-        """Stake's odds, one row per outcome, as a DataFrame: decimal odds,
-        implied and margin-free probability, and the Kalshi market asking the
-        same with its bid and ask in the outcome's terms. Empty while no
-        source is set on the server. Nothing here places bets."""
-        r = self._get("/v1/stake/odds", league=league, q=q, linked=linked, status=status,
-                      include_started=include_started, limit=limit, format=_WIRE)
-        return self._frame(r, "odds")
-
     def linked(self, ticker):
         """The same market on the other venue: a list of links (dicts), best
         first. `ticker` is a Kalshi ticker or a Polymarket condition id."""

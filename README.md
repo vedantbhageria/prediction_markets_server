@@ -96,7 +96,7 @@ the pair" and left out of the scanner until a person confirms it. Reviews
 (`confirmed` / `rejected`) are kept for good; a pair no matcher finds for a day
 is dropped unless reviewed. Shown on the viewer's **Pairs** page (both venues'
 bid/ask, gap, edge; confirm / reject; chart or live both), on every market
-page, on the **Catalogue** page by matcher, and in the API: `GET /v1/links`,
+page, on the **Overview** by matcher, and in the API: `GET /v1/links`,
 `GET /v1/markets/{ticker}/linked`, `linked` in `GET /v1/markets/{ticker}`;
 `pmapi.links()`, `pmapi.linked()`.
 
@@ -182,12 +182,7 @@ the request: up to 24 hours and 20,000 bars a request.
   one-minute candles, downloaded as the page opens
 - **Charts**: any market, its candles downloaded as its tab opens; two merged
   on one axis
-- **Stake** (`/stake`, `pm.stake()`, `/v1/stake/odds`): Stake's sportsbook odds
-  beside the Kalshi market that asks the same. Off until `STAKE_SOURCE` is set
-  (`oddspapi`, with `ODDSPAPI_KEY`: reads are spaced to fit its monthly
-  allowance; `python oddspapi.py` says how often; or `file`); reads only, never signs in or bets,
-  and the scanner ignores it. `stakelinks.py` makes the links, from `scan.py`
-- **Pairs**, and **Catalogue** (both venues by sector, the pairs by matcher)
+- **Overview**: both venues' catalogue, by sector, and the pairs by matcher; **Pairs**
 - **`/scan`**: the scanner's findings, each with its working and the fee rule
   used (Polymarket's per-market rate; Kalshi's 0.07 x p x (1 - p) times the
   series' `fee_multiplier`)

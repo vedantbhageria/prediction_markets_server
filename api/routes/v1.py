@@ -25,7 +25,6 @@ import db
 import linkview
 import ratelimit
 import settings
-import stake
 import venues
 from api import bars as bar_maker
 from api import candles as candle_reader
@@ -752,39 +751,6 @@ def links_list(status: str | None = Query(None, description="auto, confirmed, re
     if format == "json":
         return json_response({"total": total, "links": rows})
     return table([_flat(l) for l in rows], LINK_COLUMNS, format, key="links")
-
-
-STAKE_COLUMNS = ["event_id", "sport", "league", "home", "away", "starts_at", "market", "line", "side", "odds",
-                 "implied", "margin", "fair", "suspended", "stale", "started", "read_at", "kalshi_ticker",
-                 "kalshi_side", "kalshi_bid", "kalshi_ask", "status", "settles", "edge"]
-
-
-def _flat_stake(o):
-    k = o["kalshi"] or {}
-    return {**o, "kalshi_ticker": k.get("ticker"), "kalshi_side": k.get("side"), "kalshi_bid": k.get("bid"),
-            "kalshi_ask": k.get("ask"), "status": k.get("status"), "settles": k.get("settles")}
-
-
-@router.get("/stake/odds", tags=["stake"], summary="Stake's odds, beside the Kalshi market that asks the same")
-def stake_odds(league: str | None = None,
-               q: str | None = Query(None, description="words in either team's name"),
-               linked: bool | None = Query(None, description="only outcomes with (or without) a Kalshi market"),
-               status: str | None = Query(None, description="the link's review: auto, confirmed, rejected"),
-               include_started: bool = Query(False, description="also games that have begun"),
-               limit: int = Query(5000, ge=1, le=20000), offset: int = Query(0, ge=0),
-               format: Format = FORMAT):
-    """One row per outcome. Empty while no source is set (`enabled` false).
-    `implied` is 1 / odds, `fair` the same with the book's `margin` taken out.
-    Kalshi's bid and ask are in this outcome's terms. `edge` is what backing
-    the outcome on Stake and buying its opposite on Kalshi leaves of a dollar,
-    before fees, and only if both settle alike, which nobody has checked
-    (`settles` is unknown); none once the odds are over 15 minutes old."""
-    rows = stake.outcomes(league=league, q=q, linked=linked, status=_names(status) if status else None,
-                          include_started=include_started)
-    page = rows[offset:offset + limit]
-    if format == "json":
-        return json_response({**stake.summary(), "total": len(rows), "odds": page})
-    return table([_flat_stake(o) for o in page], STAKE_COLUMNS, format, key="odds")
 
 
 @router.get("/markets/{ticker}/linked", tags=["links"],

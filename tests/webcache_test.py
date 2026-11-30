@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.update(PGSCHEMA="pm_webcache_test", REDIS_PREFIX="pmwebtest:", PM_STATE_DIR=tempfile.mkdtemp(),
-                  VIEWER_USER="someone", STAKE_SOURCE="",
+                  VIEWER_USER="someone",
                   VIEWER_PASSWORD_HASH="")
 sys.path.insert(0, str(ROOT))
 

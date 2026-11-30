@@ -36,7 +36,8 @@
     opts.localization = {timeFormatter: function (t) { return (dated ? date(t) + ' ' : '') + local(t, secs); }};
     return L.createChart(el, opts);
   }
-  var PRICE = {type: 'custom', minMove: 0.0001, formatter: P};
+  // The axis leaves room past 0 and 100%, where there are no prices to label.
+  var PRICE = {type: 'custom', minMove: 0.0001, formatter: function (v) { return v < -1e-9 || v > 1 + 1e-9 ? '' : P(v); }};
   function candles(chart) {
     return chart.addSeries(L.CandlestickSeries, {upColor: UP, downColor: DOWN, borderVisible: false,
       wickUpColor: UP, wickDownColor: DOWN, priceFormat: PRICE});
@@ -188,7 +189,7 @@
       leg.over = !!(p && p.point && p.time != null);
       label(leg.over ? idx(p.time) : null);
     });
-    return {draw: draw, show: show, theme: function () { chart.applyOptions(look()); },
+    return {draw: draw, show: show, theme: function () { chart.applyOptions(look()); if (vol) vol.applyOptions({color: C('--accent-line')}); },
             destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
   }
 
@@ -271,7 +272,7 @@
     indicators(on || {});
     label(bars.length - 1);
     chart.timeScale().fitContent();
-    return {draw: function () {}, theme: function () { chart.applyOptions(look()); }, indicators: indicators,
+    return {draw: function () {}, theme: function () { chart.applyOptions(look()); vol.applyOptions({color: C('--accent-line')}); }, indicators: indicators,
             destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
   }
 
