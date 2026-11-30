@@ -18,6 +18,7 @@ os.environ.update(PGSCHEMA="pm_search_test", REDIS_PREFIX="pmsearchtest:", PM_ST
 sys.path.insert(0, str(ROOT))
 
 import db                       # noqa: E402
+import links                    # noqa: E402
 import linkview                 # noqa: E402
 import livetrades as L          # noqa: E402
 import marketsearch as M        # noqa: E402
@@ -130,8 +131,83 @@ def pages():
         linkview.traded({"k_bid": 0.9, "k_ask": 1.0, "k_24h": None, "p_24h": 0})) == ((2.0, 0), (5.0, 3), (0.0, 0)))
     html = c.get("/pairs").get_data(as_text=True)
     check("the Pairs page opens on it", html.index("KXITF-1-OGE") < html.index("KXBTC-1-B") and "$123 / $400" in html and "24 h K / P" in html)
-    check("...and the other orders are as they were", "24 h K / P" not in c.get("/pairs?sort=gap").get_data(as_text=True))
+    hour = ({"KXBTC-1-B": 100.0, "KXITF-1-OGE": 5.0}, {"0xb1": 60.0})
+    rows = linkview.pairs(sort="now", hour=hour)[0]
+    check("trading now: by the side that traded less in the last hour, then in the day", [r["kalshi"]["ticker"] for r in rows] == ["KXBTC-1-B", "KXITF-1-OGE"]
+          and rows[0]["kalshi"]["hour"] == 41.0 and rows[1]["poly"]["hour"] == 0)
+    check("...and only those that did on both, if asked", [r["kalshi"]["ticker"] for r in linkview.pairs(sort="now", hour=hour, active=True)[0]] == ["KXBTC-1-B"])
+    check("no hour kept yet: the day decides", [r["kalshi"]["ticker"] for r in linkview.pairs(sort="now", hour=({}, {}))[0]][0] == "KXITF-1-OGE")
+    check("a pair's terms, either outcome", linkview.terms(0.4, 0.42, 0.5, 0.53, 0) == (0.4, 0.42, 0.5, 0.53, 0.105, 0.08)
+          and linkview.terms(0.4, 0.42, 0.5, 0.53, 1) == (0.4, 0.42, 0.47, 0.5, 0.075, 0.05)
+          and linkview.terms(0, 1, None, None, 0) == (None, None, None, None, None, None))
+    past, soon = (NOW - timedelta(hours=1)), (NOW + timedelta(hours=1))
+    check("in play", linkview.in_play(past.strftime("%Y-%m-%d %H:%M:%S+00")) and linkview.in_play(past.strftime("%Y-%m-%dT%H:%M:%SZ"))
+          and not linkview.in_play(soon.strftime("%Y-%m-%d %H:%M:%S.123+00")) and not linkview.in_play(None) and not linkview.in_play("x"))
+    asked = []
+    viewer.venues.kalshi_markets = lambda t, **k: asked.append(("k", tuple(t))) or [
+        {"ticker": x, "yes_bid_dollars": "0.60", "yes_ask_dollars": "0.62"} for x in t]
+    viewer.venues.poly_markets = lambda ids: asked.append(("p", tuple(ids))) or [
+        {"conditionId": x, "bestBid": 0.55, "bestAsk": 0.56} for x in ids if x != "0xmissing"]
+    d = c.get("/pairs/prices?ids=KXBTC-1-B~0xb1~0,KXITF-1-OGE~0xmissing~1,nonsense,a~b~7")
+    p = d.get_json()["prices"]
+    check("prices now, from both venues", p["KXBTC-1-B~0xb1~0"]["kb"] == 0.6 and p["KXBTC-1-B~0xb1~0"]["edge"] == 0.04 and len(p) == 1
+          and d.headers["Cache-Control"] == "no-store", p)
+    n = len(asked)
+    c.get("/pairs/prices?ids=KXBTC-1-B~0xb1~0")
+    check("...read once for everyone who asks within seconds", len(asked) == n, asked[n:])
+    c.get("/pairs/prices?ids=" + ",".join(f"K{i}~0x{i}~0" for i in range(90)))
+    check("...and never for more rows than the page keeps current", max(len(x[1]) for x in asked) == viewer.PAIRS_LIVE)
+
+    def down(*a, **k):
+        raise RuntimeError("down")
+    viewer.venues.kalshi_markets = down
+    check("a venue that does not answer: no price, no error", c.get("/pairs/prices?ids=KXNEW~0xb1~0").get_json()["prices"] == {})
     check("the Pairs page", "KXITF-1-OGE" in c.get("/pairs?q=tennis").get_data(as_text=True))
+
+
+def tennis():
+    def k(ev, *subs):
+        for i, sub in enumerate(subs):
+            kalshi(f"{ev}-{'ABC'[i]}", f"{sub} wins", ev.split("-")[0], ["Tennis"], "Sports", 1, sub=sub)
+
+    def p(cid, names, slug, tags=("tennis", "sports")):
+        with db.cursor(dict_rows=False) as cur:
+            cur.execute("INSERT INTO poly_events (event_id, title, category, tags) VALUES (%s,%s,'Sports',%s)", (cid, cid, list(tags)))
+            cur.execute("INSERT INTO poly_markets (condition_id, event_id, question, closed, raw) VALUES (%s,%s,%s,false,%s)",
+                        (cid, cid, cid, json.dumps({"sportsMarketType": "moneyline", "slug": slug, "outcomes": json.dumps(names)})))
+    k("KXATPMATCH-26NOV30GANHOL", "Nicolas Hollender", "Adhithya Ganesan")
+    p("0x1", ["Adhithya Ganesan", "Nicolas Hollender"], "atp-ganesan-hollend-2026-12-01")
+    k("KXATPMATCH-26NOV30VAAARI", "Boris Arias", "Alessio Vasquez")
+    p("0x2", ["Alessio Vasquez Gehrke", "BORIS ARIAS"], "atp-vasquez-arias-2026-11-30")
+    k("KXWTAMATCH-26NOV30SMIDOE", "Anna Smith", "Maria Doe")                  # two Polymarket matches: left alone
+    p("0x3", ["Anna Smith", "Maria Doe"], "wta-smith-doe-2026-11-30")
+    p("0x4", ["Maria Doe", "Anna Smith"], "wta-doe-smith-2026-12-01")
+    k("KXWTAMATCH-26NOV20LEEKIM", "Sun Lee", "Min Kim")                       # another day
+    p("0x5", ["Sun Lee", "Min Kim"], "wta-lee-kim-2026-11-30")
+    k("KXATPMATCH-26NOV30ONEHALF", "Carlos Alcaraz", "Jannik Sinner")        # one player only
+    p("0x6", ["Carlos Alcaraz", "Novak Djokovic"], "atp-alcaraz-djokovi-2026-11-30")
+    k("KXATPMATCH-26NOV30SURSUR", "Martin Manzano", "Olga Petrova")          # a shared surname is not a player
+    p("0x7", ["Juan Martin", "Olga Petrova"], "atp-martin-petrova-2026-11-30")
+    k("KXATPDOUBLESMATCH-26NOV30DUB", "Albot/Yevseyev", "Charlton/Jones")
+    p("0x8", ["Albot/Yevseyev", "Charlton/Jones"], "atp-doubles-a-b-2026-11-30")
+    k("KXITFMATCH-26NOV30TABTEN", "Ivan Petrov", "Oleh Koval")                # table tennis, for all the same names
+    p("0x9", ["Ivan Petrov", "Oleh Koval"], "setka-petrov-koval-2026-11-30", ("table-tennis", "tennis"))
+    k("KXITFMATCH-26NOV30THREE", "Ada One", "Bea Two", "Cia Three")
+    p("0xa", ["Ada One", "Bea Two"], "itf-one-two-2026-11-30")
+    got = {(x["kalshi_ticker"], x["condition_id"]): x for x in links.match_tennis()}
+    want = {("KXATPMATCH-26NOV30GANHOL-A", "0x1"): 1, ("KXATPMATCH-26NOV30GANHOL-B", "0x1"): 0,
+            ("KXATPMATCH-26NOV30VAAARI-A", "0x2"): 1, ("KXATPMATCH-26NOV30VAAARI-B", "0x2"): 0}
+    check("tennis: by both players' names, each to its own outcome, and nothing doubtful",
+          {a: b["poly_index"] for a, b in got.items()} == want, {a: b["poly_index"] for a, b in got.items()})
+    check("...the exact ones surer than the shortened", got[("KXATPMATCH-26NOV30GANHOL-A", "0x1")]["confidence"] == 1.0
+          and got[("KXATPMATCH-26NOV30VAAARI-A", "0x2")]["confidence"] == 0.9)
+    check("...rules not seen before are not called the same", all(x["settles"] == "differs" and "not been read" in x["note"] for x in got.values()))
+    poly_says = "If the match is canceled... 50-50. ...opponent's retirement... walkover... 50-50"
+    itf = "...all markets will resolve to $0.50. If a player withdraws or forfeits after a match has started, that player will resolve to No."
+    check("...an ITF match settles the same, a Challenger's differs and says how", links.tennis_settles(itf, poly_says) == ("same", None)
+          and links.tennis_settles("...will resolve to a fair price", poly_says) == ("differs", links.TENNIS_NOTE)
+          and links.tennis_settles(itf, "something else")[0] == "differs" and links.tennis_settles(None, None)[0] == "differs")
+    check("they are stored", links.save(list(got.values()))[0] == 4)
 
 
 def pace():
@@ -181,6 +257,7 @@ def main():
     poly("0xd1", "Will it rain in Paris?", ["weather"], "Climate and Weather", 5)
     index()
     pages()
+    tennis()
     pace()
     if failures:
         print(f"{len(failures)} failed")

@@ -28,6 +28,7 @@ import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
@@ -48,6 +49,7 @@ import marketsearch
 import logbook
 import ratelimit
 import settings
+import venues
 
 app = Flask(__name__)
 
@@ -352,7 +354,7 @@ KEEP_PAGES = (  # path or prefix ending in *, fresh, stale
     ("/table/kalshi_markets", 20, 280), ("/table/poly_markets", 20, 280),
     ("/table/kalshi_events", 20, 280), ("/table/poly_events", 20, 280), ("/table/kalshi_series", 60, 540))
 KEEP_MOST, KEEP_BYTES = 200, 40 * 1024 * 1024
-NEVER_TAG = {"/live/feed"}
+NEVER_TAG = {"/live/feed", "/pairs/prices"}
 WARM = ("/pairs?", "/scan?", "/table/kalshi_markets?dim=category", "/table/poly_markets?")
 WARM_EVERY, WARM_WHILE = 120, 1800      # seconds; while someone has looked at a page this recently
 _pages = OrderedDict()          # full path -> {"at", "body", "packed", "tag", "type"}
@@ -5687,6 +5689,78 @@ def links_review():
     return jsonify({"ok": True})
 
 
+PAIRS_LIVE = 40                 # rows at the top of the Pairs page whose prices are kept current
+PRICE_KEEP = 8                  # seconds one read of a market's prices is used for
+_quotes = {}                    # (venue, id) -> (when, bid, ask)
+_quotes_lock = threading.Lock()
+
+
+def _hour():
+    """What every open market traded in the last hour: ({ticker: contracts},
+    {condition id: dollars}); empty until an hour of snapshots is kept."""
+    import busy
+    out = []
+    for venue in ("kalshi", "poly"):
+        try:
+            out.append(dict(busy.top(venue, 10 ** 7)[0]))
+        except Exception:
+            out.append({})
+    return tuple(out)
+
+
+def _fresh_quotes(venue, ids):
+    """{id: (when, bid, ask)}: each market's best bid and ask from the venue now,
+    or as read in the last PRICE_KEEP seconds. One whose venue does not answer
+    is simply not in it."""
+    now = time.time()
+    with _quotes_lock:
+        for k in [k for k, v in _quotes.items() if now - v[0] > 600]:
+            del _quotes[k]
+        have = {i: _quotes[(venue, i)] for i in ids if now - _quotes.get((venue, i), (0,))[0] < PRICE_KEEP}
+    ask = [i for i in ids if i not in have]
+    if ask:
+        try:
+            got = (venues.kalshi_markets(ask, timeout=8, attempts=1) if venue == "kalshi" else venues.poly_markets(ask))
+        except Exception:
+            got = []
+
+        def num(x):
+            try:
+                return float(x)
+            except (TypeError, ValueError):
+                return None
+        with _quotes_lock:
+            for m in got:
+                i = m.get("ticker") if venue == "kalshi" else m.get("conditionId")
+                b, a = (("yes_bid_dollars", "yes_ask_dollars") if venue == "kalshi" else ("bestBid", "bestAsk"))
+                _quotes[(venue, i)] = have[i] = (time.time(), num(m.get(b)), num(m.get(a)))
+    return have
+
+
+@app.route("/pairs/prices")
+def pairs_prices():
+    """The pairs of ?ids= (ticker~condition id~outcome, comma-separated) as priced on
+    both venues this moment, in Kalshi-YES terms."""
+    want = []
+    for part in (request.args.get("ids") or "").split(",")[:PAIRS_LIVE]:
+        bits = part.split("~")
+        if len(bits) == 3 and bits[2] in ("0", "1"):
+            want.append((bits[0], bits[1], int(bits[2])))
+    with ThreadPoolExecutor(2) as pool:
+        k = pool.submit(_fresh_quotes, "kalshi", sorted({w[0] for w in want}))
+        p = pool.submit(_fresh_quotes, "poly", sorted({w[1] for w in want}))
+        k, p = k.result(), p.result()
+    out = {}
+    for t, c, i in want:
+        if t in k and c in p:
+            kb, ka, pb, pa, gap, edge = linkview.terms(k[t][1], k[t][2], p[c][1], p[c][2], i)
+            out[f"{t}~{c}~{i}"] = {"kb": kb, "ka": ka, "pb": pb, "pa": pa, "gap": gap, "edge": edge,
+                                   "age": round(time.time() - min(k[t][0], p[c][0]), 1)}
+    answer = jsonify({"prices": out, "asked": len(want)})
+    answer.headers["Cache-Control"] = "no-store"
+    return answer
+
+
 @app.route("/pairs")
 def pairs_page():
     """Every market listed on both venues: both prices, the gap, a review."""
@@ -5696,7 +5770,9 @@ def pairs_page():
                 "rejected": ["rejected"], "all": ["auto", "confirmed", "rejected"]}.get(status)
     method = a.get("method") or ""
     settles = a.get("settles") or ""
-    sort = a.get("sort") if a.get("sort") in ("liquid", "gap", "edge", "closes", "volume") else "liquid"
+    sort = a.get("sort") if a.get("sort") in ("now", "liquid", "gap", "edge", "closes", "volume") else "now"
+    active = a.get("active") == "1"
+    hour = _cached(("hour",), 60, _hour, stale=True)
     q = (a.get("q") or "").strip()
     try:
         page = max(0, int(a.get("page") or 0))
@@ -5704,12 +5780,12 @@ def pairs_page():
         page = 0
     rows, total = linkview.pairs(status=statuses, method=[method] if method else None,
                                  settles=[settles] if settles else None, q=q or None, topics=True,
-                                 sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE)
+                                 sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE, hour=hour, active=active)
     counts = {}
     for r in linkview.counts():
         counts[r["method"]] = counts.get(r["method"], 0) + (r["n"] if r["status"] != "rejected" else 0)
-    args = {"status": status, "method": method, "settles": settles, "sort": sort, "q": q}
-    return render_template_string(PAIRS_PAGE_HTML, rows=rows, total=total, counts=counts, args=args,
+    args = {"status": status, "method": method, "settles": settles, "sort": sort, "q": q, "active": "1" if active else ""}
+    return render_template_string(PAIRS_PAGE_HTML, live=PAIRS_LIVE, rows=rows, total=total, counts=counts, args=args,
                                   page=page, per=PAIRS_PAGE, qs=lambda **kw: urlencode({**args, **kw}))
 
 
@@ -5754,6 +5830,7 @@ PAIRS_PAGE_HTML = """<!doctype html>
  table.pr th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line);
                padding: 5px 6px; white-space: nowrap; position: sticky; top: 0; background: var(--bg); }
  table.pr td { border-bottom: 1px solid var(--line2); padding: 3px 6px; vertical-align: top; } table.pr tr:hover td { background: var(--soft2); }
+ tr.lv td[data-c="g"]::before { content: "\\25CF"; color: var(--ok); font-size: 8px; margin-right: 5px; vertical-align: 1px; }
  table.pr td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
  .side { max-width: 380px; }
  .side a { text-decoration: none; color: var(--ink); }
@@ -5770,10 +5847,12 @@ PAIRS_PAGE_HTML = """<!doctype html>
 <main class="pm-main">
 <div class="pm-head"><h1>Pairs</h1><span class="sub">the same market on Kalshi and Polymarket, with both prices</span></div>
 <p class="help">Each row is one Kalshi market and the Polymarket outcome that pays exactly when its YES pays
-  (<b>opposite side</b>: Polymarket's No). Prices are each venue's best bid / ask as last listed (about a minute old),
+  (<b>opposite side</b>: Polymarket's No). Prices are each venue's best bid / ask as last listed (a few minutes old),
   in the Kalshi market's YES terms; <b>gap</b> is how far apart the middles are, <b>edge</b> what buying the cheaper side
-  on each venue leaves of a dollar before fees. <b>Most liquid</b> puts first the pairs whose quieter side traded most in
-  the last day (<b>24 h</b>: Kalshi / Polymarket, in dollars; Kalshi's contracts taken at their price now). <b>Settles differently</b>: the same question settled from different
+  on each venue leaves of a dollar before fees. <b>Trading now</b> puts first the pairs whose quieter side traded most in
+  the last hour, <b>most liquid</b> in the last day (<b>1 h</b>, <b>24 h</b>: Kalshi / Polymarket, in dollars; Kalshi's contracts taken
+  at their price now). The first {{ live }} rows' prices are read from both venues again every 10 seconds (a dot by the gap);
+  the rest are as last listed. <b>Settles differently</b>: the same question settled from different
   sources (hover for how). Matched by <b>sports</b> (league, date, teams, line), <b>crypto</b> (coin, strike, moment),
   <b>fed</b> (meeting, move) or <b>general</b> (wording: read both rules). Confirm or reject a pair: the scanner and the
   API keep your answer.</p>
@@ -5787,29 +5866,33 @@ PAIRS_PAGE_HTML = """<!doctype html>
     href="?{{ qs(status=st, page=0) }}">{{ 'all' if st == 'open' else st }}</a>{% endfor %}</span>
   <span class="chips">{% for se, label in [('', 'any settlement'), ('same', 'settles the same'), ('differs', 'settles differently')] %}<a
     class="{{ 'on' if args.settles == se else '' }}" href="?{{ qs(settles=se, page=0) }}">{{ label }}</a>{% endfor %}</span>
-  <span class="chips">sort {% for so, label in [('liquid', 'most liquid'), ('gap', 'gap'), ('edge', 'edge'), ('closes', 'closes'), ('volume', 'all-time volume')] %}<a class="{{ 'on' if args.sort == so else '' }}"
+  <span class="chips">sort {% for so, label in [('now', 'trading now'), ('liquid', 'most liquid, 24 h'), ('gap', 'gap'), ('edge', 'edge'), ('closes', 'closes'), ('volume', 'all-time volume')] %}<a class="{{ 'on' if args.sort == so else '' }}"
     href="?{{ qs(sort=so, page=0) }}">{{ label }}</a>{% endfor %}</span>
+  <span class="chips"><a class="{{ 'on' if args.active else '' }}" href="?{{ qs(active='' if args.active else '1', page=0) }}" title="only pairs that traded on both venues in the last hour">active on both only</a></span>
+  <input type="hidden" name="active" value="{{ args.active }}">
 </form>
 <p class="help" style="margin:0 0 6px">{{ '{:,}'.format(total) }} pairs{% if total > per %}, {{ page * per + 1 }}&ndash;{{ [total, (page + 1) * per]|min }} shown{% endif %}</p>
 <div class="wrapt"><table class="pr">
 <tr><th>Kalshi</th><th>Polymarket</th><th></th><th class="n">Kalshi bid / ask</th><th class="n">Poly bid / ask</th>
-  {% if args.sort == 'liquid' %}<th class="n" title="dollars traded in the last day, Kalshi / Polymarket">24 h K / P</th>{% endif %}<th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
+  <th class="n" title="dollars traded in the last hour, Kalshi / Polymarket">1 h K / P</th><th class="n" title="dollars traded in the last day, Kalshi / Polymarket">24 h K / P</th><th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
 {% macro money(v) %}{% if v >= 999500 %}${{ '%.1f'|format(v / 1e6) }}M{% elif v >= 1000 %}${{ '%.0f'|format(v / 1e3) }}k{% else %}${{ '%.0f'|format(v) }}{% endif %}{% endmacro %}
 {% for l in rows %}
-<tr class="{{ l.status }}">
+<tr class="{{ l.status }}"{% if loop.index <= live %} data-live="{{ l.kalshi.ticker }}~{{ l.poly.condition_id }}~{{ l.poly.outcome_index }}"{% endif %}>
   <td class="side"><span class="venue v-k">K</span><a href="/table/kalshi_candles?ticker={{ l.kalshi.ticker|urlencode }}">{{ l.kalshi.title }}</a>
     {% if l.kalshi.yes and l.kalshi.yes|lower not in l.kalshi.title|lower %}<br><small>{{ l.kalshi.yes }}</small>{% endif %}</td>
   <td class="side"><span class="venue v-p">P</span><a href="/table/poly_candles?ticker={{ l.poly.condition_id|urlencode }}">{{ l.poly.title }}</a>
     <br><small>&rarr; {{ l.poly.outcome }}</small></td>
   <td>{% if l.relation == 'opposite' %}<span class="lk lk-opp">opposite side</span>{% endif %}<span class="lk">{{ l.method }}</span>
+    {% if l.in_play %}<span class="lk lk-confirmed" title="the game has begun, says Polymarket">in play</span>{% endif %}
     {% if l.settles == 'differs' %}<span class="lk lk-warn" title="{{ l.note or '' }}">settles differently</span>
     {% elif l.settles == 'unknown' %}<span class="lk" title="matched on wording: read both rules">check rules</span>{% endif %}
     {% if l.status != 'auto' %}<span class="lk lk-{{ l.status }}">{{ l.status }}</span>{% endif %}</td>
-  <td class="n">{{ '%.1f'|format(l.kalshi.bid * 100) if l.kalshi.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.kalshi.ask * 100) if l.kalshi.ask is not none else '&ndash;'|safe }}</td>
-  <td class="n">{{ '%.1f'|format(l.poly.bid * 100) if l.poly.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.poly.ask * 100) if l.poly.ask is not none else '&ndash;'|safe }}</td>
-  {% if args.sort == 'liquid' %}<td class="n">{{ money(l.kalshi.traded) }} / {{ money(l.poly.traded) }}</td>{% endif %}
-  <td class="n">{{ '%.1f'|format(l.gap * 100) if l.gap is not none else '' }}</td>
-  <td class="n {{ 'pos' if l.edge is not none and l.edge > 0 else 'neg' }}">{{ '%+.1f'|format(l.edge * 100) if l.edge is not none else '' }}</td>
+  <td class="n" data-c="k">{{ '%.1f'|format(l.kalshi.bid * 100) if l.kalshi.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.kalshi.ask * 100) if l.kalshi.ask is not none else '&ndash;'|safe }}</td>
+  <td class="n" data-c="p">{{ '%.1f'|format(l.poly.bid * 100) if l.poly.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.poly.ask * 100) if l.poly.ask is not none else '&ndash;'|safe }}</td>
+  <td class="n{{ '' if l.kalshi.hour and l.poly.hour else ' neg' }}">{{ money(l.kalshi.hour) }} / {{ money(l.poly.hour) }}</td>
+  <td class="n">{{ money(l.kalshi.traded) }} / {{ money(l.poly.traded) }}</td>
+  <td class="n" data-c="g">{{ '%.1f'|format(l.gap * 100) if l.gap is not none else '' }}</td>
+  <td data-c="e" class="n {{ 'pos' if l.edge is not none and l.edge > 0 else 'neg' }}">{{ '%+.1f'|format(l.edge * 100) if l.edge is not none else '' }}</td>
   <td style="white-space:nowrap">{{ l.kalshi.close_time.strftime('%b %d %H:%M') if l.kalshi.close_time else '' }}</td>
   <td class="acts" style="white-space:nowrap">
     <a class="btn" href="/visualise?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}">chart</a>
@@ -5832,6 +5915,31 @@ document.querySelectorAll('[data-review]').forEach(function (b) {
       .then(function (r) { if (r.ok) location.reload(); });
   });
 });
+// The first rows' prices, from both venues, every 10 seconds while the page is looked at.
+(function () {
+  var rows = document.querySelectorAll('tr[data-live]'), busy = false;
+  if (!rows.length) return;
+  function two(a, b) { return (a == null ? '\u2013' : (a * 100).toFixed(1)) + ' / ' + (b == null ? '\u2013' : (b * 100).toFixed(1)); }
+  function turn() {
+    if (document.hidden || busy) return;
+    busy = true;
+    var ids = [].map.call(rows, function (r) { return encodeURIComponent(r.getAttribute('data-live')); }).join(',');
+    fetch('/pairs/prices?ids=' + ids).then(function (r) { return r.ok ? r.json() : {prices: {}}; }).then(function (d) {
+      rows.forEach(function (r) {
+        var p = d.prices[r.getAttribute('data-live')], at = function (c) { return r.querySelector('[data-c="' + c + '"]'); };
+        if (!p) { r.classList.remove('lv'); return; }                 // not answered: what is shown stays, without its dot
+        r.classList.add('lv'); r.title = 'prices read ' + Math.round(p.age) + ' s ago';
+        at('k').textContent = two(p.kb, p.ka); at('p').textContent = two(p.pb, p.pa);
+        at('g').textContent = p.gap == null ? '' : (p.gap * 100).toFixed(1);
+        at('e').textContent = p.edge == null ? '' : (p.edge >= 0 ? '+' : '') + (p.edge * 100).toFixed(1);
+        at('e').className = 'n ' + (p.edge != null && p.edge > 0 ? 'pos' : 'neg');
+      });
+    }).catch(function () { rows.forEach(function (r) { r.classList.remove('lv'); }); }).then(function () { busy = false; });
+  }
+  turn();
+  setInterval(turn, 10000);
+  document.addEventListener('visibilitychange', turn);
+})();
 </script>
 """
 

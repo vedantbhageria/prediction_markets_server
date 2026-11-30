@@ -30,6 +30,8 @@ Matchers, strongest first:
            own codes; teams by code where the venues share them, else by
            name ("Wright St." / "Wright State Raiders"). Full-game winner
            (with the draw), spreads and totals, at the same line.
+           Tennis (and nothing else) by its two players' full names, as the
+           venues share no codes for them: singles matches, same day or two.
   crypto   "above" strikes of one coin at the same moment and the same level
            (Kalshi's 61,999.99 is "62,000 or above"). "Reach X by" markets
            are never paired: see K_TOUCH.
@@ -279,6 +281,89 @@ def match_sports():
         pkey, idx = found[0]
         links += _game_links(kg, pkey, pgames[pkey], idx)
     return links
+
+
+TENNIS_K = """
+    SELECT m.ticker, m.event_ticker, m.raw->>'yes_sub_title' AS sub, m.raw->>'rules_secondary' AS rules
+    FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker) JOIN kalshi_series s USING (series_ticker)
+    WHERE m.close_time > now() AND 'Tennis' = ANY(s.tags) AND s.series_ticker ~ 'MATCH$'"""
+TENNIS_P = """
+    SELECT p.condition_id, p.raw->>'slug' AS slug, p.raw->>'outcomes' AS outcomes, p.raw->>'gameStartTime' AS start,
+           p.raw->>'description' AS rules
+    FROM poly_markets p JOIN poly_events e USING (event_id)
+    WHERE p.closed IS NOT TRUE AND p.raw->>'sportsMarketType' = 'moneyline'
+      AND EXISTS (SELECT 1 FROM unnest(e.tags) t WHERE lower(t) = 'tennis')
+      AND NOT EXISTS (SELECT 1 FROM unnest(e.tags) t WHERE lower(t) = 'table-tennis')"""
+TENNIS_NOTE = ("Alike once the match is finished. One never played (walkover, cancelled): Kalshi pays a fair price,"
+               " Polymarket 50-50. Kalshi's rules do not say what a retirement does; Polymarket pays the player who advances.")
+TENNIS_UNREAD = "Alike once the match is finished; the rules for one cut short or never played have not been read."
+SLUG_DAY = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:$|-)")
+
+
+def _player(name):
+    return frozenset(name_words(name)) if name and "/" not in name else frozenset()
+
+
+def _same_player(a, b):
+    """The same words in any order, or one name with more of them than the
+    other ("Alessio Vasquez" / "Alessio Vasquez Gehrke"): two shared at least."""
+    return len(a & b) >= 2 and (a <= b or b <= a)
+
+
+def tennis_settles(k, p):
+    """(settles, note) from the two markets' own words. Read 30 Nov 2026: ITF
+    matches say the same on both (never played: half each; a player who stops
+    after it began loses); Kalshi's ATP and WTA ones pay "a fair price" instead."""
+    k, p = (k or "").lower(), (p or "").lower()
+    half = "50-50" in p and "walkover" in p and "retirement" in p
+    if half and "resolve to $0.50" in k and "withdraws or forfeits after a match has started" in k:
+        return "same", None
+    return "differs", TENNIS_NOTE if half and "fair price" in k else TENNIS_UNREAD
+
+
+def _said(k, p, why):
+    settles, note = tennis_settles(k["rules"], p["rules"])
+    return settles, why, note
+
+
+def match_tennis():
+    matches = defaultdict(dict)
+    for r in db.query(TENNIS_K):
+        matches[r["event_ticker"]][r["ticker"]] = r
+    games = []
+    for p in db.query(TENNIS_P):
+        try:
+            names = json.loads(p["outcomes"] or "[]")
+            day = SLUG_DAY.search(p["slug"] or "")
+            day = date(*map(int, day.groups())) if day else date.fromisoformat((p["start"] or "")[:10])
+        except ValueError:
+            continue
+        who = [_player(n) for n in names]
+        if len(who) == 2 and all(len(w) >= 2 for w in who):
+            games.append((p, names, who, day))
+    found, used = [], Counter()
+    for event, ks in matches.items():
+        e = K_EVENT.match(event)
+        ks = list(ks.values())
+        if not e or e.group("m") not in MONTHS or len(ks) != 2:
+            continue
+        d = date(2000 + int(e.group("y")), MONTHS[e.group("m")], int(e.group("d")))
+        mine = [_player(k["sub"]) for k in ks]
+        hits = []
+        for p, names, who, day in games:
+            if abs((day - d).days) > 2:
+                continue
+            ways = [(i, 1 - i) for i in (0, 1) if _same_player(mine[0], who[i]) and _same_player(mine[1], who[1 - i])]
+            if len(ways) == 1:
+                hits.append((p, names, ways[0], all(mine[j] == who[ways[0][j]] for j in (0, 1))))
+        exact = [h for h in hits if h[3]]
+        hits = exact or hits
+        if len(hits) == 1:                  # none, or more than one: left alone
+            found.append((ks, hits[0]))
+            used[hits[0][0]["condition_id"]] += 1
+    return [_link(k, p, way[j], "sports", 1.0 if exact else 0.9, *_said(k, p, f"tennis {names[0]} v {names[1]}: {names[way[j]]} wins"))
+            for ks, (p, names, way, exact) in found if used[p["condition_id"]] == 1
+            for j, k in enumerate(ks)]
 
 
 def _names_contradict(kg, pg, idx, klg):
@@ -647,7 +732,7 @@ def run(stop=None):
     import threading
     stop = stop or threading.Event()
     started, links, counts = time.time(), [], {}
-    for name, fn in (("sports", match_sports), ("crypto", match_crypto), ("fed", match_fed),
+    for name, fn in (("sports", match_sports), ("tennis", match_tennis), ("crypto", match_crypto), ("fed", match_fed),
                      ("events", match_events)):
         try:
             got = fn()
@@ -692,6 +777,8 @@ def price_check():
         tight = (None not in (k["bid"], k["ask"], p["bid"], p["ask"])
                  and k["ask"] - k["bid"] <= TIGHT and p["ask"] - p["bid"] <= TIGHT)
         key = (k["ticker"], p["condition_id"])
+        if (r["why"] or "").startswith("tennis"):
+            continue                # matched on both full names; in play its prices move faster than they are listed
         if p.get("game_start"):
             try:
                 g = p["game_start"].replace(" ", "T")
