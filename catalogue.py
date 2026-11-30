@@ -248,7 +248,7 @@ def sync_series(stop=None):
     """Kalshi's full series list, which also fills in placeholder series."""
     rows = [(s["ticker"], s.get("category"), s.get("title"), s.get("frequency"),
              s.get("fee_type"), s.get("fee_multiplier"), s.get("tags") or None)
-            for s in venues.kalshi_series()]
+            for s in venues.kalshi_series(stop)]
     with connection() as conn:
         with conn.cursor() as cur:
             return store.upsert(cur, "kalshi_series", SERIES_COLS, rows,

@@ -59,6 +59,7 @@ READ_AT_KEY = settings.REDIS_PREFIX + "catalogue:read_at"
 OVERLAP = 3600          # each closed import re-reads the hour before the last one
 ABANDON_AFTER = 2 * 3600    # an open sync this old is started again, not resumed
 PRUNE_EVERY = 3600
+TICK = 30               # seconds between looks at what is due (series, prune)
 
 
 def load_state():
@@ -208,11 +209,11 @@ def _venue_loop(venue, stop, state):
         due = max(started + interval, time.time() + 5)
 
 
-def _series(state):
+def _series(state, stop=None):
     if "kalshi" not in settings.VENUES or time.time() - state.get("series_synced_at", 0) <= 86400:
         return
     try:
-        n = catalogue.sync_series()
+        n = catalogue.sync_series(stop)
         state["series_synced_at"] = time.time()
         save_state(state)
         log.info("kalshi: series list synced, %s series", f"{n:,}")
@@ -229,6 +230,14 @@ def _prune(stop):
         log.warning("prune failed: %s: %s", type(exc).__name__, exc)
 
 
+def _series_loop(state, stop):
+    """The series list, in a thread of its own: while Kalshi cannot be reached
+    its request waits for as long as that lasts, and pruning must not wait
+    with it (it did for four days, 26-30 Nov 2026)."""
+    while not stop.wait(TICK):
+        _series(state, stop)
+
+
 def run(stop, prune=True, after_pass=None):
     """Both venues, each on its own clock, until `stop` is set. `after_pass`
     runs every 30 seconds alongside."""
@@ -236,11 +245,12 @@ def run(stop, prune=True, after_pass=None):
     _publish(state)
     threads = [threading.Thread(target=_venue_loop, args=(v, stop, state), daemon=True,
                                 name=f"discover-{v}") for v in settings.VENUES]
+    threads.append(threading.Thread(target=_series_loop, args=(state, stop), daemon=True,
+                                    name="discover-series"))
     for t in threads:
         t.start()
     pruned = 0.0
-    while not stop.wait(30):
-        _series(state)
+    while not stop.wait(TICK):
         if prune and settings.MARKET_RETENTION_DAYS > 0 and time.time() - pruned > PRUNE_EVERY:
             pruned = time.time()
             _prune(stop)
@@ -257,7 +267,7 @@ def run(stop, prune=True, after_pass=None):
 def run_once(stop, prune=True):
     """One pass of each venue, side by side, then series and prune."""
     state = load_state()
-    _series(state)
+    _series(state, stop)
     threads = [threading.Thread(target=venue_pass, args=(v, stop, state), name=f"discover-{v}")
                for v in settings.VENUES]
     for t in threads:

@@ -343,8 +343,8 @@ def kalshi_events(status, min_close_ts=None, cursor=None):
         params["cursor"] = cursor
 
 
-def kalshi_series():
-    return call("GET", KALSHI + "/series", timeout=120, attempts=6).get("series") or []
+def kalshi_series(stop=None):
+    return call("GET", KALSHI + "/series", timeout=120, attempts=6, stop=stop).get("series") or []
 
 
 # ---------------------------------------------------------------------------
