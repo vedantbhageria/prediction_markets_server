@@ -203,6 +203,7 @@ the request: up to 24 hours and 20,000 bars a request.
 - **search** (`marketsearch.py`): every box finds open markets by title, ticker or topic
   ("tennis"), from a small SQLite index in `data/state/search.db` made anew every 10 minutes;
   the picker (`web/site.js`) lists every match. Table boxes open a topic's whole list
+- **in play / result / paused** on Live and Pairs, from the catalogue (`linkview.phases`); nothing before a game
 - **tabs** on Live: each view opened, one market or several, kept in the browser; those not shown
   are still followed (`/live/keep`, every 10 seconds)
 - **several markets at once** (up to 4) on Live and Charts, with their **sum** in a graph of its

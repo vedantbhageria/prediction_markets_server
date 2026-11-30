@@ -651,6 +651,7 @@ PM_CSS = """ .linkbox { line-height: 1.6; }
  .linkbox .btn { margin-right: 4px; }
  .lk { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--soft);
        color: var(--muted); margin-left: 4px; white-space: nowrap; }
+ .ph-play { background: var(--ok-soft); color: var(--ok); } .ph-over { background: var(--accent-soft); color: var(--accent); font-weight: 600; } .ph-paused { background: var(--warn-soft); color: var(--warn); }
  .lk-opp { background: var(--accent-soft); color: var(--accent); }
  .lk-warn { background: var(--warn-soft); color: var(--warn); }
  .lk-confirmed { background: var(--ok-soft); color: var(--ok); }
@@ -5076,7 +5077,8 @@ LIVE_PAGE = """
   or of the middle of its best bid and ask (<b>Midpoint</b>, known from when a market was first watched here); it stops where one of them
   was not followed for a minute or more, until that one is next heard of; click the sum, its line
   of figures or its graph, to enlarge it. The <b>tabs</b> keep each view you open, one market or several, in this browser; those not shown are
-  still followed (their prices read every 10 seconds), and a merged one shows its sum of midpoints, amber past the limit. Kalshi's trades are read from its trade
+  still followed (their prices read every 10 seconds), and a merged one shows its sum of midpoints, amber past the limit. A market is marked
+  <b>in play</b> once its game's listed start has passed, with its <b>result</b> when it is over, and <b>paused</b> while Kalshi holds trading. Kalshi's trades are read from its trade
   list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
   A market is followed while this page is open, in a hidden tab too (read every 10 seconds then), and for up to ten minutes after; its trades are kept for two hours and then
   dropped. Prices are the YES side (Polymarket: the market's first outcome). The <b>order book</b> on the right is
@@ -5113,7 +5115,7 @@ LIVE_PAGE = """
 <div class="work">
 {% if ms|length == 1 %}{% set m = ms[0] %}
 <div class="mhead"><span class="vb {{ 'p' if m.venue == 'poly' else 'k' }}" style="margin:0">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{{ m.title }}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}
-  <small>{{ m.id }}</small>
+  <span id="ph0"></span><small>{{ m.id }}</small>
   <a href="/table/{{ 'poly' if m.venue == 'poly' else 'kalshi' }}_candles?ticker={{ m.id|urlencode }}">market page</a></div>
 {% endif %}
 <div id="stats"></div>
@@ -5294,6 +5296,7 @@ LIVE_PAGE = """
         .then(function (r) { return r.json(); })
         .then(function (d) {
           m.down = 0; m.heard = Date.now() / 1000; m.gaps = d.stretches || []; m.ok = d.ok; m.msg = d.message || ''; m.error = d.error || ''; m.since = d.watching_since;
+          if (d.ok) m.phase = d.phase || null;
           if (d.ok) m.book = d.book || null;
           if (d.ok && d.quotes && d.quotes.length) {
             // In time order and once each, or the bid and ask lines run back on themselves.
@@ -5400,6 +5403,7 @@ LIVE_PAGE = """
     var on = MS.filter(function (m) { return m.insum; }), of = sumP.basis === 'mid' ? midsOf : closesOf;
     return on.length > 1 ? PM.sum.join(on.map(function (m) { return of(m, from); })) : [];
   }
+  function chip(m) { return m.phase ? '<span class="lk ph-' + m.phase[0] + '" style="margin:0 6px 0 0" title="' + esc(m.phase[2]) + '">' + esc(m.phase[1]) + '</span>' : ''; }
   function cell(id, html) { var e = document.getElementById(id); if (e && e._h !== html) { e._h = html; e.innerHTML = html; } }
   function table() {
     var box = document.getElementById('stats');
@@ -5408,7 +5412,7 @@ LIVE_PAGE = """
         '<th>spread</th><th title="trades in the last minute">trades/min</th><th title="contracts or shares in the last minute">size/min</th><th>last trade</th>' +
         '<th class="c" title="draw it as 1 minus its price">1 &minus; p</th><th class="c" title="count it in the sum">&Sigma;</th><th></th></tr></thead><tbody>' +
         MS.map(function (m, i) {
-          return '<tr id="r' + i + '"><td class="l" title="' + esc(m.title + (m.sub ? ' \u2014 ' + m.sub : '') + '  ' + m.id) + '"><span class="sw" style="background:var(' + COL[i] + ')"></span>' + PM.badge(m.venue) +
+          return '<tr id="r' + i + '"><td class="l" title="' + esc(m.title + (m.sub ? ' \u2014 ' + m.sub : '') + '  ' + m.id) + '"><span class="sw" style="background:var(' + COL[i] + ')"></span>' + PM.badge(m.venue) + '<span id="ph' + i + '"></span>' +
             '<a href="/table/' + (m.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(m.id) + '">' + esc(m.title) + (m.sub ? ' <i>' + esc(m.sub) + '</i>' : '') + '</a></td>' +
             '<td class="pof" title="p is the price of: ' + esc(m.p) + '">' + esc(m.p) + '</td>' +
             ['px', 'mv', 'bd', 'ak', 'sp', 'tm', 'vm', 'lt'].map(function (k) { return '<td class="' + k + '" id="' + k + i + '"></td>'; }).join('') +
@@ -5439,6 +5443,7 @@ LIVE_PAGE = """
     MS.forEach(function (m, i) {
       var minute = m.trades.filter(function (t) { return t.t > now - 60; }), lt = m.trades[m.trades.length - 1], q = quote(m);
       var vol = minute.reduce(function (a, t) { return a + t.s; }, 0), bad = !m.ok ? m.msg : m.error;
+      cell('ph' + i, chip(m));
       cell('px' + i, lt ? P(price(m, lt.p)) : '&ndash;');
       cell('mv' + i, moved(m, now, true) || '&ndash;');
       cell('bd' + i, '<span class="up">' + (q.b != null ? P(q.b) : '&ndash;') + '</span>');
@@ -5458,6 +5463,7 @@ LIVE_PAGE = """
   function stats() {
     tabprices();
     if (two) { table(); return; }
+    cell('ph0', chip(MS[0]));
     var now = Date.now() / 1000;
     document.getElementById('stats').innerHTML = MS.map(function (m, i) {
       var minute = m.trades.filter(function (t) { return t.t > now - 60; }), lt = m.trades[m.trades.length - 1];
@@ -5945,13 +5951,22 @@ def pairs_page():
         page = 0
     rows, total = linkview.pairs(status=statuses, method=[method] if method else None,
                                  settles=[settles] if settles else None, q=q or None, topics=True,
-                                 sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE, hour=hour, active=active)
+                                 sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE, hour=hour, active=active,
+                                 recent=status in ("open", "unreviewed", "confirmed"))
     counts = {}
     for r in linkview.counts():
         counts[r["method"]] = counts.get(r["method"], 0) + (r["n"] if r["status"] != "rejected" else 0)
     args = {"status": status, "method": method, "settles": settles, "sort": sort, "q": q, "active": "1" if active else ""}
     return render_template_string(PAIRS_PAGE_HTML, live=PAIRS_LIVE, rows=rows, total=total, counts=counts, args=args,
                                   page=page, per=PAIRS_PAGE, qs=lambda **kw: urlencode({**args, **kw}))
+
+
+def _phase(ident):
+    """In play, over or paused, as the catalogue has it (a minute or two old)."""
+    try:
+        return _cached(("phase", ident), 15, lambda: linkview.phases([ident]).get(ident), stale=True)
+    except Exception:
+        return None
 
 
 @app.route("/live/feed")
@@ -5974,7 +5989,7 @@ def live_feed():
         qsince = time.time() - 3600
     st = livetrades.status(venue, ident)
     trades, cursor, more = livetrades.trades_after(venue, ident, cursor)
-    return jsonify({"ok": True, "trades": trades, "cursor": cursor, "more": more,
+    return jsonify({"ok": True, "phase": _phase(ident), "trades": trades, "cursor": cursor, "more": more,
                     "book": livetrades.book(venue, ident),
                     "quotes": livetrades.quotes_since(venue, ident, qsince)[-5000:],
                     "stretches": livetrades.stretches(venue, ident),
@@ -6059,13 +6074,13 @@ PAIRS_PAGE_HTML = """<!doctype html>
   <th class="n" title="dollars traded in the last hour, Kalshi / Polymarket">1 h K / P</th><th class="n" title="dollars traded in the last day, Kalshi / Polymarket">24 h K / P</th><th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
 {% macro money(v) %}{% if v >= 999500 %}${{ '%.1f'|format(v / 1e6) }}M{% elif v >= 1000 %}${{ '%.0f'|format(v / 1e3) }}k{% else %}${{ '%.0f'|format(v) }}{% endif %}{% endmacro %}
 {% for l in rows %}
-<tr class="{{ l.status }}"{% if loop.index <= live %} data-live="{{ l.kalshi.ticker }}~{{ l.poly.condition_id }}~{{ l.poly.outcome_index }}"{% endif %}>
+<tr class="{{ l.status }}"{% if loop.index <= live and not (l.phase and l.phase[0] == 'over') %} data-live="{{ l.kalshi.ticker }}~{{ l.poly.condition_id }}~{{ l.poly.outcome_index }}"{% endif %}>
   <td class="side"><span class="venue v-k">K</span><a href="/table/kalshi_candles?ticker={{ l.kalshi.ticker|urlencode }}">{{ l.kalshi.title }}</a>
     {% if l.kalshi.yes and l.kalshi.yes|lower not in l.kalshi.title|lower %}<br><small>{{ l.kalshi.yes }}</small>{% endif %}</td>
   <td class="side"><span class="venue v-p">P</span><a href="/table/poly_candles?ticker={{ l.poly.condition_id|urlencode }}">{{ l.poly.title }}</a>
     <br><small>&rarr; {{ l.poly.outcome }}</small></td>
   <td>{% if l.relation == 'opposite' %}<span class="lk lk-opp">opposite side</span>{% endif %}<span class="lk">{{ l.method }}</span>
-    {% if l.in_play %}<span class="lk lk-confirmed" title="the game has begun, says Polymarket">in play</span>{% endif %}
+    {% if l.phase %}<span class="lk ph-{{ l.phase[0] }}" title="{{ l.phase[2] }}">{{ l.phase[1] }}</span>{% endif %}
     {% if l.settles == 'differs' %}<span class="lk lk-warn" title="{{ l.note or '' }}">settles differently</span>
     {% elif l.settles == 'unknown' %}<span class="lk" title="matched on wording: read both rules">check rules</span>{% endif %}
     {% if l.status != 'auto' %}<span class="lk lk-{{ l.status }}">{{ l.status }}</span>{% endif %}</td>

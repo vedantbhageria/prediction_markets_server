@@ -156,6 +156,35 @@ def pages():
     past, soon = (NOW - timedelta(hours=1)), (NOW + timedelta(hours=1))
     check("in play", linkview.in_play(past.strftime("%Y-%m-%d %H:%M:%S+00")) and linkview.in_play(past.strftime("%Y-%m-%dT%H:%M:%SZ"))
           and not linkview.in_play(soon.strftime("%Y-%m-%d %H:%M:%S.123+00")) and not linkview.in_play(None) and not linkview.in_play("x"))
+    K, P = linkview.kalshi_over, linkview.poly_over
+    check("over on Kalshi: who won, who did not, a part, and not a pause", (
+        K("finalized", "yes", "Khan")[0], K("determined", "no", "Khan")[0], K("finalized", "yes", "Yes")[0], K("finalized", "scalar", "Khan", "0.50")[0],
+        K("closed", "", "Khan")[0], K("active", "", "Khan"), K("inactive", "", "Khan"))
+        == ("result: Khan", "result: not Khan", "result: Yes", "result: pays 50%", "over", None, None))
+    two = ["Bogomolov", "Khan"]
+    check("over on Polymarket: settled, proposed, not clear, disputed", (
+        P(True, "resolved", two, ["0", "1"])[0], P(False, "proposed", two, ["0.0005", "0.9995"])[0], P(False, "proposed", two, ["0.5", "0.5"])[0],
+        P(False, "disputed", two, ["0", "1"])[0], P(False, None, two, ["0.0005", "0.9995"])) ==
+        ("result: Khan", "result: Khan (proposed)", "result proposed", "result disputed", None))
+    row = {"k_status": "active", "k_result": "", "k_sub": "Bogomolov", "k_value": None, "p_outcomes": json.dumps(two), "poly_index": 0, "p_closed": False,
+           "p_uma": None, "p_prices": json.dumps(["0.4", "0.6"]), "p_start": past.strftime("%Y-%m-%d %H:%M:%S+00")}
+    ph = lambda **k: (linkview.pair_phase({**row, **k}) or (None, None))[:2]
+    check("a pair: nothing before, in play, paused, then the result", (ph(p_start=soon.strftime("%Y-%m-%d %H:%M:%S+00")), ph(), ph(p_start="2026-01-01 00:00:00+00"),
+        ph(k_status="inactive"), ph(p_uma="proposed", p_prices='["0.0005", "0.9995"]')) ==
+        ((None, None), ("play", "in play"), (None, None), ("paused", "paused"), ("over", "result: Khan (proposed)")), [ph(), ph(k_status="inactive")])
+    check("...the winner named, and two results that differ said", (ph(k_status="finalized", k_result="no", p_closed=True, p_prices='["0", "1"]'),
+        ph(k_status="finalized", k_result="yes", p_closed=True, p_prices='["0", "1"]')) == (("over", "result: Khan"), ("over", "results differ")))
+    db.execute("UPDATE poly_markets SET raw = raw || %s WHERE condition_id = '0xt1'", (json.dumps({"gameStartTime": past.strftime("%Y-%m-%d %H:%M:%S+00")}),))
+    got = linkview.phases(["KXITF-1-OGE", "0xt1", "0xb1", "nope"])
+    check("phases of markets: the pair's game is the Kalshi market's too", {i: x[0] for i, x in got.items()} == {"KXITF-1-OGE": "play", "0xt1": "play"}, got)
+    db.execute("UPDATE kalshi_markets SET status = 'finalized', close_time = now() - interval '5 minutes', raw = raw || %s WHERE ticker = 'KXITF-1-OGE'", (json.dumps({"result": "yes"}),))
+    got = linkview.phases(["KXITF-1-OGE", "0xt1"])
+    check("...and its result the other's", got["KXITF-1-OGE"][:2] == ("over", "result: Yes") and got["0xt1"][:2] == ("over", "result: Sarah Iliev"), got)
+    hour = ({"KXBTC-1-B": 100.0, "KXITF-1-OGE": 500.0}, {"0xb1": 60.0, "0xt1": 900.0})
+    rows = linkview.pairs(sort="now", hour=hour, recent=True)[0]
+    check("a game just over is still listed, after those trading", [(r["kalshi"]["ticker"], r["phase"] and r["phase"][0]) for r in rows] == [("KXBTC-1-B", None), ("KXITF-1-OGE", "over")], rows)
+    check("...not elsewhere", [r["kalshi"]["ticker"] for r in linkview.pairs()[0]] == ["KXBTC-1-B"])
+    db.execute("UPDATE kalshi_markets SET status = 'active', close_time = now() + interval '1 day', raw = raw || %s WHERE ticker = 'KXITF-1-OGE'", (json.dumps({"result": ""}),))
     asked = []
     viewer.venues.kalshi_markets = lambda t, **k: asked.append(("k", tuple(t))) or [
         {"ticker": x, "yes_bid_dollars": "0.60", "yes_ask_dollars": "0.62"} for x in t]
