@@ -30,6 +30,7 @@
     var opts = look();
     opts.autoSize = true;
     opts.timeScale = {borderColor: C('--line'), timeVisible: true, secondsVisible: secs, rightOffset: 2,
+      shiftVisibleRangeOnNewBar: false,              // live() moves it on itself
       tickMarkFormatter: function (t, kind) {
         var d = new Date(t * 1000);
         return kind <= 2 ? date(t).slice(kind === 0 ? 0 : 5, kind === 0 ? 4 : 10) : local(t, secs && kind === 4); }};
@@ -216,30 +217,57 @@
         }
       }
       gaps = o.gaps(now);
-      var ss = series();
+      var ss = series(), was = last;
+      // Left to the library, it stops moving on for good once a line with no price yet
+      // comes first (its empty place makes the next line's value no new bar).
+      var keep = fresh ? null : view();
       if (fresh || end - from > 60) {
-        var keep = fresh ? null : chart.timeScale().getVisibleLogicalRange(), data = ss.map(function () { return []; });
+        var data = ss.map(function () { return []; });
         for (var p = 0; p <= end; p++) points(p).forEach(function (x, k) { data[k].push(x); });
         ss.forEach(function (s, k) { s.setData(data[k]); });
         if (!keep) show(st.win, end);
-        else {                                       // still following the newest: go on following
-          var go = keep.to >= last ? end - last : 0;
-          chart.timeScale().setVisibleLogicalRange({from: keep.from + go, to: keep.to + go});
-        }
       } else {
         for (var q = from; q <= end; q++) points(q).forEach(function (x, k) { ss[k].update(x, q < last); });
       }
+      var shown = any;                               // with nothing drawn there is no view to keep
+      any = rows.bars.some(function (x) { return Object.keys(x).length > 0; }) || rows.bid[end] != null || rows.ask[end] != null || any && !fresh;
+      if (keep && !shown) show(st.win, end);
+      else if (keep && (end > was || end - from > 60)) {  // still following the newest: go on following
+        var go = keep.to >= was ? end - was : 0;
+        look_at({from: keep.from + go, to: keep.to + go});
+      }
+      win = st.win;
       last = end;
+      behind();
       if (sum) {                                     // no label on the axis where there is no sum now
         var has = total(end) != null;
         if (sum.has !== has) { sum.has = has; sum.applyOptions({lastValueVisible: has}); }
       }
       if (!leg.over) label(null);
     }
-    function show(win, end) {
+    function show(w, end) {
       end = end == null ? last : end;
-      chart.timeScale().setVisibleLogicalRange({from: end - win / step, to: end + 2});
+      win = w;
+      look_at({from: end - w / step, to: end + 2});
     }
+    // What is in view. The library moves only when it next paints: until then, what it was told.
+    var told = null, before = null, any = false;
+    function view() {
+      var r = chart.timeScale().getVisibleLogicalRange();
+      return told && (!r || before && r.from === before.from && r.to === before.to) ? told : r;
+    }
+    function look_at(r) {
+      before = chart.timeScale().getVisibleLogicalRange();
+      told = r;
+      chart.timeScale().setVisibleLogicalRange(r);
+    }
+    // Moved back by hand: it stays there, with a way back to now.
+    var now = document.createElement('button'), win = 900;
+    now.type = 'button'; now.className = 'tv-now'; now.textContent = 'back to now'; now.style.display = 'none';
+    now.addEventListener('click', function () { show(win); behind(); });
+    el.appendChild(now);
+    function behind() { var r = view(); now.style.display = any && r && last >= 0 && r.to < last ? '' : 'none'; return now.style.display === ''; }
+    chart.timeScale().subscribeVisibleLogicalRangeChange(function () { behind(); });
     function label(i) {
       if (!rows) return;
       if (o.two) {
@@ -259,8 +287,8 @@
       leg.over = !!(p && p.point && p.time != null);
       label(leg.over ? idx(p.time) : null);
     });
-    return {draw: draw, show: show, setSum: setSum, theme: function () { chart.applyOptions(look()); if (vol) vol.applyOptions({color: C('--accent-line')}); },
-            destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
+    return {draw: draw, show: show, setSum: setSum, behind: behind, theme: function () { chart.applyOptions(look()); if (vol) vol.applyOptions({color: C('--accent-line')}); },
+            destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); if (now.parentNode) now.parentNode.removeChild(now); }};
   }
 
   // ---- Charts: indicators ---------------------------------------------------

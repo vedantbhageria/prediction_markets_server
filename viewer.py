@@ -948,6 +948,7 @@ def tv_loader():
  .tv { position: relative; height: var(--ch, 480px); }
  .tv-legend { position: absolute; left: 8px; top: 6px; z-index: 3; font-size: 12px; color: var(--muted); pointer-events: none;
               max-width: calc(100%% - 80px); font-variant-numeric: tabular-nums; }
+ .tv-now { position: absolute; right: 70px; bottom: 34px; z-index: 4; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--muted); font-size: 11px; padding: 2px 8px; cursor: pointer; } .tv-now:hover { color: var(--ink); }
  .tv-legend b { color: var(--ink); font-weight: 600; } .tv-legend span b { color: inherit; }
  @media (max-width: 900px) { .tv { height: 380px; } }
 </style>""" % (json.dumps(urls[0]), json.dumps(urls[1])))
