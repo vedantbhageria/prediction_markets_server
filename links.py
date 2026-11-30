@@ -17,7 +17,7 @@ Each link in market_links says
                            (crypto: CF Benchmarks' index against Binance's
                            candle) -- usually equal, not always; `note` says how
                   unknown  not checked (the general matcher)
-    method        sports | crypto | fed | general
+    method        sports | crypto | fed | events | general
     confidence    1.0 for a structured match, less for the general one
     status        auto | confirmed | rejected -- a person's review, which no
                   later pass changes
@@ -30,9 +30,12 @@ Matchers, strongest first:
            own codes; teams by code where the venues share them, else by
            name ("Wright St." / "Wright State Raiders"). Full-game winner
            (with the draw), spreads and totals, at the same line.
-  crypto   "above" strikes of BTC / ETH / SOL / XRP at the same moment and
-           the same level (Kalshi's 61,999.99 is "62,000 or above").
+  crypto   "above" strikes of one coin at the same moment and the same level
+           (Kalshi's 61,999.99 is "62,000 or above"). "Reach X by" markets
+           are never paired: see K_TOUCH.
   fed      a Fed decision at the same meeting by the same move.
+  events   people or parties both venues list under one question, for the
+           event pairs in EVENTS, whose rules were read by hand.
   general  everything else: nearest question wordings (embeddings), then
            relate.py's rules and a word-by-word check of what is asked
            (see scan.search_pairs) -- which is why it says "unknown" for
@@ -51,6 +54,7 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from psycopg2.extras import execute_values
@@ -345,12 +349,25 @@ def _game_links(kg, pkey, pg, idx):
 # Crypto: "above" strikes at one moment
 # ---------------------------------------------------------------------------
 
-ASSETS = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "XRP": "xrp"}
-K_RULE_TIME = re.compile(r"at (\d{1,2})(?::(\d{2}))? ?(AM|PM) E[DS]T on ([A-Z][a-z]{2}) (\d{1,2}), (\d{4})")
-P_CRYPTO = re.compile(r"^(?P<asset>Bitcoin|Ethereum|Solana|XRP) above \$?(?P<n>[\d,]+(?:\.\d+)?)"
-                      r" on (?P<mon>[A-Za-z]+) (?P<d>\d{1,2}),? (?P<h>\d{1,2})(?::(?P<mi>\d{2}))? ?(?P<ap>AM|PM) ET\??$", re.I)
+ASSETS = {"BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "XRP": "xrp", "DOGE": "dogecoin",
+          "BNB": "bnb", "HYPE": "hyperliquid"}
+K_MOMENT_SERIES = re.compile(r"^KX(?P<a>BTC|ETH|SOL|XRP|DOGE|BNB|HYPE)(?:D|EVENT)$")
+K_RULE_TIME = re.compile(r"(?:at|before) (\d{1,2})(?::(\d{2}))? ?(AM|PM) E[DS]T on"
+                         r" ([A-Z][a-z]{2})[a-z]* (\d{1,2}), (\d{4})", re.I)
+_P_ASSET = r"(?P<asset>Bitcoin|Ethereum|Solana|XRP|Dogecoin|BNB|Hyperliquid)"
+_P_LEVEL = r"\$?(?P<n>[\d,]+(?:\.\d+)?)"
+_P_DAY = r"(?P<mon>[A-Za-z]+) (?P<d>\d{1,2})"
+# "Bitcoin above 62,400 on November 30, 12AM ET?": the hour that ends then.
+P_HOURLY = re.compile(rf"^{_P_ASSET} above {_P_LEVEL} on {_P_DAY},?"
+                      r" (?P<h>\d{1,2})(?::(?P<mi>\d{2}))? ?(?P<ap>AM|PM) ET\??$", re.I)
+# "Will the price of Bitcoin be above $54,000 on November 30?": noon ET.
+P_DAILY = re.compile(rf"^Will the price of {_P_ASSET} be above {_P_LEVEL} on {_P_DAY}\??$", re.I)
 CRYPTO_NOTE = ("Kalshi settles on CF Benchmarks' real-time index (a 60-second average);"
-               " Polymarket on Binance's 1-hour USDT candle close. Usually equal, not always.")
+               " Polymarket on one Binance USDT candle's close. Usually equal, not always.")
+# Not the same market, however alike they read: Kalshi's "ever above / below"
+# markets settle on a trimmed mean since the market opened, Polymarket's
+# "reach" / "dip to" on any one-minute high or low.
+K_TOUCH = re.compile(r"^KX[A-Z]+(MAX|MIN)(MON|M|Y|\d+)?-")
 
 
 def _et(y, mon, d, h, mi, ap):
@@ -358,36 +375,62 @@ def _et(y, mon, d, h, mi, ap):
     return datetime(int(y), mon, int(d), h, int(mi or 0), tzinfo=ET)
 
 
+def strike_level(text):
+    """The level a "greater than" strike stands for: 61999.99 is "62,000 or
+    above" and 0.1599 "0.16 or above" -- one unit of its own last place up,
+    when it ends in 99 -- and any other strike is itself."""
+    s = str(text)
+    v = Decimal(s)
+    if re.search(r"\.\d*99$", s):
+        v += Decimal(1).scaleb(v.as_tuple().exponent)
+    return v.normalize()
+
+
+def poly_moment(question, end):
+    """(asset, level, the moment it is read) for a Polymarket "above" market,
+    or None. The question names no year: `end`, when the market ends, does."""
+    m = P_HOURLY.match(question or "") or P_DAILY.match(question or "")
+    if not m or end is None or m.group("mon")[:3].upper() not in MONTHS:
+        return None
+    g = m.groupdict()
+    try:
+        at = _et(end.astimezone(ET).year, MONTHS[g["mon"][:3].upper()], g["d"], g.get("h") or 12,
+                 g.get("mi"), g.get("ap") or "PM")
+    except ValueError:
+        return None
+    if abs((at - end).total_seconds()) > 3600:      # says one moment, ends at another
+        return None
+    return g["asset"].lower(), Decimal(g["n"].replace(",", "")).normalize(), at
+
+
+def kalshi_moment(series, strike, rules):
+    """The same for a Kalshi "greater than" market, or None."""
+    s, t = K_MOMENT_SERIES.match(series or ""), K_RULE_TIME.search(rules or "")
+    if not s or not t or strike is None:
+        return None
+    return (ASSETS[s.group("a")], strike_level(strike),
+            _et(t.group(6), MONTHS[t.group(4).upper()], t.group(5), t.group(1), t.group(2), t.group(3)))
+
+
 def match_crypto():
     kal = defaultdict(list)
     for r in db.query("""
-            SELECT m.ticker, m.title, m.raw->>'yes_sub_title' AS sub, (m.raw->>'floor_strike')::float AS strike,
-                   m.raw->>'strike_type' AS st, m.raw->>'rules_primary' AS rules, e.series_ticker
+            SELECT m.ticker, m.raw->>'floor_strike' AS strike, m.raw->>'rules_primary' AS rules, e.series_ticker
             FROM kalshi_markets m JOIN kalshi_events e USING (event_ticker)
-            WHERE m.close_time > now() AND e.series_ticker IN ('KXBTCD', 'KXETHD', 'KXSOLD', 'KXXRPD')
+            WHERE m.close_time > now() AND e.series_ticker ~ '^KX(BTC|ETH|SOL|XRP|DOGE|BNB|HYPE)(D|EVENT)$'
               AND m.raw->>'strike_type' = 'greater'"""):
-        t = K_RULE_TIME.search(r["rules"] or "")
-        if not t or r["strike"] is None:
-            continue
-        at = _et(t.group(6), MONTHS[t.group(4).upper()], t.group(5), t.group(1), t.group(2), t.group(3))
-        asset = ASSETS[r["series_ticker"][2:5]]
-        # 61,999.99 "or above" is 62,000 and up: the level a cent above.
-        kal[(asset, at, round(r["strike"] + 0.01, 2))].append(r)
+        key = kalshi_moment(r["series_ticker"], r["strike"], r["rules"])
+        if key:
+            kal[key].append(r)
     out = []
-    year = datetime.now(ET).year
-    for r in db.query("""SELECT condition_id, question, raw->>'outcomes' AS outcomes FROM poly_markets
-                         WHERE closed IS NOT TRUE AND question ~* '^(Bitcoin|Ethereum|Solana|XRP) above '"""):
-        m = P_CRYPTO.match(r["question"] or "")
-        if not m or m.group("mon")[:3].upper() not in MONTHS:
-            continue
-        mon = MONTHS[m.group("mon")[:3].upper()]
-        for y in (year, year + 1):
-            at = _et(y, mon, m.group("d"), m.group("h"), m.group("mi"), m.group("ap"))
-            key = (m.group("asset").lower(), at, round(float(m.group("n").replace(",", "")), 2))
+    for r in db.query("""SELECT condition_id, question, end_date, raw->>'outcomes' AS outcomes FROM poly_markets
+                         WHERE closed IS NOT TRUE AND end_date > now()
+                           AND question ~* '(bitcoin|ethereum|solana|xrp|dogecoin|bnb|hyperliquid)( be)? above '"""):
+        key = poly_moment(r["question"], r["end_date"])
+        if key and json.loads(r["outcomes"] or "[]") == ["Yes", "No"]:
             for k in kal.get(key, ()):
-                if json.loads(r["outcomes"] or "[]") == ["Yes", "No"]:
-                    out.append(_link(k, r, 0, "crypto", 1.0, "differs",
-                                     f"{key[0]} above {key[2]:,.0f} at {at:%b %d %H:%M} ET", CRYPTO_NOTE))
+                out.append(_link(k, r, 0, "crypto", 1.0, "differs",
+                                 f"{key[0]} above {key[1]:f} at {key[2]:%b %d %H:%M} ET", CRYPTO_NOTE))
     return out
 
 
@@ -428,6 +471,96 @@ def match_fed():
 
 
 # ---------------------------------------------------------------------------
+# Events listing the same people on both venues: elections and the like
+# ---------------------------------------------------------------------------
+
+# A hand-checked table, because names cannot tell a vice-presidential list from
+# a presidential one. Both venues' rules were read for each row (30 Nov 2026):
+# (Kalshi event, Polymarket event, how they settle, what differs). Rows drop
+# out by themselves when their events close. Read and left out:
+# KXTRUMPADMINLEAVE / "leave Trump Administration" (an actual departure from
+# one post, against an announcement of leaving).
+EVENTS = [
+    ("KXPRESNOMD-28", "30829", "same", None),
+    ("KXPRESNOMR-28", "31875", "same", None),
+    ("KXPRESPERSON-28", "31552", "differs",
+     "Kalshi: whoever is inaugurated; Polymarket: whoever AP, Fox and NBC call as the winner"),
+    ("KXPRESPARTY-2028", "33228", "differs",
+     "Kalshi: the party inaugurated; Polymarket: the party AP, Fox and NBC call as the winner"),
+    ("KXVPRESNOMD-28", "378769", "differs",
+     "Polymarket: the first nominee only; Kalshi does not say a replacement would not count"),
+    ("KXVPRESNOMR-28", "378881", "differs",
+     "Polymarket: the first nominee only; Kalshi does not say a replacement would not count"),
+    ("KXISRAELPM-26OCT27", "81557", "differs",
+     "no government: Kalshi waits until 27 Oct 2027, Polymarket until 31 Dec 2027"),
+    ("KXFRENCHPRES-27", "79987", "differs",
+     "Polymarket resolves to Other if the result is not known by 31 Dec 2027"),
+    ("KXSWEDENPM-26SEP13", "166435", "differs",
+     "no government: Kalshi waits until 1 Jan 2028, Polymarket until 30 Jun 2027"),
+    ("KXSPANISHPM-27AUG22", "637442", "differs",
+     "Kalshi: the government formed after the next election; Polymarket: the next person to take"
+     " office by 31 Mar 2028, election or not"),
+    ("KXVENEZUELALEADER-26DEC31", "143443", "differs",
+     "read at 10:00 ET on Kalshi and 12:00 ET on Polymarket; their fallbacks for an unclear office differ"),
+    ("KXSENMAJ-27", "289908", "differs",
+     "Polymarket: the first leader announced, Other if none by 30 Jun 2027"),
+    ("KXSPEAKER120-27", "354609", "same", None),
+    ("KXNEXTPRESSECPERM-29JAN20", "1200884", "differs",
+     "Kalshi: takes the post by 20 Jan 2029; Polymarket: is announced for it by 31 Dec 2027"),
+    ("KXARREST-27JAN", "431592", "differs",
+     "Kalshi counts only after the market opened; what counts as an arrest is worded differently"),
+    ("KXTRUMPPARDON-27JAN01", "83804", "differs",
+     "Kalshi counts only after the market opened, Polymarket from 17 Nov 2025"),
+    ("KXTRUMPMEETING-27JAN01", "73871", "differs",
+     "Kalshi counts only after the market opened, Polymarket from 1 Jan 2026"),
+]
+PLACEHOLDER = re.compile(r"^(other|another|none|no one|nobody|person|candidate|party|someone else|field"
+                         r"|any other)\b")
+
+
+def person_key(name):
+    """A name to compare exactly: accents and punctuation gone, leading
+    initials joined ("J.D." is "jd"), a middle initial dropped. Jr. stays:
+    Donald Trump Jr. is not Donald Trump."""
+    t = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().lower()
+    words = re.sub(r"[^a-z0-9 ]+", " ", t.replace("'", "")).split()
+    if len(words) > 1 and words[-1] == "party":     # "Democratic party"
+        words.pop()
+    lead = []
+    while words and len(words[0]) == 1:
+        lead.append(words.pop(0))
+    return " ".join((["".join(lead)] if lead else []) + words[:1] + [w for w in words[1:] if len(w) > 1])
+
+
+def _only(rows, name):
+    """{name key: row} for the names one row alone carries; placeholders out."""
+    seen = defaultdict(list)
+    for r in rows:
+        key = person_key(r[name])
+        if key and not PLACEHOLDER.match((r[name] or "").lower()):
+            seen[key].append(r)
+    return {k: v[0] for k, v in seen.items() if len(v) == 1}
+
+
+def match_events():
+    kal, pol = defaultdict(list), defaultdict(list)
+    for r in db.query("""SELECT event_ticker AS ev, ticker, raw->>'yes_sub_title' AS name FROM kalshi_markets
+                         WHERE event_ticker = ANY(%s) AND close_time > now()""", ([e[0] for e in EVENTS],)):
+        kal[r["ev"]].append(r)
+    for r in db.query("""SELECT event_id AS ev, condition_id, raw->>'groupItemTitle' AS name,
+                                raw->>'outcomes' AS outcomes FROM poly_markets
+                         WHERE event_id = ANY(%s) AND closed IS NOT TRUE""", ([e[1] for e in EVENTS],)):
+        if json.loads(r["outcomes"] or "[]") == ["Yes", "No"]:
+            pol[r["ev"]].append(r)
+    out = []
+    for kev, pev, settles, note in EVENTS:
+        ks, ps = _only(kal[kev], "name"), _only(pol[pev], "name")
+        for key in sorted(ks.keys() & ps.keys()):
+            out.append(_link(ks[key], ps[key], 0, "events", 1.0, settles, f"{kev}: {ks[key]['name']}", note))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Everything else
 # ---------------------------------------------------------------------------
 
@@ -454,6 +587,8 @@ def match_general(stop):
             text[(r["ticker"], r["condition_id"])] = (r["k"], r["p"])
     out = []
     for (kt, cid), (label, why, d) in pairs.items():
+        if K_TOUCH.match(kt):
+            continue
         settles, note = "unknown", None
         a, b = text.get((kt, cid), ("", ""))
         if bool(INCLUSIVE.search(a)) != bool(INCLUSIVE.search(b)) and (STRICT.search(a) or STRICT.search(b)):
@@ -475,7 +610,7 @@ def _link(k, p, poly_index, method, confidence, settles, why, note=None):
             "method": method, "confidence": confidence, "settles": settles, "why": why, "note": note}
 
 
-METHOD_RANK = {"sports": 0, "fed": 0, "crypto": 1, "general": 2}
+METHOD_RANK = {"sports": 0, "fed": 0, "events": 0, "crypto": 1, "general": 2}
 
 
 def save(links):
@@ -512,7 +647,8 @@ def run(stop=None):
     import threading
     stop = stop or threading.Event()
     started, links, counts = time.time(), [], {}
-    for name, fn in (("sports", match_sports), ("crypto", match_crypto), ("fed", match_fed)):
+    for name, fn in (("sports", match_sports), ("crypto", match_crypto), ("fed", match_fed),
+                     ("events", match_events)):
         try:
             got = fn()
         except Exception as exc:

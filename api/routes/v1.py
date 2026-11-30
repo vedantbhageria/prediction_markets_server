@@ -731,7 +731,7 @@ def _flat(l):
 @router.get("/links", tags=["links"], summary="The same market on both venues")
 def links_list(status: str | None = Query(None, description="auto, confirmed, rejected (comma-separated);"
                                                             " default: all but rejected"),
-               method: str | None = Query(None, description="sports, crypto, fed, general"),
+               method: str | None = Query(None, description="sports, crypto, fed, events, general"),
                settles: str | None = Query(None, description="same, differs, unknown"),
                q: str | None = Query(None, description="words in either title, or a Kalshi ticker"),
                category: str | None = None,

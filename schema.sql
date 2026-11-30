@@ -325,7 +325,7 @@ CREATE TABLE IF NOT EXISTS market_links (
     kalshi_ticker  TEXT NOT NULL,
     condition_id   TEXT NOT NULL,
     poly_index     SMALLINT NOT NULL,   -- 0: Polymarket's first outcome, 1: its second
-    method         TEXT NOT NULL,       -- sports, crypto, fed, general
+    method         TEXT NOT NULL,       -- sports, crypto, fed, events, general
     confidence     REAL NOT NULL,
     settles        TEXT NOT NULL,       -- same, differs, unknown
     why            TEXT,

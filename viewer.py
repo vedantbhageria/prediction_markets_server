@@ -5300,7 +5300,7 @@ PAIRS_PAGE_HTML = """<!doctype html>
   <input name="q" value="{{ args.q }}" placeholder="search either title or a ticker">
   <input type="hidden" name="status" value="{{ args.status }}"><input type="hidden" name="method" value="{{ args.method }}">
   <input type="hidden" name="settles" value="{{ args.settles }}"><input type="hidden" name="sort" value="{{ args.sort }}">
-  <span class="chips">{% for m, label in [('', 'all'), ('sports', 'sports'), ('crypto', 'crypto'), ('fed', 'fed'), ('general', 'general')] %}<a
+  <span class="chips">{% for m, label in [('', 'all'), ('sports', 'sports'), ('crypto', 'crypto'), ('fed', 'fed'), ('events', 'elections and people'), ('general', 'general')] %}<a
     class="{{ 'on' if args.method == m else '' }}" href="?{{ qs(method=m, page=0) }}">{{ label }}{% if m %} {{ '{:,}'.format(counts.get(m, 0)) }}{% endif %}</a>{% endfor %}</span>
   <span class="chips">{% for st in ['open', 'unreviewed', 'confirmed', 'rejected'] %}<a class="{{ 'on' if args.status == st else '' }}"
     href="?{{ qs(status=st, page=0) }}">{{ 'all' if st == 'open' else st }}</a>{% endfor %}</span>

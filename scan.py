@@ -742,27 +742,69 @@ def titles(findings, gaps):
     return out
 
 
+def choose(pairs, groups, ladders, rotate, cap=None, reserve=0.25):
+    """What to price this round: ({venue: ids}, {venue: how many wait}, where
+    each queue carries on next round).
+
+    Two queues share each venue's `cap`: the pairs (soonest to close first)
+    and the checks inside one venue (ladders and sets), which get at least
+    `reserve` of it, so that pairs never shut them out. A queue that does not
+    fit is taken in turn: the next round starts at the first one left out.
+    A check is priced whole or not at all -- half a set proves nothing -- and
+    one too big for the reserve only ever gets spare room: it must not hold
+    the front of the queue, which would stop it turning."""
+    cap = cap or MAX_LIVE
+    queues = {"pairs": [(f"{p['kalshi_ticker']}:{p['condition_id']}",
+                         {"kalshi": (p["kalshi_ticker"],), "poly": (p["condition_id"],)}) for p in pairs],
+              "checks": sorted([(f"ladder:{v}:{a}:{b}", {v: (a, b)}) for v, a, b in ladders]
+                               + [(f"set:{v}:{g}", {v: tuple(ids)}) for (v, g), ids in groups.items()],
+                               key=lambda c: c[0])}
+    want, everything, after = {"kalshi": set(), "poly": set()}, {"kalshi": set(), "poly": set()}, {}
+    for q in queues.values():
+        for _, need in q:
+            for v, ids in need.items():
+                everything[v].update(ids)
+
+    def take(name, limit):
+        q, left_out = queues[name], None
+        start = next((i for i, (k, _) in enumerate(q) if k == rotate.get(name)), 0)
+        for key, need in q[start:] + q[:start]:
+            if all(len(want[v]) + sum(1 for i in set(ids) if i not in want[v]) <= limit
+                   for v, ids in need.items()):
+                for v, ids in need.items():
+                    want[v].update(ids)
+            elif left_out is None and (name == "pairs" or all(len(set(ids)) <= int(cap * reserve)
+                                                            for ids in need.values())):
+                left_out = key
+        after.pop(name, None)
+        if left_out is not None:
+            after[name] = left_out
+
+    take("checks", int(cap * reserve))
+    take("pairs", cap)
+    take("checks", cap)                         # whatever room the pairs left
+    return want, {v: len(everything[v] - want[v]) for v in want}, after
+
+
 def run_round(stop):
     started = time.time()
     # Every link not rejected; a link whose YES is Polymarket's second
     # outcome is priced as the complement of its first.
-    pairs = db.query("""SELECT kalshi_ticker, condition_id, settles, status,
-                               CASE WHEN poly_index = 1 THEN 'complement' ELSE 'identical' END AS relation
-                        FROM market_links
-                        WHERE status = 'confirmed' OR (status = 'auto' AND confidence >= 0.5)""")
+    # Both sides still open: a link outlives its markets by up to a day, and
+    # those used to take most of the round. Soonest to close first.
+    pairs = db.query("""SELECT l.kalshi_ticker, l.condition_id, l.settles, l.status,
+                               CASE WHEN l.poly_index = 1 THEN 'complement' ELSE 'identical' END AS relation
+                        FROM market_links l
+                        JOIN kalshi_markets m ON m.ticker = l.kalshi_ticker
+                        JOIN poly_markets p ON p.condition_id = l.condition_id
+                        WHERE (l.status = 'confirmed' OR (l.status = 'auto' AND l.confidence >= 0.5))
+                          AND m.close_time > now() AND p.closed IS NOT TRUE
+                        ORDER BY m.close_time, l.kalshi_ticker, l.condition_id""")
     groups = set_groups()
     ladders = ladder_candidates()
     picked = time.time()
-    want = {"kalshi": {}, "poly": {}}           # ordered: pairs, then ladders, then sets
-    for p in pairs:
-        want["kalshi"][p["kalshi_ticker"]] = want["poly"][p["condition_id"]] = True
-    for venue, a, b in ladders:
-        want[venue][a] = want[venue][b] = True
-    for (venue, _), ids in groups.items():
-        want[venue].update(dict.fromkeys(ids, True))
-    skipped = {v: max(0, len(ids) - MAX_LIVE) for v, ids in want.items()}
-    for v in want:
-        want[v] = set(list(want[v])[:MAX_LIVE])
+    old = _load_state()
+    want, skipped, after = choose(pairs, groups, ladders, old.get("rotate") or {})
     if stop.is_set():
         return None
     quotes, problems = fresh(want["kalshi"], want["poly"], stop)
@@ -813,7 +855,11 @@ def run_round(stop):
     save(findings, possible, {i for _, i in quotes})
     state = {"round_at": now_utc().isoformat(), "round_seconds": round(time.time() - started),
              "problems": problems, "pairs": len(pairs), "sets_checked": len(groups),
-             "ladders_checked": len(ladders), "skipped": skipped,
+             "ladders_checked": len(ladders), "skipped": skipped, "rotate": after,
+             "pairs_priced": sum(1 for p in pairs if ("kalshi", p["kalshi_ticker"]) in quotes
+                                 and ("poly", p["condition_id"]) in quotes),
+             "sets_priced": sum(1 for (v, _), ids in groups.items() if all((v, i) in quotes for i in ids)),
+             "ladders_priced": sum(1 for v, a, b in ladders if (v, a) in quotes and (v, b) in quotes),
              "quotes": {v: sum(1 for k in quotes if k[0] == v) for v in ("kalshi", "poly")},
              "findings": {kind: sum(1 for f in findings if f["kind"] == kind)
                           for kind in ("cross", "set_sell", "set_buy", "ladder")},
@@ -821,12 +867,12 @@ def run_round(stop):
              "after_fees": sum(1 for f in findings if f["edge_net"] > 0 and f["kind"] != "set_buy"
                                and not f.get("note")),
              "gaps": gaps}
-    old = _load_state()
     state["pairs_at"] = old.get("pairs_at")
     _write_state(state)
-    log.info("round: %s pairs, %s sets, %s ladders checked; %s findings (%s after fees), %s gaps;"
+    log.info("round: priced %s of %s pairs, %s of %s sets, %s of %s ladders; %s findings (%s after fees), %s gaps;"
              " %.0fs (candidates %.0fs, prices of %s Kalshi + %s Polymarket markets %.0fs)%s",
-             f"{len(pairs):,}", f"{len(groups):,}", f"{len(ladders):,}", len(findings),
+             f"{state['pairs_priced']:,}", f"{len(pairs):,}", f"{state['sets_priced']:,}", f"{len(groups):,}",
+             f"{state['ladders_priced']:,}", f"{len(ladders):,}", len(findings),
              state["after_fees"], len(gaps), time.time() - started, picked - started,
              f"{len(want['kalshi']):,}", f"{len(want['poly']):,}", priced - picked,
              ("; " + "; ".join(problems)) if problems else "")
