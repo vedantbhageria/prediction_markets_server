@@ -354,7 +354,7 @@ KEEP_PAGES = (  # path or prefix ending in *, fresh, stale
     ("/table/kalshi_markets", 20, 280), ("/table/poly_markets", 20, 280),
     ("/table/kalshi_events", 20, 280), ("/table/poly_events", 20, 280), ("/table/kalshi_series", 60, 540))
 KEEP_MOST, KEEP_BYTES = 200, 40 * 1024 * 1024
-NEVER_TAG = {"/live/feed", "/pairs/prices"}
+NEVER_TAG = {"/live/feed", "/live/keep", "/pairs/prices"}
 WARM = ("/pairs?", "/scan?", "/table/kalshi_markets?dim=category", "/table/poly_markets?")
 WARM_EVERY, WARM_WHILE = 120, 1800      # seconds; while someone has looked at a page this recently
 _pages = OrderedDict()          # full path -> {"at", "body", "packed", "tag", "type"}
@@ -643,7 +643,10 @@ PM_CSS = """ .linkbox { line-height: 1.6; }
  /* The sum of several lines. */
  .sumbar { display: flex; flex-wrap: wrap; gap: 3px 18px; align-items: baseline; padding: 5px 10px; font-size: 12.5px; color: var(--muted); background: var(--soft2);
            border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; } .sumbar b { color: var(--ink); font-weight: 600; }
+ .sumon .sumbar { cursor: pointer; } .sumon .sumbar:hover { background: var(--soft); }
+ .sumon .sumbar::after { content: "enlarge"; margin-left: auto; font-size: 11px; color: var(--faint); } .sumbig .sumbar::after { content: "shrink"; }
  .sm-v { font-size: 16px; font-weight: 700; color: var(--ink); } .sm-d { font-weight: 600; } .sm-v.off, .sm-d.off { color: #d97706; } .sm-none { color: var(--faint); }
+ .sumbig .sumbar { padding: 9px 10px; font-size: 13.5px; } .sumbig .sm-v { font-size: 32px; line-height: 1; } .sumbig .sm-d { font-size: 17px; }
  @media (max-width: 640px) { table.gt td, table.gt th { padding-left: 5px; padding-right: 5px; } }
  .linkbox .btn { margin-right: 4px; }
  .lk { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--soft);
@@ -4849,7 +4852,7 @@ var BOOT = {{ boot|tojson }};
     function layout() {
       var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
       cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      SUMH = sumP.on ? Math.max(90, Math.round(h * 0.27)) : 0;
+      SUMH = PM.sum.height(sumP, h);
       geom = {w: w, h: h, top: 12, plotH: h - 12 - 30 - (SUMH ? SUMH + 16 : 0), left: 54, plotW: w - 54 - 14};
     }
     function X(ms) { return geom.left + (ms - view.a) / ((view.b - view.a) || 1) * geom.plotW; }
@@ -4907,6 +4910,7 @@ var BOOT = {{ boot|tojson }};
     });
     cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
     build(); layout();
+    PM.sum.clickable(cv, function (x, y) { return SUMH > 0 && y > geom.top + geom.plotH + 8 && y < geom.h - 24 && x > geom.left; });
     // At least a few bars' worth of time in view.
     var minSpan = Math.max(60e3, Math.min(x1 - x0, ((series[0][1] || series[0][0])[0] - series[0][0][0]) * 10 || 60e3));
     pz = panZoom(cv, view, x0, x1, minSpan, function () { return geom; },
@@ -4958,6 +4962,18 @@ LIVE_PAGE = """
  :root { --ln-a: var(--accent); --ln-b: #c4621a; --ln-c: #7c4dbd; --ln-d: #12877a; }
  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; } }
  :root[data-theme="dark"] { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; }
+ .lvt { display: flex; gap: 2px; align-items: center; overflow-x: auto; scrollbar-width: none; margin: -6px 0 10px; font-size: 12px; line-height: 1.3; }
+ .lvt:empty { display: none; } .lvt::-webkit-scrollbar { display: none; }
+ .lvt .t { display: inline-flex; align-items: center; gap: 2px; flex: none; border-radius: 5px; color: var(--faint); padding-right: 3px; }
+ .lvt a { color: inherit; text-decoration: none; padding: 3px 2px 3px 8px; white-space: nowrap; }
+ .lvt .t:hover { color: var(--muted); } .lvt .t.on { background: var(--soft); color: var(--ink); }
+ .lvt .d { display: inline-block; width: 5px; height: 5px; border-radius: 50%; margin-right: 4px; vertical-align: 1.5px; opacity: .7; }
+ .lvt .d.k { background: var(--accent); } .lvt .d.p { background: #99542a; }
+ .lvt .n { font-size: 10.5px; margin-left: 5px; color: var(--faint); font-variant-numeric: tabular-nums; } .lvt .n.off { color: #d97706; }
+ .lvt button { border: 0; background: none; color: inherit; font-size: 13px; line-height: 1; padding: 2px 4px; cursor: pointer; opacity: 0; }
+ .lvt .t:hover button, .lvt .t.on button, .lvt button:focus-visible { opacity: .55; } .lvt .t button:hover { opacity: 1; color: var(--bad); }
+ .lvt a.plus { color: var(--faint); padding: 3px 8px; font-size: 14px; line-height: 1; border-radius: 5px; } .lvt a.plus:hover { background: var(--soft); color: var(--ink); }
+ @media (hover: none) { .lvt button { opacity: .5; } }
  .lv-find { position: relative; display: inline-block; }
  .lv-find input { width: min(440px, 80vw); padding: 5px 8px; font-size: 13px; }
  .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
@@ -5052,11 +5068,15 @@ LIVE_PAGE = """
 {{ tv_loader() }}
 <main class="pm-main">
 <div class="pm-head"><h1>Live</h1><span class="sub">trades as they happen; kept two hours in memory, never stored</span></div>
+<nav class="lvt" id="lvt" aria-label="Open views"></nav>
 <p class="help">Pick a market: its trades stream in every 2 seconds, drawn as 1- or 5-second bars, with each trade
   on the right. <b>Add market</b> draws up to {{ most }} as lines on one time axis; tick <b>1 &minus; p</b> to
   turn a line round (a Polymarket match is often priced as the other player). <b>&Sigma; sum</b> adds the ticked lines up in a
   graph of its own, centred on 1, and marks where it is further from 1 than the limit: of each one's last trade (<b>LTP</b>),
-  or of the middle of its best bid and ask (<b>Midpoint</b>, known from when a market was first watched here). Kalshi's trades are read from its trade
+  or of the middle of its best bid and ask (<b>Midpoint</b>, known from when a market was first watched here); it stops where one of them
+  was not followed for a minute or more, until that one is next heard of; click the sum, its line
+  of figures or its graph, to enlarge it. The <b>tabs</b> keep each view you open, one market or several, in this browser; those not shown are
+  still followed (their prices read every 10 seconds), and a merged one shows its sum of midpoints, amber past the limit. Kalshi's trades are read from its trade
   list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
   A market is followed while this page is open, in a hidden tab too (read every 10 seconds then), and for up to ten minutes after; its trades are kept for two hours and then
   dropped. Prices are the YES side (Polymarket: the market's first outcome). The <b>order book</b> on the right is
@@ -5064,7 +5084,7 @@ LIVE_PAGE = """
   dashed lines are the best bid (green) and best ask (red) over time.</p>
 
 <div class="head-row">
-<button type="button" class="btn2" id="choose">{{ 'Choose another market' if ms else 'Choose a market' }}</button>
+<button type="button" class="btn2" id="choose">{{ 'Open another market' if ms else 'Choose a market' }}</button>
 <span class="lv-find">
   <input id="find" placeholder="tennis, Bitcoin, a player, a ticker&hellip;" autocomplete="off" aria-label="Find a market">
   <span class="sugg" id="sugg"></span>
@@ -5103,7 +5123,7 @@ LIVE_PAGE = """
   <span class="seg" id="kind" title="which chart"><button data-k="classic" class="on">Classic</button><button data-k="tv">TradingView</button></span>
   <span class="grow"></span>
   {% if ms|length > 1 %}<span id="sumctl" style="display:inline-flex;gap:10px;align-items:center;flex-wrap:wrap"></span>{% endif %}
-  {% for l in partner %}<a class="btn2" style="text-decoration:none" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
+  {% for l in partner %}<a class="btn2 edits" style="text-decoration:none" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
     title="{{ l.poly.title if ms[0].venue == 'kalshi' else l.kalshi.title }}">+ same market on {{ 'Polymarket' if ms[0].venue == 'kalshi' else 'Kalshi' }}</a>{% endfor %}
   <button type="button" class="btn2" id="add"{{ ' disabled title="no room for more"' if ms|length >= most else '' }}>+ Add market</button>
   <button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button>
@@ -5140,15 +5160,111 @@ LIVE_PAGE = """
   }
   function turned() { var l = []; (MS || []).forEach(function (m, i) { if (m.inv) l.push(i); }); return l; }
   function choose(q) {
-    PM.pick({title: MS ? 'Watch another market instead' : 'Choose a market to watch', q: q || '', single: true,
+    PM.pick({title: MS ? 'Open another market in a tab' : 'Choose a market to watch', q: q || '', single: true,
              done: function (l) { location.href = liveUrl([l[0].id]); }});
   }
   document.getElementById('choose').addEventListener('click', function () { choose(); });
   PM.box(document.getElementById('find'), document.getElementById('sugg'), {href: function (m) { return liveUrl([m.id]); }, all: choose});
-  if (!MS) return;
+
+  // ---- tabs: the views opened here, kept in this browser ----
+  var TABS = 'pm-live-tabs-v1', MOST_TABS = 20, mids = {}, notes = {}, active = null;
+  function stored() { try { var l = JSON.parse(localStorage.getItem(TABS) || '[]'); return Array.isArray(l) ? l.filter(function (t) { return t && t.id && t.m && t.m.length; }) : []; } catch (e) { return []; } }
+  function keepTabs(l) { try { localStorage.setItem(TABS, JSON.stringify(l)); } catch (e) {} }
+  function byTab(l, id) { for (var i = 0; i < l.length; i++) if (l[i].id === id) return i; return -1; }
+  function tabUrl(t) { var inv = []; t.m.forEach(function (m, i) { if ((t.inv || []).indexOf(m.id) >= 0) inv.push(i); }); return liveUrl(t.m.map(function (m) { return m.id; }), inv); }
+  function turnedIds() { return MS.filter(function (m) { return m.inv; }).map(function (m) { return m.id; }); }
+  // The stored list is read again before each change: another window may have changed it.
+  function retab(f) { var l = stored(), i = byTab(l, active); if (i < 0) return; f(l[i]); keepTabs(l); tabs(); }
+  // The next page is this tab with other markets, not a new one.
+  function editing() { try { if (active) sessionStorage.setItem('pm-live-edit', active); } catch (e) {} }
+  function opened() {
+    var l = stored(), ids = MS.map(function (m) { return m.id; }), key = ids.slice().sort().join(' '), edit = null;
+    try { edit = sessionStorage.getItem('pm-live-edit'); sessionStorage.removeItem('pm-live-edit'); } catch (e) {}
+    var now = {m: MS.map(function (m) { return {id: m.id, venue: m.venue, title: m.title, sub: m.sub}; }), inv: INV.map(function (i) { return MS[i].id; })};
+    var same = -1, at = edit ? byTab(l, edit) : -1;
+    l.forEach(function (t, i) { if (same < 0 && t.m.map(function (m) { return m.id; }).sort().join(' ') === key) same = i; });
+    if (same >= 0) { now.id = l[same].id; l[same] = now; if (at >= 0 && at !== same) l.splice(at, 1); }
+    else if (at >= 0) { now.id = l[at].id; l[at] = now; }
+    else { now.id = Date.now().toString(36) + Math.random().toString(36).slice(2, 5); l.push(now); if (l.length > MOST_TABS) l.shift(); }
+    active = now.id;
+    keepTabs(l);
+    try { localStorage.setItem('pm-live-last', active); } catch (e) {}
+  }
+  function label(t) {
+    var names = [];
+    t.m.forEach(function (m) {
+      var n = String(m.sub || m.title).trim(), w = t.m.length > 1 ? 16 : 28;
+      n = n.length > w ? esc(n.slice(0, w - 1).trim()) + '&hellip;' : esc(n);
+      if (names.indexOf(n) < 0) names.push(n); });
+    return names.slice(0, 2).join(' + ') + (names.length > 2 ? ' +' + (names.length - 2) : '');
+  }
+  function tabs() {
+    var l = stored(), nav = document.getElementById('lvt');
+    nav.innerHTML = !l.length ? '' : l.map(function (t) {
+      return '<span class="t' + (t.id === active ? ' on' : '') + '"><a href="' + esc(tabUrl(t)) + '"' + (t.id === active ? ' aria-current="page"' : '') + ' title="' +
+        esc(t.m.map(function (m) { return (m.venue === 'poly' ? 'Polymarket: ' : 'Kalshi: ') + m.title + (m.sub ? ', ' + m.sub : ''); }).join('  +  ')) + '">' +
+        t.m.map(function (m) { return '<i class="d ' + (m.venue === 'poly' ? 'p' : 'k') + '"></i>'; }).join('') + label(t) +
+        '<span class="n" data-n="' + t.id + '"></span></a><button type="button" data-x="' + t.id + '" aria-label="Close this tab" title="close">&times;</button></span>'; }).join('') +
+      '<a class="plus" href="/live?new=1" title="open another market" aria-label="Open another market">+</a>';
+    tabprices();
+  }
+  // One market: its middle. Several: their sum, amber when past the limit.
+  function tabprices() {
+    (MS || []).forEach(function (m) { var b = m.book; if (b) mids[m.id] = b.bid != null && b.ask != null ? (b.bid + b.ask) / 2 : null; });
+    var lim = PM.sum.pref().limit;
+    stored().forEach(function (t) {
+      var e = document.querySelector('[data-n="' + t.id + '"]'), s = 0, all = true, why = '';
+      if (!e) return;
+      t.m.forEach(function (m) {
+        var v = mids[m.id];
+        if (notes[m.id]) why = notes[m.id];
+        if (v == null) all = false; else s += (t.inv || []).indexOf(m.id) >= 0 ? 1 - v : v; });
+      e.innerHTML = all ? (t.m.length > 1 ? '&Sigma; ' + s.toFixed(3) : (s * 100).toFixed(1) + '%') : why ? 'not followed' : '';
+      e.classList.toggle('off', all && t.m.length > 1 && Math.abs(s - 1) > lim + 1e-9);
+      e.title = why;
+    });
+  }
+  // The other tabs' markets: followed on, and priced.
+  var keeping = false;
+  function keep() {
+    var have = (MS || []).map(function (m) { return m.id; }), ids = [];
+    stored().forEach(function (t) { t.m.forEach(function (m) { if (have.indexOf(m.id) < 0 && ids.indexOf(m.id) < 0) ids.push(m.id); }); });
+    have.forEach(function (id) { notes[id] = ''; });
+    ids = ids.slice(0, 40);
+    if (!ids.length || keeping) return;
+    keeping = true;
+    var ctl = new AbortController(), late = setTimeout(function () { ctl.abort(); }, 15000);
+    fetch('/live/keep?ids=' + ids.map(encodeURIComponent).join(','), {signal: ctl.signal})
+      .then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+      .then(function (d) { ids.forEach(function (id) { var x = d.markets[id]; mids[id] = x && x.ok ? x.mid : null; notes[id] = x && !x.ok ? x.message : ''; }); })
+      .catch(function () { ids.forEach(function (id) { mids[id] = null; }); })
+      .then(function () { clearTimeout(late); keeping = false; tabprices(); });
+  }
+  document.getElementById('lvt').addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-x]'); if (!b) return;
+    var l = stored(), id = b.getAttribute('data-x'), i = byTab(l, id);
+    if (i < 0) return;
+    l.splice(i, 1); keepTabs(l);
+    if (id === active) location.href = l.length ? tabUrl(l[Math.min(i, l.length - 1)]) : '/live?new=1';
+    else tabs();
+  });
+  window.addEventListener('storage', function (e) { if (e.key === TABS) tabs(); });
+  if (MS) {
+    opened();
+    document.querySelectorAll('a.edits').forEach(function (a) { a.addEventListener('click', function (e) { if (!e.ctrlKey && !e.metaKey && !e.shiftKey) editing(); }); });
+  } else if (!/[?&](ticker|new)=/.test(location.search)) {
+    // Plain /live: back to the view last looked at.
+    var kept = stored(), was = -1;
+    try { was = byTab(kept, localStorage.getItem('pm-live-last')); } catch (e) {}
+    if (kept.length) { location.replace(tabUrl(kept[was >= 0 ? was : kept.length - 1])); return; }
+  }
+  tabs();
+  var onTab = document.querySelector('.lvt .t.on'), strip = document.getElementById('lvt');
+  if (onTab) strip.scrollLeft = onTab.offsetLeft - strip.offsetLeft - (strip.clientWidth - onTab.offsetWidth) / 2;
+  if (!MS) { keep(); setInterval(keep, 10000); return; }
   document.getElementById('add').addEventListener('click', function () {
     PM.pick({title: 'Add markets to this view', button: 'Add to Live', max: MOST - MS.length, have: MS.map(function (m) { return m.id; }),
-             done: function (l) { location.href = liveUrl(MS.map(function (m) { return m.id; }).concat(l.map(function (m) { return m.id; })), turned()); }});
+             done: function (l) { editing(); location.href = liveUrl(MS.map(function (m) { return m.id; }).concat(l.map(function (m) { return m.id; })), turned()); }});
   });
 
   // ---- the feeds: one per market ----
@@ -5250,15 +5366,35 @@ LIVE_PAGE = """
     return '<span class="chg ' + (d > 0 ? 'up' : 'dn') + '">' + (d > 0 ? '&#9650; +' : '&#9660; ') + d.toFixed(1) + '<small style="font-weight:normal;color:var(--faint)"> in ' + mins + ' min</small></span>';
   }
   function kv(k, v) { return '<span class="kv"><small>' + k + '</small><b>' + v + '</b></span>'; }
+  // Where a price is not to be held on for the sum: a minute or more not followed.
+  // From there the market has no value until it is next heard of.
+  function breaks(m) {
+    return m.gaps.filter(function (g) { return g[1] - g[0] >= 60; });
+  }
+  function broken(m, pts, lead, from) {             // lead: when the first point was really heard
+    var at = [];
+    breaks(m).forEach(function (g) {                // (a bar's own time may be up to 5 s before its trade)
+      if (lead == null || lead >= g[1] - 6) return;
+      var t = Math.max(g[0], from);
+      pts.forEach(function (p) { if (p[0] < g[1] - 6) t = Math.max(t, p[0]); });
+      at.push([t, null]);
+    });
+    if (!at.length) return pts;
+    return pts.map(function (p, i) { return [p, 0, i]; }).concat(at.map(function (p, i) { return [p, 1, i]; }))
+      .sort(function (x, y) { return x[0][0] - y[0][0] || x[1] - y[1] || x[2] - y[2]; }).map(function (x) { return x[0]; });
+  }
   // Each line's closes in the window, led by the price in force at its start.
   function closesOf(m, from) {
     var before = null;
     for (var i = 0; i < m.trades.length && m.trades[i].t < from; i++) before = m.trades[i];
-    return (before ? [[from, price(m, before.p)]] : []).concat(barsOf(m, from).map(function (b) { return [b[0], b[4]]; }));
+    var bars = barsOf(m, from);
+    return broken(m, (before ? [[from, price(m, before.p)]] : []).concat(bars.map(function (b) { return [b[0], b[4]]; })),
+                  before ? before.t : bars.length ? bars[0][0] : null, from);
   }
   // The middle of its best bid and ask as they changed; none while a side is empty.
   function midsOf(m, from) {
-    return quoteSteps(m, from).map(function (q) { return [Math.max(q.t, from), q.b != null && q.a != null ? (q.b + q.a) / 2 : null]; });
+    var qs = quoteSteps(m, from);
+    return broken(m, qs.map(function (q) { return [Math.max(q.t, from), q.b != null && q.a != null ? (q.b + q.a) / 2 : null]; }), qs.length ? qs[0].t : null, from);
   }
   function sumOf(from) {
     var on = MS.filter(function (m) { return m.insum; }), of = sumP.basis === 'mid' ? midsOf : closesOf;
@@ -5280,11 +5416,13 @@ LIVE_PAGE = """
             '<td class="c"><input type="checkbox" class="ins" data-i="' + i + '" checked aria-label="Count ' + esc(m.title) + ' in the sum"></td>' +
             '<td class="c"><button type="button" class="rm" data-i="' + i + '" title="take it off" aria-label="Take ' + esc(m.title) + ' off">&times;</button></td></tr>'; }).join('') +
         '</tbody></table></div><div class="sumbar" id="sumbar"></div></div>';
+      PM.sum.shown(sumP);
       box.addEventListener('change', function (e) {
         var i = +e.target.getAttribute('data-i');
         if (e.target.classList.contains('inv')) {
           MS[i].inv = e.target.checked;
           history.replaceState(null, '', liveUrl(MS.map(function (m) { return m.id; }), turned()));
+          retab(function (t) { t.inv = turnedIds(); });
         } else if (e.target.classList.contains('ins')) MS[i].insum = e.target.checked;
         else return;
         want.reset = true; books(); stats(); draw();
@@ -5293,7 +5431,7 @@ LIVE_PAGE = """
         var b = e.target.closest('.rm'); if (!b) return;
         var out = +b.getAttribute('data-i'), ids = [], inv = [];
         MS.forEach(function (m, k) { if (k !== out) { if (m.inv) inv.push(ids.length); ids.push(m.id); } });
-        location.href = liveUrl(ids, ids.length > 1 ? inv : []);
+        editing(); location.href = liveUrl(ids, ids.length > 1 ? inv : []);
       });
     }
     var now = Date.now() / 1000;
@@ -5317,6 +5455,7 @@ LIVE_PAGE = """
       PM.sum.line(PM.sum.numbers(sumOf(now - win), now, sumP.limit), sumP.limit, MS.filter(function (m) { return m.insum; }).length, sumP.basis === 'mid') : '') + (trouble ? '<span class="err">' + esc(trouble) + '</span>' : ''));
   }
   function stats() {
+    tabprices();
     if (two) { table(); return; }
     var now = Date.now() / 1000;
     document.getElementById('stats').innerHTML = MS.map(function (m, i) {
@@ -5424,7 +5563,7 @@ LIVE_PAGE = """
       if (kind !== 'tv' || tv) return;
       tip.style.display = 'none'; cv.style.display = 'none'; box.style.display = 'block';
       tv = T.live(box, {ms: MS, two: two, colors: COL, sum: sumP, bars: function (m, from) { return barsOf(m, from); },
-                        quotes: quoteSteps, gaps: gapsNow});
+                        quotes: quoteSteps, gaps: gapsNow, breaks: breaks});
       want.reset = true; draw();
     }).catch(function (e) { pick('classic', true); document.getElementById('note').textContent = e.message + '; the classic chart is shown.'; });
   }
@@ -5439,9 +5578,9 @@ LIVE_PAGE = """
     var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
     cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var volH = two ? 0 : 50;
-    var SUMH = two && sumP.on ? Math.max(90, Math.round(h * 0.27)) : 0;      // the sum's own graph, under the lines
+    var SUMH = two ? PM.sum.height(sumP, h) : 0;      // the sum's own graph, under the lines
     geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? (SUMH ? SUMH + 16 : 0) : 60), volTop: h - 26 - 54, from: from, to: to};
-    cur = {sets: sets};
+    cur = {sets: sets, sumTop: SUMH ? geom.top + geom.priceH + 8 : Infinity};
     ctx.clearRect(0, 0, w, h);
     ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
     bands(from, to, now);
@@ -5560,6 +5699,7 @@ LIVE_PAGE = """
     tip.style.left = tx + 'px'; tip.style.top = Math.max(0, e.clientY - r.top - 10) + 'px';
   });
   cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
+  PM.sum.clickable(cv, function (x, y) { return !!cur && y > cur.sumTop && y < geom.h - 24 && x > geom.left; });
   function seg(id, set) {
     document.getElementById(id).addEventListener('click', function (e) {
       var b = e.target.closest('button'); if (!b) return;
@@ -5576,11 +5716,11 @@ LIVE_PAGE = """
   window.addEventListener('resize', function () { draw(); });
   window.addEventListener('themechange', function () { if (tv) { tv.theme(); want.reset = true; } draw(); });
   try { if (localStorage.getItem('pm-live-chart') === 'tv') pick('tv', true); } catch (e) {}
-  poll();
+  poll(); keep();
   // Hidden tabs' timers are slowed to one a minute by browsers; a worker's are
   // not, so it keeps the time and trades go on filling in behind other tabs.
   var beat = 0;
-  function tick() { beat += 1; if (!document.hidden || beat % 5 === 0) poll(); }
+  function tick() { beat += 1; if (!document.hidden || beat % 5 === 0) poll(); if (beat % 5 === 0) keep(); }
   try {
     var worker = new Worker(URL.createObjectURL(new Blob(['setInterval(function () { postMessage(0); }, 2000);'])));
     worker.onmessage = tick;
@@ -5836,6 +5976,23 @@ def live_feed():
                     "quotes": livetrades.quotes_since(venue, ident, qsince)[-5000:],
                     "stretches": livetrades.stretches(venue, ident),
                     "watching_since": st["watching_since"], "error": st["error"]})
+
+
+@app.route("/live/keep")
+def live_keep():
+    """The markets of a Live page's other tabs (?ids=, commas): followed on as a
+    hidden tab's are, with the middle of each one's best bid and ask."""
+    import livetrades
+    out = {}
+    for ident in dict.fromkeys(i.strip() for i in (request.args.get("ids") or "").split(",")):
+        if not ident or len(out) >= 40:
+            continue
+        venue = "poly" if ident.startswith("0x") else "kalshi"
+        ok, message = livetrades.watch(venue, ident, background=True)
+        b = (livetrades.book(venue, ident) if ok else None) or {}
+        mid = (b["bid"] + b["ask"]) / 2 if b.get("bid") is not None and b.get("ask") is not None else None
+        out[ident] = {"ok": ok, "mid": mid, "message": message}
+    return jsonify({"markets": out})
 
 
 PAIRS_PAGE = 200

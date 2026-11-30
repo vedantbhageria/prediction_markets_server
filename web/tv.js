@@ -76,6 +76,16 @@
     s.setLimit = function (v) { lim.v = v; mark(); s.applyOptions({}); };
     return s;
   }
+  // The sum's pane as tall as asked; a click in it asks for the other size.
+  function sized(chart, el, sum, p) {
+    var pane = chart.panes()[1];
+    if (!pane) return;
+    pane.setHeight(window.PM.sum.height(p, el.clientHeight));
+    sum.applyOptions({lineWidth: p.big ? 3 : 2});
+  }
+  function clicks(chart, has) {
+    chart.subscribeClick(function (p) { if (has() && p && p.point && p.paneIndex === 1) window.PM.sum.flip(); });
+  }
   function legend(el) {
     var d = document.createElement('div');
     d.className = 'tv-legend';
@@ -100,6 +110,7 @@
       bid = line(chart, UP, {lineStyle: 2, lineType: 1, lastValueVisible: false});
       ask = line(chart, DOWN, {lineStyle: 2, lineType: 1, lastValueVisible: false});
     }
+    clicks(chart, function () { return !!sum; });
     // The red and amber stretches, behind everything.
     main[0].attachPrimitive({
       attached: function () {}, detached: function () {}, updateAllViews: function () {},
@@ -126,12 +137,15 @@
     function idx(t) { return Math.floor((t - t0) / step); }
     function at(i) { return t0 + i * step; }
     function dot(t, v) { return v == null ? {time: t} : {time: t, value: v}; }
+    // No sum then: a place with nothing to see, as the library draws straight on over an empty one.
+    var NONE = 'rgba(0,0,0,0)';
+    function gone(t) { return {time: t, value: 1, topLineColor: NONE, topFillColor1: NONE, topFillColor2: NONE, bottomLineColor: NONE, bottomFillColor1: NONE, bottomFillColor2: NONE}; }
     // What each series shows at place i.
     function points(i) {
       var t = at(i), out = [];
       if (o.two) {
         rows.held.forEach(function (h) { out.push(dot(t, h[i])); });
-        if (sum) out.push(dot(t, total(i)));
+        if (sum) { var tt = total(i); out.push(tt == null ? gone(t) : dot(t, tt)); }
       } else {
         var b = rows.bars[0][i];
         out.push(b ? {time: t, open: b[1], high: b[2], low: b[3], close: b[4],
@@ -144,11 +158,13 @@
     function series() { return o.two ? (sum ? main.concat([sum]) : main) : [main[0], vol, bid, ask]; }
     // The ticked lines added up, where every one has a price.
     function total(i) {
-      var s = 0, n = 0;
+      var s = 0, n = 0, end = at(i + 1);
       for (var k = 0; k < o.ms.length; k++) {
         if (o.ms[k].insum === false) continue;
         var v = (basis === 'mid' ? rows.mid : rows.held)[k][i];
         if (v == null) return null;
+        var heard = (basis === 'mid' ? rows.quoted : rows.traded)[k][i];      // not held on over a stretch not followed
+        if (o.breaks(o.ms[k]).some(function (g) { return g[0] < end && heard < g[1] - 6; })) return null;
         s += v; n++;
       }
       return n > 1 ? s : null;
@@ -159,9 +175,9 @@
       basis = p.basis || 'ltp';
       if (p.on && !sum) {
         sum = sumSeries(chart, p.limit, 1);
-        if (chart.panes()[1]) chart.panes()[1].setHeight(Math.max(90, Math.round(el.clientHeight * 0.27)));
+        sized(chart, el, sum, p);
       } else if (!p.on && sum) { chart.removeSeries(sum); sum = null; }
-      else if (sum) sum.setLimit(p.limit);
+      else if (sum) { sum.setLimit(p.limit); sized(chart, el, sum, p); }
       last = -1;
     }
 
@@ -169,7 +185,8 @@
       var now = Date.now() / 1000, fresh = st.reset || st.step !== step || last < 0 || now - t0 > 5 * 3600;
       if (fresh) {
         step = st.step; t0 = Math.floor((now - 3600) / step) * step; last = -1;
-        rows = {bars: o.ms.map(function () { return {}; }), held: o.ms.map(function () { return []; }), mid: o.ms.map(function () { return []; }), bid: [], ask: []};
+        rows = {bars: o.ms.map(function () { return {}; }), held: o.ms.map(function () { return []; }), mid: o.ms.map(function () { return []; }),
+                traded: o.ms.map(function () { return []; }), quoted: o.ms.map(function () { return []; }), bid: [], ask: []};
       }
       var end = idx(now), from = fresh ? 0 : Math.max(0, Math.min(last, end));
       // Trades and quotes that came since: back to the oldest place they touch.
@@ -181,12 +198,13 @@
         o.bars(m, at(from), step).forEach(function (b) { var i = idx(b[0]); if (i >= 0) rows.bars[k][i] = b; });
         if (!o.two) return;
         var v = from > 0 ? rows.held[k][from - 1] : null;
-        for (var i = from; i <= end; i++) { var b = rows.bars[k][i]; if (b) v = b[4]; rows.held[k][i] = v; }
+        var when = from > 0 ? rows.traded[k][from - 1] : null;
+        for (var i = from; i <= end; i++) { var b = rows.bars[k][i]; if (b) { v = b[4]; when = b[0]; } rows.held[k][i] = v; rows.traded[k][i] = when; }
         // The middle of the best bid and ask as they stood at the end of each place.
-        var qs = o.quotes(m, at(from)), j = 0, mid = from > 0 ? rows.mid[k][from - 1] : null;
+        var qs = o.quotes(m, at(from)), j = 0, mid = from > 0 ? rows.mid[k][from - 1] : null, said = from > 0 ? rows.quoted[k][from - 1] : null;
         for (i = from; i <= end; i++) {
-          while (j < qs.length && qs[j].t < at(i + 1)) { mid = qs[j].b != null && qs[j].a != null ? (qs[j].b + qs[j].a) / 2 : null; j++; }
-          rows.mid[k][i] = mid;
+          while (j < qs.length && qs[j].t < at(i + 1)) { mid = qs[j].b != null && qs[j].a != null ? (qs[j].b + qs[j].a) / 2 : null; if (said == null || qs[j].t > said) said = qs[j].t; j++; }
+          rows.mid[k][i] = mid; rows.quoted[k][i] = said;
         }
       });
       if (!o.two) {
@@ -342,10 +360,10 @@
     function setSum(p) {
       if (p.on && !sum) {
         sum = sumSeries(chart, p.limit, 1);
-        if (chart.panes()[1]) chart.panes()[1].setHeight(Math.max(90, Math.round(el.clientHeight * 0.27)));
+        sized(chart, el, sum, p);
         fill();
       } else if (!p.on && sum) { chart.removeSeries(sum); sum = null; }
-      else if (sum) sum.setLimit(p.limit);
+      else if (sum) { sum.setLimit(p.limit); sized(chart, el, sum, p); }
     }
     function held(list, ms) {                        // the last value at or before
       var a = 0, b = list.length - 1;
@@ -361,6 +379,7 @@
           (v == null ? '&ndash;' : P(val(i, v))) + '</b></span>'; }).join(' &middot; ') + (t == null || !sum ? '' : ' &middot; sum <b>' + t.toFixed(3) + '</b>');
     }
     chart.subscribeCrosshairMove(function (p) { label(p && p.point && p.time != null ? p.time : null); });
+    clicks(chart, function () { return !!sum; });
     fill();
     setSum(o.sum);
     chart.timeScale().fitContent();

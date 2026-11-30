@@ -220,7 +220,7 @@
   function signed(d) { var x = (d * 100).toFixed(1); return (d >= 0.0005 ? '+' : '') + (x === '-0.0' ? '0.0' : x); }
   function line(n, limit, ticked, mid) {
     if (ticked < 2) return '<span class="sm-none">tick &Sigma; on two markets or more</span>';
-    if (!n) return '<span class="sm-none">no sum now: ' + (mid ? 'a ticked market has no bid or no ask' : 'a ticked market has not traded yet') + '</span>';
+    if (!n) return '<span class="sm-none">no sum now: ' + (mid ? 'a ticked market has no bid or no ask' : 'a ticked market has not traded since it was followed') + '</span>';
     return '<span class="sm-v' + (n.now ? ' off' : '') + '">' + n.v.toFixed(3) + '</span><span class="sm-d ' + (n.now ? 'off' : '') + '">' + signed(n.dev) + ' from 1</span>' +
       '<span>low <b>' + n.lo.toFixed(3) + '</b></span><span>high <b>' + n.hi.toFixed(3) + '</b></span>' +
       '<span>outside &plusmn;' + (limit * 100).toFixed(1) + ' <b>' + Math.round(n.off * 100) + '%</b> of the time</span>';
@@ -252,7 +252,7 @@
         ctx.globalAlpha = Math.abs(p[1] - 1) > limit + 1e-9 ? 0.42 : 0.16; ctx.fillStyle = p[1] >= 1 ? OVER : UNDER;
         ctx.fillRect(x0, Math.min(y, y1), Math.max(0.5, x1 - x0), Math.abs(y - y1));
       });
-      ctx.globalAlpha = 1; ctx.strokeStyle = css('--ink'); ctx.lineWidth = 1.2; ctx.beginPath();
+      ctx.globalAlpha = 1; ctx.strokeStyle = css('--ink'); ctx.lineWidth = g.h > 200 ? 2 : 1.2; ctx.beginPath();
       pts.forEach(function (p, i) {
         var x = X(p[0]), was = i ? pts[i - 1][1] : null;
         if (was != null) ctx.lineTo(x, Y(was));
@@ -267,11 +267,11 @@
   }
   // Whether the sum is shown, and its limit in points: the same on Live and Charts, kept in the browser.
   function pref() {
-    var on = true, limit = 2, basis = 'ltp';
-    try { basis = localStorage.getItem('pm-sum-basis') === 'mid' ? 'mid' : 'ltp'; on = localStorage.getItem('pm-sum') !== 'off'; limit = parseFloat(localStorage.getItem('pm-sum-limit')); } catch (e) {}
-    return {on: on, basis: basis, limit: (limit > 0 && limit <= 50 ? limit : 2) / 100};
+    var on = true, limit = 2, basis = 'ltp', big = false;
+    try { big = localStorage.getItem('pm-sum-big') === 'on'; basis = localStorage.getItem('pm-sum-basis') === 'mid' ? 'mid' : 'ltp'; on = localStorage.getItem('pm-sum') !== 'off'; limit = parseFloat(localStorage.getItem('pm-sum-limit')); } catch (e) {}
+    return {on: on, big: big, basis: basis, limit: (limit > 0 && limit <= 50 ? limit : 2) / 100};
   }
-  function save(p) { try { localStorage.setItem('pm-sum', p.on ? 'on' : 'off'); localStorage.setItem('pm-sum-basis', p.basis); localStorage.setItem('pm-sum-limit', String(+(p.limit * 100).toFixed(2))); } catch (e) {} }
+  function save(p) { try { localStorage.setItem('pm-sum-big', p.big ? 'on' : 'off'); localStorage.setItem('pm-sum', p.on ? 'on' : 'off'); localStorage.setItem('pm-sum-basis', p.basis); localStorage.setItem('pm-sum-limit', String(+(p.limit * 100).toFixed(2))); } catch (e) {} }
   // live: the middles can be had (bids and asks are known only while a market is watched).
   function controls(live) {
     var p = pref(), basis = live ? p.basis : 'ltp';
@@ -281,7 +281,36 @@
         ' disabled title="only on Live: past bids and asks are not kept, so history has trade prices only"') + '>Midpoint</button></span>' +
       '<label title="marked when the sum is further than this from 1">limit &plusmn;<input id="sumlim" type="number" min="0.1" max="50" step="0.1" value="' + +(p.limit * 100).toFixed(2) + '" style="width:58px">pts</label>';
   }
-  function wire(change) {
+  // Its share of the chart: a strip under the prices, or most of it once clicked.
+  function height(p, h) { return !p.on ? 0 : p.big ? Math.round(h * 0.66) : Math.max(90, Math.round(h * 0.27)); }
+  var changed = null;
+  function shown(p) {
+    var d = document.documentElement.classList, b = document.getElementById('sumbar');
+    d.toggle('sumon', p.on); d.toggle('sumbig', p.on && p.big);
+    if (!b) return;
+    if (!p.on) { b.removeAttribute('role'); b.removeAttribute('tabindex'); b.removeAttribute('aria-pressed'); b.title = ''; return; }
+    b.setAttribute('role', 'button'); b.tabIndex = 0; b.setAttribute('aria-pressed', String(p.big));
+    b.title = p.big ? 'click to shrink the sum again' : 'click to enlarge the sum';
+  }
+  function flip() { var p = pref(); if (!p.on || !changed) return; p.big = !p.big; save(p); changed(p); }
+  document.addEventListener('click', function (e) { if (e.target.closest && e.target.closest('#sumbar') && !String(window.getSelection())) flip(); });
+  document.addEventListener('keydown', function (e) {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.id === 'sumbar') { e.preventDefault(); flip(); } });
+  // A click (not a drag) on a canvas where inside(x, y) says the sum is drawn.
+  function clickable(cv, inside) {
+    var at = null;
+    function hit(e) { var r = cv.getBoundingClientRect(); return inside(e.clientX - r.left, e.clientY - r.top); }
+    cv.addEventListener('mousedown', function (e) { at = e.button === 0 && hit(e) ? [e.clientX, e.clientY] : null; });
+    cv.addEventListener('click', function (e) {
+      if (at && Math.abs(e.clientX - at[0]) + Math.abs(e.clientY - at[1]) < 5) flip();
+      at = null;
+    });
+    cv.addEventListener('mousemove', function (e) { if (!e.buttons) cv.style.cursor = hit(e) ? 'pointer' : ''; });
+  }
+  function wire(mine) {
+    function change(p) { shown(p); mine(p); }
+    changed = change;
+    shown(pref());
     var b = document.getElementById('sumon'), l = document.getElementById('sumlim');
     var s = document.getElementById('sumbasis');
     if (s) s.addEventListener('click', function (e) {
@@ -295,7 +324,7 @@
   }
 
   window.PM = {box: box, pick: pick, esc: esc, badge: badge, big: big,
-               sum: {join: join, numbers: numbers, line: line, panel: panel, reach: reach, pref: pref, controls: controls, wire: wire, OVER: OVER, UNDER: UNDER}};
+               sum: {join: join, numbers: numbers, line: line, panel: panel, reach: reach, pref: pref, controls: controls, wire: wire, height: height, flip: flip, shown: shown, clickable: clickable, OVER: OVER, UNDER: UNDER}};
   document.addEventListener('DOMContentLoaded', function () {
     box(document.getElementById('pm-q'), document.getElementById('pm-sugg'),
         {href: function (m) { return '/visualise?ticker=' + encodeURIComponent(m.id); }});

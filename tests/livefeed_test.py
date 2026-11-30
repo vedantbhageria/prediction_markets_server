@@ -198,6 +198,27 @@ def main():
     check("a third does not while both are wanted", not L.watch("kalshi", "C")[0])
     L._watch[("kalshi", "A")]["asked"] -= L.ROOM_AFTER + 1
     check("one nobody asks for makes room", L.watch("kalshi", "C")[0] and ("kalshi", "A") not in L._watch)
+    L._watch[("kalshi", "B")]["front"] -= L.FRONT_FOR + 1
+    check("another tab's market does not push one out", not L.watch("kalshi", "D", background=True)[0] and ("kalshi", "B") in L._watch)
+    check("...but a page being looked at takes the room of one only other tabs want",
+          L.watch("kalshi", "D")[0] and ("kalshi", "B") not in L._watch and ("kalshi", "C") in L._watch)
+    check("...and not of one being looked at", not L.watch("kalshi", "B")[0])
+    R = L.ratelimit.client()
+    R.set(L.hkey("kalshi", "GONE"), time.time() - 300)
+    L._watch.pop(("kalshi", "C"))
+    L.watch("kalshi", "GONE")
+    g = L.stretches("kalshi", "GONE")
+    check("not followed since it was last heard of", len(g) == 1 and abs(g[0][1] - g[0][0] - 300) < 2 and g[0][2] == "unwatched", g)
+    L._watch[("kalshi", "GONE")]["alive"] = time.time()
+    L.watch("kalshi", "GONE")
+    L._watch.pop(("kalshi", "GONE"))                     # a restart
+    L.watch("kalshi", "GONE")
+    g = L.stretches("kalshi", "GONE")
+    check("...and that is still said after a restart", len(g) == 1 and abs(g[0][1] - g[0][0] - 300) < 2, g)
+    L._watch.pop(("kalshi", "GONE"))
+    L.watch("kalshi", "C")
+    L._watch[("kalshi", "D")]["front"] -= L.FRONT_FOR + 1
+    L.watch("kalshi", "B")
     reads = []
     keep, L._kalshi_read = L._kalshi_read, lambda ident, w: reads.append(ident)
     for w in L._watch.values():

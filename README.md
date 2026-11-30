@@ -203,8 +203,10 @@ the request: up to 24 hours and 20,000 bars a request.
 - **search** (`marketsearch.py`): every box finds open markets by title, ticker or topic
   ("tennis"), from a small SQLite index in `data/state/search.db` made anew every 10 minutes;
   the picker (`web/site.js`) lists every match. Table boxes open a topic's whole list
+- **tabs** on Live: each view opened, one market or several, kept in the browser; those not shown
+  are still followed (`/live/keep`, every 10 seconds)
 - **several markets at once** (up to 4) on Live and Charts, with their **sum** in a graph of its
-  own centred on 1, and how often it is further from 1 than a limit: of last trades, or on Live of the middles of the best bids and asks
+  own centred on 1 (click it to enlarge it), and how often it is further from 1 than a limit: of last trades, or on Live of the middles of the best bids and asks
 - **charts** can be drawn with TradingView Lightweight Charts (`web/lightweight-charts.js`
   5.2.1, Apache 2.0, unchanged; `web/tv.js` is the adapter): the default on Charts, with
   EMA, VWAP, Bollinger and RSI, and a switch on Live. Loaded only when shown

@@ -110,6 +110,14 @@ def pages():
           == ("Sarah Iliev", "Ravens", "Yes", "", ""))
     html = c.get("/live?ticker=KXNFL-1-A&with=0xt1&inv=1").get_data(as_text=True)
     check("...and it is the market's own, though drawn the other way round", '"p": "Sarah Iliev"' in html and '"p": "Ravens"' in html)
+    check("a place for the tabs", 'id="lvt"' in html)
+    import livetrades
+    kept = livetrades.watch, livetrades.book
+    livetrades.watch = lambda v, i, background=False: (i != "FULL" and background, "" if i != "FULL" else "no room")
+    livetrades.book = lambda v, i: {"bid": .4, "ask": .5} if i == "KXA" else {"bid": None, "ask": .5}
+    got = c.get("/live/keep?ids=KXA,0xb,FULL,KXA,").get_json()["markets"]
+    check("the other tabs' markets are followed on and priced", (got["KXA"]["mid"], got["0xb"]["mid"], got["FULL"]["ok"], len(got)) == (.45, None, False, 3), got)
+    livetrades.watch, livetrades.book = kept
     check("old links still work", "INV = [1]" in c.get("/live?ticker=KXATP-1-ALC&with=0xt1&inv=1").get_data(as_text=True))
     html = c.get("/live").get_data(as_text=True)
     check("no market: the picker is there", 'id="choose"' in html and "/static/web/site.js?v=" in html)

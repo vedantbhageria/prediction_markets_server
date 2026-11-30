@@ -73,6 +73,7 @@ PAGES = 5                       # trade-list pages one read takes; what is left 
 FEED_MOST = 5000                # trades one answer to a page holds; it asks again at once for more
 KALSHI_EVERY = 2.0              # seconds between reads of a watched Kalshi market
 KALSHI_FULL = 2                 # Kalshi markets read at that pace (each ~60 requests a minute)
+FRONT_FOR = 15                  # a market counts as looked at for this long after a shown page asked
 KALSHI_MOST = 6                 # Kalshi markets watched at once
 BOOK_DEPTH = 15                 # price levels kept per side
 POLY_MOST = 50                  # Polymarket markets on the WebSocket at once
@@ -133,10 +134,40 @@ def nkey(venue, ident):
 
 
 def _last_held(venue, ident, now):
-    """The time of the newest trade still held from an earlier watch, if a page
-    would show it; else as far back as a page looks."""
-    last = ratelimit.client().zrange(key(venue, ident), -1, -1, withscores=True)
-    return max(now - SHOWN, last[0][1] if last else 0)
+    """When an earlier watch last heard of it, or the time of the newest trade
+    still held from one, if a page would show that; else as far back as a page
+    looks."""
+    r = ratelimit.client()
+    last = r.zrange(key(venue, ident), -1, -1, withscores=True)
+    return min(now, max(now - SHOWN, last[0][1] if last else 0, float(r.get(hkey(venue, ident)) or 0)))
+
+
+def hkey(venue, ident):
+    return f"{PREFIX}h:{venue}:{ident}"
+
+
+def gkey(venue, ident):
+    return f"{PREFIX}g:{venue}:{ident}"
+
+
+def _heard(k, w, now, every=0):
+    """Keep when this market was last heard of, for the next watch of it."""
+    at = w.get("alive")
+    if at and now - w.get("marked", 0) >= every:
+        w["marked"] = now
+        ratelimit.client().set(hkey(*k), at, ex=KEEP)
+
+
+def _unwatched(venue, ident, lo, hi):
+    """Note a stretch not followed; returns the earlier ones a page may still
+    show (a restart or a new watch does not fill those in)."""
+    r, k = ratelimit.client(), gkey(venue, ident)
+    r.zremrangebyscore(k, "-inf", hi - KEEP)
+    gone = [json.loads(m) for m in r.zrange(k, 0, -1)]
+    if hi - lo > 1:
+        r.zadd(k, {json.dumps([lo, hi]): hi})
+        r.expire(k, KEEP)
+    return [g for g in gone if g[1] > hi - SHOWN and g[0] < lo]
 
 
 def _first_outcome_side(side, is_first):
@@ -192,13 +223,15 @@ def quotes_since(venue, ident, since):
 
 def watch(venue, ident, background=False):
     """Note that a page wants this market; start watching it if there is room
-    -- if need be that of the market longest unasked for, past ROOM_AFTER.
+    -- if need be that of the market longest unasked for, past ROOM_AFTER; a
+    page being looked at may also take the room of one only other tabs want.
     Returns (ok, message)."""
     now = time.time()
     with _lock:
         w = _watch.get((venue, ident))
         if w:
             w["asked"] = now
+            _heard((venue, ident), w, now, 5)
             if not background:
                 w["front"] = now
             return True, w.get("error") or ""
@@ -206,7 +239,11 @@ def watch(venue, ident, background=False):
         most = KALSHI_MOST if venue == "kalshi" else POLY_MOST
         if len(same) >= most:
             oldest = min(same, key=lambda k: _watch[k]["asked"])
-            if now - _watch[oldest]["asked"] > ROOM_AFTER:
+            if now - _watch[oldest]["asked"] <= ROOM_AFTER and not background:
+                oldest = min(same, key=lambda k: _watch[k]["front"])
+            w = _watch[oldest]
+            if now - w["asked"] > ROOM_AFTER or not background and now - w["front"] > FRONT_FOR:
+                _heard(oldest, w, now)
                 del _watch[oldest]
                 _books.pop(oldest, None)
                 _last_quote.pop(oldest, None)
@@ -228,6 +265,7 @@ def watch(venue, ident, background=False):
             w["fills"] = []             # [from, to] missed while followed, to read from history
         else:
             w["from"], w["holes"] = now, []
+        w["gone"] = _unwatched(venue, ident, w["before"], now)
         _watch[(venue, ident)] = w
     _start()
     return True, ""
@@ -264,6 +302,7 @@ def stretches(venue, ident):
         out = [[lo, hi, "filling"] for lo, hi in w.get("holes", []) + w.get("fills", [])]
         if w["since"] - w.get("before", w["since"]) > 1:
             out.insert(0, [w["before"], w["since"], "unwatched"])
+        out = [[lo, hi, "unwatched"] for lo, hi in w.get("gone", []) if hi > now - SHOWN] + out
         heard = w["alive"] or w["since"]
         quiet = POLY_QUIET if venue == "poly" else (
             KALSHI_QUIET + _kalshi_every(now) - KALSHI_EVERY if now - w["front"] < 15
@@ -283,6 +322,7 @@ def _drop_idle():
     now = time.time()
     with _lock:
         for k in [k for k, w in _watch.items() if now - w["asked"] > IDLE]:
+            _heard(k, _watch[k], now)
             del _watch[k]
             _books.pop(k, None)
             _last_quote.pop(k, None)
