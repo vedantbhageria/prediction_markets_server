@@ -613,7 +613,7 @@ PM_CSS = """ .linkbox { line-height: 1.6; }
  .card2 { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
  .btn2 { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13px;
          padding: 5px 12px; cursor: pointer; white-space: nowrap; } .btn2:hover { border-color: var(--accent); color: var(--accent); }
- .btn2:disabled { opacity: .45; cursor: default; }
+ .btn2:disabled, .seg button:disabled { opacity: .45; cursor: default; }
  .pm-sugg a.all { text-align: center; color: var(--link); } .sugg a.all { text-align: center; color: var(--link); }
  .sugg i, .pm-sugg i { color: var(--muted); font-style: normal; }
  /* The market picker. */
@@ -4800,7 +4800,7 @@ var BOOT = {{ boot|tojson }};
           var bar = document.getElementById('sumbar'), p = PM.sum.pref();
           if (!bar) return;
           bar.style.display = p.on ? '' : 'none';
-          bar.innerHTML = '<b>&Sigma; ' + lists.length + ' lines, all that is downloaded</b>' +
+          bar.innerHTML = '<b>&Sigma; last trades of ' + lists.length + ', all that is downloaded</b>' +
             PM.sum.line(lists.length > 1 ? PM.sum.numbers(PM.sum.join(lists), end, p.limit) : null, p.limit, lists.length);
         }});
         t.fill();
@@ -5049,7 +5049,8 @@ LIVE_PAGE = """
 <p class="help">Pick a market: its trades stream in every 2 seconds, drawn as 1- or 5-second bars, with each trade
   on the right. <b>Add market</b> draws up to {{ most }} as lines on one time axis; tick <b>1 &minus; p</b> to
   turn a line round (a Polymarket match is often priced as the other player). <b>&Sigma; sum</b> adds the ticked lines up in a
-  graph of its own, centred on 1, and marks where it is further from 1 than the limit. Kalshi's trades are read from its trade
+  graph of its own, centred on 1, and marks where it is further from 1 than the limit: of each one's last trade (<b>LTP</b>),
+  or of the middle of its best bid and ask (<b>Midpoint</b>, known from when a market was first watched here). Kalshi's trades are read from its trade
   list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
   A market is followed while this page is open, in a hidden tab too (read every 10 seconds then), and for up to ten minutes after; its trades are kept for two hours and then
   dropped. Prices are the YES side (Polymarket: the market's first outcome). The <b>order book</b> on the right is
@@ -5248,9 +5249,13 @@ LIVE_PAGE = """
     for (var i = 0; i < m.trades.length && m.trades[i].t < from; i++) before = m.trades[i];
     return (before ? [[from, price(m, before.p)]] : []).concat(barsOf(m, from).map(function (b) { return [b[0], b[4]]; }));
   }
+  // The middle of its best bid and ask as they changed; none while a side is empty.
+  function midsOf(m, from) {
+    return quoteSteps(m, from).map(function (q) { return [Math.max(q.t, from), q.b != null && q.a != null ? (q.b + q.a) / 2 : null]; });
+  }
   function sumOf(from) {
-    var on = MS.filter(function (m) { return m.insum; });
-    return on.length > 1 ? PM.sum.join(on.map(function (m) { return closesOf(m, from); })) : [];
+    var on = MS.filter(function (m) { return m.insum; }), of = sumP.basis === 'mid' ? midsOf : closesOf;
+    return on.length > 1 ? PM.sum.join(on.map(function (m) { return of(m, from); })) : [];
   }
   function cell(id, html) { var e = document.getElementById(id); if (e && e._h !== html) { e._h = html; e.innerHTML = html; } }
   function table() {
@@ -5300,8 +5305,8 @@ LIVE_PAGE = """
     });
     var bar = document.getElementById('sumbar'), trouble = MS.filter(function (m) { return !m.ok; }).map(function (m) { return m.msg; })[0];
     bar.style.display = sumP.on || trouble ? '' : 'none';
-    cell('sumbar', (sumP.on ? '<b>&Sigma; ' + MS.filter(function (m) { return m.insum; }).length + ' lines, last ' + win / 60 + ' min</b>' +
-      PM.sum.line(PM.sum.numbers(sumOf(now - win), now, sumP.limit), sumP.limit, MS.filter(function (m) { return m.insum; }).length) : '') + (trouble ? '<span class="err">' + esc(trouble) + '</span>' : ''));
+    cell('sumbar', (sumP.on ? '<b>&Sigma; ' + (sumP.basis === 'mid' ? 'midpoints' : 'last trades') + ' of ' + MS.filter(function (m) { return m.insum; }).length + ', last ' + win / 60 + ' min</b>' +
+      PM.sum.line(PM.sum.numbers(sumOf(now - win), now, sumP.limit), sumP.limit, MS.filter(function (m) { return m.insum; }).length, sumP.basis === 'mid') : '') + (trouble ? '<span class="err">' + esc(trouble) + '</span>' : ''));
   }
   function stats() {
     if (two) { table(); return; }
@@ -5539,7 +5544,7 @@ LIVE_PAGE = """
         return '<br><span class="sw" style="background:var(' + COL[i] + ')"></span>' + esc(m.title.slice(0, 34)) +
           (m.inv ? ' (1 &minus; p)' : '') + ' <span>' + (b ? P(b[4]) : '&ndash;') + '</span>'; }).join('') +
         (function () { var b = null; (cur.sums || []).forEach(function (x) { if (x[0] <= sec) b = x; });
-          return b ? '<br>sum <span>' + b[1].toFixed(3) + '</span>' : ''; })();
+          return b && b[1] != null ? '<br>sum <span>' + b[1].toFixed(3) + '</span>' : ''; })();
     }
     tip.style.display = 'block';
     var tx = e.clientX - r.left + 14; if (tx + tip.offsetWidth > geom.w) tx = e.clientX - r.left - tip.offsetWidth - 14;
@@ -5556,7 +5561,7 @@ LIVE_PAGE = """
   seg('step', function (v) { step = v; });
   seg('win', function (v) { win = v; if (tv) tv.show(v); });
   if (two) {
-    document.getElementById('sumctl').innerHTML = PM.sum.controls();
+    document.getElementById('sumctl').innerHTML = PM.sum.controls(true);
     PM.sum.wire(function (p) { sumP = p; if (tv) { tv.setSum(p); want.reset = true; } stats(); draw(); });
   }
   window.addEventListener('resize', function () { draw(); });
@@ -5691,7 +5696,7 @@ def pairs_page():
                 "rejected": ["rejected"], "all": ["auto", "confirmed", "rejected"]}.get(status)
     method = a.get("method") or ""
     settles = a.get("settles") or ""
-    sort = a.get("sort") if a.get("sort") in ("gap", "edge", "closes", "volume") else "gap"
+    sort = a.get("sort") if a.get("sort") in ("liquid", "gap", "edge", "closes", "volume") else "liquid"
     q = (a.get("q") or "").strip()
     try:
         page = max(0, int(a.get("page") or 0))
@@ -5767,7 +5772,8 @@ PAIRS_PAGE_HTML = """<!doctype html>
 <p class="help">Each row is one Kalshi market and the Polymarket outcome that pays exactly when its YES pays
   (<b>opposite side</b>: Polymarket's No). Prices are each venue's best bid / ask as last listed (about a minute old),
   in the Kalshi market's YES terms; <b>gap</b> is how far apart the middles are, <b>edge</b> what buying the cheaper side
-  on each venue leaves of a dollar before fees. <b>Settles differently</b>: the same question settled from different
+  on each venue leaves of a dollar before fees. <b>Most liquid</b> puts first the pairs whose quieter side traded most in
+  the last day (<b>24 h</b>: Kalshi / Polymarket, in dollars; Kalshi's contracts taken at their price now). <b>Settles differently</b>: the same question settled from different
   sources (hover for how). Matched by <b>sports</b> (league, date, teams, line), <b>crypto</b> (coin, strike, moment),
   <b>fed</b> (meeting, move) or <b>general</b> (wording: read both rules). Confirm or reject a pair: the scanner and the
   API keep your answer.</p>
@@ -5781,13 +5787,14 @@ PAIRS_PAGE_HTML = """<!doctype html>
     href="?{{ qs(status=st, page=0) }}">{{ 'all' if st == 'open' else st }}</a>{% endfor %}</span>
   <span class="chips">{% for se, label in [('', 'any settlement'), ('same', 'settles the same'), ('differs', 'settles differently')] %}<a
     class="{{ 'on' if args.settles == se else '' }}" href="?{{ qs(settles=se, page=0) }}">{{ label }}</a>{% endfor %}</span>
-  <span class="chips">sort {% for so in ['gap', 'edge', 'closes', 'volume'] %}<a class="{{ 'on' if args.sort == so else '' }}"
-    href="?{{ qs(sort=so, page=0) }}">{{ so }}</a>{% endfor %}</span>
+  <span class="chips">sort {% for so, label in [('liquid', 'most liquid'), ('gap', 'gap'), ('edge', 'edge'), ('closes', 'closes'), ('volume', 'all-time volume')] %}<a class="{{ 'on' if args.sort == so else '' }}"
+    href="?{{ qs(sort=so, page=0) }}">{{ label }}</a>{% endfor %}</span>
 </form>
 <p class="help" style="margin:0 0 6px">{{ '{:,}'.format(total) }} pairs{% if total > per %}, {{ page * per + 1 }}&ndash;{{ [total, (page + 1) * per]|min }} shown{% endif %}</p>
 <div class="wrapt"><table class="pr">
 <tr><th>Kalshi</th><th>Polymarket</th><th></th><th class="n">Kalshi bid / ask</th><th class="n">Poly bid / ask</th>
-  <th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
+  {% if args.sort == 'liquid' %}<th class="n" title="dollars traded in the last day, Kalshi / Polymarket">24 h K / P</th>{% endif %}<th class="n">gap</th><th class="n">edge</th><th>closes</th><th></th></tr>
+{% macro money(v) %}{% if v >= 999500 %}${{ '%.1f'|format(v / 1e6) }}M{% elif v >= 1000 %}${{ '%.0f'|format(v / 1e3) }}k{% else %}${{ '%.0f'|format(v) }}{% endif %}{% endmacro %}
 {% for l in rows %}
 <tr class="{{ l.status }}">
   <td class="side"><span class="venue v-k">K</span><a href="/table/kalshi_candles?ticker={{ l.kalshi.ticker|urlencode }}">{{ l.kalshi.title }}</a>
@@ -5800,6 +5807,7 @@ PAIRS_PAGE_HTML = """<!doctype html>
     {% if l.status != 'auto' %}<span class="lk lk-{{ l.status }}">{{ l.status }}</span>{% endif %}</td>
   <td class="n">{{ '%.1f'|format(l.kalshi.bid * 100) if l.kalshi.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.kalshi.ask * 100) if l.kalshi.ask is not none else '&ndash;'|safe }}</td>
   <td class="n">{{ '%.1f'|format(l.poly.bid * 100) if l.poly.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(l.poly.ask * 100) if l.poly.ask is not none else '&ndash;'|safe }}</td>
+  {% if args.sort == 'liquid' %}<td class="n">{{ money(l.kalshi.traded) }} / {{ money(l.poly.traded) }}</td>{% endif %}
   <td class="n">{{ '%.1f'|format(l.gap * 100) if l.gap is not none else '' }}</td>
   <td class="n {{ 'pos' if l.edge is not none and l.edge > 0 else 'neg' }}">{{ '%+.1f'|format(l.edge * 100) if l.edge is not none else '' }}</td>
   <td style="white-space:nowrap">{{ l.kalshi.close_time.strftime('%b %d %H:%M') if l.kalshi.close_time else '' }}</td>

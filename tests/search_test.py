@@ -119,6 +119,18 @@ def pages():
                " VALUES ('KXITF-1-OGE', '0xt1', 0, 'sports', 1, 'same'), ('KXBTC-1-B', '0xb1', 0, 'crypto', 1, 'same')")
     check("Pairs: by topic", [p["kalshi"]["ticker"] for p in linkview.pairs(q="tennis", topics=True)[0]] == ["KXITF-1-OGE"])
     check("...but the API's own search is as it was", linkview.pairs(q="tennis")[1] == 0)
+    # Most liquid first: by the side that traded less, in dollars (Kalshi's contracts at their price).
+    rows = linkview.pairs(sort="liquid")[0]
+    got = [(r["kalshi"]["ticker"], r["kalshi"]["traded"], r["poly"]["traded"]) for r in rows]
+    check("pairs by liquidity: 300 contracts at 41c and $400 before 900 at 41c and $50", got == [
+        ("KXITF-1-OGE", 123.0, 400.0), ("KXBTC-1-B", 369.0, 50.0)], got)
+    check("...which no other order, and so not the API, carries", all("traded" not in r["kalshi"] for r in linkview.pairs()[0]))
+    check("a market with one price, or none, still has its dollars", (
+        linkview.traded({"k_bid": None, "k_ask": 0.2, "k_24h": 10, "p_24h": None}), linkview.traded({"k_bid": 0, "k_ask": 1, "k_24h": 10, "p_24h": 3}),
+        linkview.traded({"k_bid": 0.9, "k_ask": 1.0, "k_24h": None, "p_24h": 0})) == ((2.0, 0), (5.0, 3), (0.0, 0)))
+    html = c.get("/pairs").get_data(as_text=True)
+    check("the Pairs page opens on it", html.index("KXITF-1-OGE") < html.index("KXBTC-1-B") and "$123 / $400" in html and "24 h K / P" in html)
+    check("...and the other orders are as they were", "24 h K / P" not in c.get("/pairs?sort=gap").get_data(as_text=True))
     check("the Pairs page", "KXITF-1-OGE" in c.get("/pairs?q=tennis").get_data(as_text=True))
 
 

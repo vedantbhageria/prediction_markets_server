@@ -186,8 +186,8 @@
   function finish() { if (!st.chosen.length) return; var l = st.chosen, o = st.o; dlg.close(); o.done(l); }
 
   // ---- the sum of several lines ---------------------------------------------
-  // lists: [[t, v]...] each, in time order, a value holding until the next.
-  // The sum wherever every one has a value.
+  // lists: [[t, v]...] each, in time order, a value holding until the next (null:
+  // none from here on). The sum wherever every one has a value; null where one stops.
   function join(lists) {
     var at = lists.map(function () { return -1; }), out = [], seen = {}, ts = [];
     lists.forEach(function (l) { l.forEach(function (p) { if (!seen[p[0]]) { seen[p[0]] = 1; ts.push(p[0]); } }); });
@@ -196,34 +196,37 @@
       var s = 0, all = lists.length > 0;
       lists.forEach(function (l, i) {
         while (at[i] + 1 < l.length && l[at[i] + 1][0] <= t) at[i]++;
-        if (at[i] < 0) all = false; else s += l[at[i]][1];
+        if (at[i] < 0 || l[at[i]][1] == null) all = false; else s += l[at[i]][1];
       });
       if (all) out.push([t, Math.round(s * 1e6) / 1e6]);
+      else if (out.length && out[out.length - 1][1] != null) out.push([t, null]);
     });
     return out;
   }
   // Its latest, lowest and highest, and the share of the time it was more than `limit` from 1.
   function numbers(pts, end, limit) {
-    if (!pts.length) return null;
-    var lo = Infinity, hi = -Infinity, off = 0, span = 0;
+    var lo = Infinity, hi = -Infinity, off = 0, span = 0, v = null;
     pts.forEach(function (p, i) {
+      if (p[1] == null) return;
+      v = p[1];
       lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]);
       var d = Math.max(0, (i + 1 < pts.length ? pts[i + 1][0] : end) - p[0]);
       span += d; if (Math.abs(p[1] - 1) > limit + 1e-9) off += d;
     });
-    var v = pts[pts.length - 1][1];
+    // Nothing to say of now when the last word is that a price is missing.
+    if (v == null || pts[pts.length - 1][1] == null) return null;
     return {v: v, dev: v - 1, lo: lo, hi: hi, off: span > 0 ? off / span : (Math.abs(v - 1) > limit + 1e-9 ? 1 : 0), now: Math.abs(v - 1) > limit + 1e-9};
   }
   function signed(d) { var x = (d * 100).toFixed(1); return (d >= 0.0005 ? '+' : '') + (x === '-0.0' ? '0.0' : x); }
-  function line(n, limit, ticked) {
+  function line(n, limit, ticked, mid) {
     if (ticked < 2) return '<span class="sm-none">tick &Sigma; on two markets or more</span>';
-    if (!n) return '<span class="sm-none">the sum appears once every ticked market has a price</span>';
+    if (!n) return '<span class="sm-none">no sum now: ' + (mid ? 'a ticked market has no bid or no ask' : 'a ticked market has not traded yet') + '</span>';
     return '<span class="sm-v' + (n.now ? ' off' : '') + '">' + n.v.toFixed(3) + '</span><span class="sm-d ' + (n.now ? 'off' : '') + '">' + signed(n.dev) + ' from 1</span>' +
       '<span>low <b>' + n.lo.toFixed(3) + '</b></span><span>high <b>' + n.hi.toFixed(3) + '</b></span>' +
       '<span>outside &plusmn;' + (limit * 100).toFixed(1) + ' <b>' + Math.round(n.off * 100) + '%</b> of the time</span>';
   }
   var OVER = '#d97706', UNDER = '#1a9c5b';
-  function reach(pts, limit) { var d = Math.max(limit * 1.25, 0.01); pts.forEach(function (p) { d = Math.max(d, Math.abs(p[1] - 1)); }); return d * 1.08; }
+  function reach(pts, limit) { var d = Math.max(limit * 1.25, 0.01); pts.forEach(function (p) { if (p[1] != null) d = Math.max(d, Math.abs(p[1] - 1)); }); return d * 1.08; }
   // The panel on a canvas: always centred on 1. g: {left, top, w, h}; X(t); css(name).
   function panel(ctx, g, pts, X, end, limit, css) {
     var d = reach(pts, limit);
@@ -243,6 +246,7 @@
     if (pts.length) {
       var y1 = Y(1);
       pts.forEach(function (p, i) {
+        if (p[1] == null) return;
         var x0 = X(p[0]), x1 = X(i + 1 < pts.length ? pts[i + 1][0] : end), y = Y(p[1]);
         if (x1 < g.left || x0 > g.left + g.w) return;
         ctx.globalAlpha = Math.abs(p[1] - 1) > limit + 1e-9 ? 0.42 : 0.16; ctx.fillStyle = p[1] >= 1 ? OVER : UNDER;
@@ -250,28 +254,42 @@
       });
       ctx.globalAlpha = 1; ctx.strokeStyle = css('--ink'); ctx.lineWidth = 1.2; ctx.beginPath();
       pts.forEach(function (p, i) {
-        var x = X(p[0]), y = Y(p[1]);
-        if (i) { ctx.lineTo(x, Y(pts[i - 1][1])); ctx.lineTo(x, y); } else ctx.moveTo(x, y);
+        var x = X(p[0]), was = i ? pts[i - 1][1] : null;
+        if (was != null) ctx.lineTo(x, Y(was));
+        if (p[1] != null) { if (was != null) ctx.lineTo(x, Y(p[1])); else ctx.moveTo(x, Y(p[1])); }
       });
-      ctx.lineTo(X(end), Y(pts[pts.length - 1][1])); ctx.stroke(); ctx.lineWidth = 1;
+      var tail = pts[pts.length - 1][1];
+      if (tail != null) ctx.lineTo(X(end), Y(tail));
+      ctx.stroke(); ctx.lineWidth = 1;
     }
     ctx.restore();
     ctx.fillStyle = css('--faint'); ctx.textAlign = 'left'; ctx.font = '11px system-ui'; ctx.fillText('sum', g.left + 5, g.top + 12);
   }
   // Whether the sum is shown, and its limit in points: the same on Live and Charts, kept in the browser.
   function pref() {
-    var on = true, limit = 2;
-    try { on = localStorage.getItem('pm-sum') !== 'off'; limit = parseFloat(localStorage.getItem('pm-sum-limit')); } catch (e) {}
-    return {on: on, limit: (limit > 0 && limit <= 50 ? limit : 2) / 100};
+    var on = true, limit = 2, basis = 'ltp';
+    try { basis = localStorage.getItem('pm-sum-basis') === 'mid' ? 'mid' : 'ltp'; on = localStorage.getItem('pm-sum') !== 'off'; limit = parseFloat(localStorage.getItem('pm-sum-limit')); } catch (e) {}
+    return {on: on, basis: basis, limit: (limit > 0 && limit <= 50 ? limit : 2) / 100};
   }
-  function save(p) { try { localStorage.setItem('pm-sum', p.on ? 'on' : 'off'); localStorage.setItem('pm-sum-limit', String(+(p.limit * 100).toFixed(2))); } catch (e) {} }
-  function controls() {
-    var p = pref();
+  function save(p) { try { localStorage.setItem('pm-sum', p.on ? 'on' : 'off'); localStorage.setItem('pm-sum-basis', p.basis); localStorage.setItem('pm-sum-limit', String(+(p.limit * 100).toFixed(2))); } catch (e) {} }
+  // live: the middles can be had (bids and asks are known only while a market is watched).
+  function controls(live) {
+    var p = pref(), basis = live ? p.basis : 'ltp';
     return '<span class="seg"><button type="button" id="sumon" class="' + (p.on ? 'on' : '') + '" title="the ticked lines added up, around 1">&Sigma; sum</button></span>' +
+      '<span class="seg" id="sumbasis"><button type="button" data-b="ltp" class="' + (basis === 'ltp' ? 'on' : '') + '" title="the last traded price of each, added up">LTP</button>' +
+      '<button type="button" data-b="mid" class="' + (basis === 'mid' ? 'on' : '') + '"' + (live ? ' title="the middle of each one&rsquo;s best bid and ask, added up"' :
+        ' disabled title="only on Live: past bids and asks are not kept, so history has trade prices only"') + '>Midpoint</button></span>' +
       '<label title="marked when the sum is further than this from 1">limit &plusmn;<input id="sumlim" type="number" min="0.1" max="50" step="0.1" value="' + +(p.limit * 100).toFixed(2) + '" style="width:58px">pts</label>';
   }
   function wire(change) {
     var b = document.getElementById('sumon'), l = document.getElementById('sumlim');
+    var s = document.getElementById('sumbasis');
+    if (s) s.addEventListener('click', function (e) {
+      var k = e.target.closest('button'); if (!k || k.disabled) return;
+      var p = pref(); p.basis = k.getAttribute('data-b'); save(p);
+      s.querySelectorAll('button').forEach(function (x) { x.classList.toggle('on', x === k); });
+      change(p);
+    });
     if (b) b.addEventListener('click', function () { var p = pref(); p.on = !p.on; save(p); b.classList.toggle('on', p.on); change(p); });
     if (l) l.addEventListener('input', function () { var v = parseFloat(l.value); if (!(v > 0 && v <= 50)) return; var p = pref(); p.limit = v / 100; save(p); change(p); });
   }

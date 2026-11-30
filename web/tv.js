@@ -90,7 +90,7 @@
   // o: {ms, two, colors, bars(m, from) -> [[t, o, h, l, c, vol, n]], quotes(m, from) -> [{t, b, a}], gaps(now) -> [[a, b, kind]]}
   function live(el, o) {
     var chart = make(el, true, false), leg = legend(el), n = o.ms.length;
-    var step = 5, t0 = 0, last = -1, rows, main = [], vol = null, bid = null, ask = null, sum = null, gaps = [];
+    var step = 5, t0 = 0, last = -1, basis = 'ltp', rows, main = [], vol = null, bid = null, ask = null, sum = null, gaps = [];
     if (o.two) {
       o.ms.forEach(function (m, i) { main.push(line(chart, C(o.colors[i]), {lineWidth: 2, lineType: 1})); });
       setSum(o.sum);
@@ -147,14 +147,16 @@
       var s = 0, n = 0;
       for (var k = 0; k < o.ms.length; k++) {
         if (o.ms[k].insum === false) continue;
-        if (rows.held[k][i] == null) return null;
-        s += rows.held[k][i]; n++;
+        var v = (basis === 'mid' ? rows.mid : rows.held)[k][i];
+        if (v == null) return null;
+        s += v; n++;
       }
       return n > 1 ? s : null;
     }
     // p: {on, limit}. Draws again from the start on the next tick when it comes or goes.
     function setSum(p) {
       if (!o.two) return;
+      basis = p.basis || 'ltp';
       if (p.on && !sum) {
         sum = sumSeries(chart, p.limit, 1);
         if (chart.panes()[1]) chart.panes()[1].setHeight(Math.max(90, Math.round(el.clientHeight * 0.27)));
@@ -167,7 +169,7 @@
       var now = Date.now() / 1000, fresh = st.reset || st.step !== step || last < 0 || now - t0 > 5 * 3600;
       if (fresh) {
         step = st.step; t0 = Math.floor((now - 3600) / step) * step; last = -1;
-        rows = {bars: o.ms.map(function () { return {}; }), held: o.ms.map(function () { return []; }), bid: [], ask: []};
+        rows = {bars: o.ms.map(function () { return {}; }), held: o.ms.map(function () { return []; }), mid: o.ms.map(function () { return []; }), bid: [], ask: []};
       }
       var end = idx(now), from = fresh ? 0 : Math.max(0, Math.min(last, end));
       // Trades and quotes that came since: back to the oldest place they touch.
@@ -180,6 +182,12 @@
         if (!o.two) return;
         var v = from > 0 ? rows.held[k][from - 1] : null;
         for (var i = from; i <= end; i++) { var b = rows.bars[k][i]; if (b) v = b[4]; rows.held[k][i] = v; }
+        // The middle of the best bid and ask as they stood at the end of each place.
+        var qs = o.quotes(m, at(from)), j = 0, mid = from > 0 ? rows.mid[k][from - 1] : null;
+        for (i = from; i <= end; i++) {
+          while (j < qs.length && qs[j].t < at(i + 1)) { mid = qs[j].b != null && qs[j].a != null ? (qs[j].b + qs[j].a) / 2 : null; j++; }
+          rows.mid[k][i] = mid;
+        }
       });
       if (!o.two) {
         // Best bid and ask as they stood at the end of each place.

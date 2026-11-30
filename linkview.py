@@ -21,7 +21,8 @@ SELECT = """
            (m.raw->>'yes_bid_dollars')::float AS k_bid, (m.raw->>'yes_ask_dollars')::float AS k_ask,
            p.question AS p_title, p.raw->>'outcomes' AS p_outcomes, p.end_date AS p_close,
            p.volume AS p_volume, (p.raw->>'bestBid')::float AS p_bid0, (p.raw->>'bestAsk')::float AS p_ask0,
-           p.raw->>'slug' AS p_slug, p.raw->>'gameStartTime' AS p_start
+           p.raw->>'slug' AS p_slug, p.raw->>'gameStartTime' AS p_start,
+           (m.raw->>'volume_24h_fp')::float AS k_24h, (p.raw->>'volume24hr')::float AS p_24h
     FROM market_links l
     JOIN kalshi_markets m ON m.ticker = l.kalshi_ticker
     JOIN kalshi_events e ON e.event_ticker = m.event_ticker
@@ -79,6 +80,15 @@ def shape(r):
     }
 
 
+def traded(r):
+    """(Kalshi, Polymarket) dollars traded in the last day. Kalshi counts
+    contracts: each is taken at its price now. Polymarket counts dollars."""
+    b, a = _num(r["k_bid"]), _num(r["k_ask"])
+    b, a = b if b else None, a if a and a < 1 else None
+    price = (a + b) / 2 if a is not None and b is not None else b if b is not None else a if a is not None else 0.5
+    return round((_num(r["k_24h"]) or 0) * price, 2), round(_num(r["p_24h"]) or 0, 2)
+
+
 def pairs(status=None, method=None, settles=None, q=None, topics=False, category=None, open_only=True,
           sort="gap", limit=500, offset=0):
     where, params = [], []
@@ -106,7 +116,14 @@ def pairs(status=None, method=None, settles=None, q=None, topics=False, category
         where.append("m.close_time > now() AND p.closed IS NOT TRUE")
     rows = db.query(SELECT + (" WHERE " + " AND ".join(where) if where else ""), tuple(params))
     out = [shape(r) for r in rows]
-    key = {"gap": lambda x: -(x["gap"] if x["gap"] is not None else -1),
+    if sort == "liquid":
+        # For the viewer: the pair whose quieter side traded most first (it is
+        # only as liquid as that side), then by both together.
+        for x, r in zip(out, rows):
+            x["kalshi"]["traded"], x["poly"]["traded"] = traded(r)
+    key = {"liquid": lambda x: (-min(x["kalshi"]["traded"], x["poly"]["traded"]),
+                                -(x["kalshi"]["traded"] + x["poly"]["traded"])),
+           "gap": lambda x: -(x["gap"] if x["gap"] is not None else -1),
            "edge": lambda x: -(x["edge"] if x["edge"] is not None else -9),
            "closes": lambda x: (x["kalshi"]["close_time"] is None, x["kalshi"]["close_time"]),
            "volume": lambda x: -((x["kalshi"]["volume"] or 0) + (x["poly"]["volume"] or 0))}.get(sort)
