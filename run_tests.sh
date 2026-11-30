@@ -8,7 +8,7 @@
 #
 # Exit status 0 only if every test run passed.
 cd "$(dirname "$0")" || exit 1
-QUICK="links discover ondemand similar monitor panels ratelimit access scan keyset api"
+QUICK="livefeed links discover ondemand similar monitor panels ratelimit access scan keyset api"
 SLOW=""
 case "${1:-}" in
     "")     TESTS="$QUICK" ;;

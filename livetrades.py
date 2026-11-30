@@ -10,11 +10,15 @@ kept a short while in Redis, never written to the database.
                  and mobile networks here cut that connection, so it goes
                  through POLY_WS_PROXY (Cloudflare WARP's local proxy) when set.
 
-A Polymarket market's live feed starts when it is first opened, so the
-START_BACK before that is read from its trade history (the venue's REST trade
-list, never stored): it runs ~7 minutes behind, so it is read again every
-~20 s until it reaches the moment the market was opened. Live and history
-never overlap -- history is only taken from before the opening.
+A Polymarket market's live feed starts when it is first opened, and misses
+whatever happens while it is disconnected. Each such stretch (a "fill": the
+START_BACK before the opening, then any drop) is read from the trade history
+(the venue's REST trade list, never stored): it runs ~7 minutes behind, so it
+is read again every ~20 s until it has caught up. Live and history never
+overlap -- history is only taken from inside a fill.
+
+stretches() says where a page should not read "no trades" as quiet: no
+connection now, or a stretch still being filled.
 
 The order book (YES side, in YES prices) is kept in memory: Kalshi's from its
 order book endpoint, Polymarket's from the WebSocket's book and price_change
@@ -22,7 +26,11 @@ events. Every change of the best bid or ask is kept in Redis next to the
 trades, as pm:live:q:<venue>:<id> {"t", "b", "a"}, for the chart's quote lines.
 
 A market is watched while a page has asked for it in the last IDLE seconds;
-then it is dropped. Each trade is a member of a sorted set keyed by market,
+then it is dropped, or sooner when its room is wanted (see watch). One that
+only hidden tabs ask for is read every BACKGROUND_EVERY seconds instead.
+Opened again within KEEP, it carries on from the last trade held, so time away
+leaves no hole. Pages read trades in the order they arrived here (pm:live:n:*,
+see trades_after), not by their time: trades filled in late reach them too. Each trade is a member of a sorted set keyed by market,
 scored by its time, trimmed to the last KEEP seconds and expiring with them:
 
     pm:live:kalshi:<ticker>          {"t", "p", "s", "side", "id"}
@@ -50,18 +58,25 @@ import venues
 log = logging.getLogger("livetrades")
 
 KEEP = 2 * 3600                 # seconds of trades kept per market
-IDLE = 120                      # a market nobody has asked about for this long is dropped
+IDLE = 600                      # a market nobody has asked about for this long is dropped
+ROOM_AFTER = 30                 # ...or after this long, when another market needs its room
+BACKGROUND_EVERY = 10.0         # seconds between reads of one only hidden tabs are asking for
+PAGES = 5                       # trade-list pages one read takes; what is left is filled next rounds
+FEED_MOST = 5000                # trades one answer to a page holds; it asks again at once for more
 KALSHI_EVERY = 2.0              # seconds between reads of a watched Kalshi market
 KALSHI_MOST = 2                 # Kalshi markets watched at once (each ~60 requests a minute)
 BOOK_DEPTH = 15                 # price levels kept per side
 POLY_MOST = 10                  # Polymarket markets on the WebSocket at once
 START_BACK = 15 * 60            # a newly watched market starts this far back
-FILL_FOR = 15 * 60              # how long a Polymarket market's history is read again
+FILL_FOR = 15 * 60              # ...by when Polymarket's trade list is taken to have caught up
+KALSHI_QUIET = 8.0              # seconds without an answer that count as no connection
+POLY_QUIET = 25.0               # ...(Polymarket answers a PING every ~10 s)
 POLY_WS = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 POLY_WS_PROXY = os.environ.get("POLY_WS_PROXY", "").strip()
 PREFIX = settings.REDIS_PREFIX + "live:"
 
 _lock = threading.Lock()
+_store_lock = threading.Lock()
 _watch = {}                     # (venue, id) -> {"asked": t, "since": t, "tokens": [...], "error": str}
 _books = {}                     # (venue, id) -> {"bids": {price: size}, "asks": {...}, "t": time}
 _last_quote = {}                # (venue, id) -> (bid, ask) last kept
@@ -77,12 +92,47 @@ def _store(venue, ident, trades):
     if not trades:
         return
     r = ratelimit.client()
-    k = key(venue, ident)
-    pipe = r.pipeline()
-    pipe.zadd(k, {json.dumps(t, sort_keys=True, separators=(",", ":")): t["t"] for t in trades})
-    pipe.zremrangebyscore(k, "-inf", time.time() - KEEP)
-    pipe.expire(k, KEEP)
-    pipe.execute()
+    k, n, cut = key(venue, ident), nkey(venue, ident), time.time() - KEEP
+    members = {json.dumps(t, sort_keys=True, separators=(",", ":")): t["t"] for t in trades}
+    members = {m: t for m, t in members.items() if t > cut}
+    with _store_lock:                   # so that arrival numbers appear in order
+        pipe = r.pipeline()
+        for m, t in members.items():
+            pipe.zadd(k, {m: t}, nx=True)
+        added = [m for m, new in zip(members, pipe.execute()) if new]
+        # Numbered from the clock, so they go on rising if Redis is emptied.
+        last = r.zrange(n, -1, -1, withscores=True)
+        first = max(int(time.time() * 1000), int(last[0][1]) + 1 if last else 0)
+        old = r.zrangebyscore(k, "-inf", cut)
+        pipe = r.pipeline()
+        if added:
+            pipe.zadd(n, {m: first + i for i, m in enumerate(added)})
+        for i in range(0, len(old), 1000):
+            pipe.zrem(n, *old[i:i + 1000])
+        pipe.zremrangebyscore(k, "-inf", cut)
+        pipe.expire(k, KEEP)
+        pipe.expire(n, KEEP)
+        pipe.execute()
+
+
+def nkey(venue, ident):
+    return f"{PREFIX}n:{venue}:{ident}"
+
+
+def _resume_from(venue, ident, now):
+    """Where a market opened now is read from: the last trade still held, or
+    START_BACK ago if there is none (or it is newer than that)."""
+    last = ratelimit.client().zrange(key(venue, ident), -1, -1, withscores=True)
+    held = last[0][1] if last and last[0][1] > now - KEEP else None
+    return now - START_BACK if held is None else held
+
+
+def _first_outcome_side(side, is_first):
+    """A Polymarket side in the first outcome's terms: buying the second
+    outcome is selling the first."""
+    if is_first or side not in ("BUY", "SELL"):
+        return side
+    return "SELL" if side == "BUY" else "BUY"
 
 
 def qkey(venue, ident):
@@ -128,21 +178,31 @@ def quotes_since(venue, ident, since):
     return [json.loads(x) for x in rows]
 
 
-def watch(venue, ident):
-    """Note that a page wants this market; start watching it if there is room.
+def watch(venue, ident, background=False):
+    """Note that a page wants this market; start watching it if there is room
+    -- if need be that of the market longest unasked for, past ROOM_AFTER.
     Returns (ok, message)."""
     now = time.time()
     with _lock:
         w = _watch.get((venue, ident))
         if w:
             w["asked"] = now
+            if not background:
+                w["front"] = now
             return True, w.get("error") or ""
-        same = sum(1 for (v, _) in _watch if v == venue)
+        same = [k for k in _watch if k[0] == venue]
         most = KALSHI_MOST if venue == "kalshi" else POLY_MOST
-        if same >= most:
+        if len(same) >= most:
+            oldest = min(same, key=lambda k: _watch[k]["asked"])
+            if now - _watch[oldest]["asked"] > ROOM_AFTER:
+                del _watch[oldest]
+                _books.pop(oldest, None)
+                _last_quote.pop(oldest, None)
+                same.remove(oldest)
+        if len(same) >= most:
             return False, (f"{most} {'Kalshi' if venue == 'kalshi' else 'Polymarket'} markets are"
                            " being watched already: close one of their pages first")
-        w = {"asked": now, "since": now, "error": ""}
+        w = {"asked": now, "front": 0.0 if background else now, "since": now, "alive": None, "error": ""}
         _books.pop((venue, ident), None)
         _last_quote.pop((venue, ident), None)
         if venue == "poly":
@@ -152,9 +212,9 @@ def watch(venue, ident):
                 return False, "no such market"
             w["tokens"] = json.loads(row[0]["tokens"] or "[]")
             w["yes"] = row[0]["yes_token_id"] or (w["tokens"][0] if w["tokens"] else None)
-            w["filled_to"] = now - START_BACK     # history read up to here
+            w["fills"] = [[_resume_from(venue, ident, now), now]]      # [from, to] to read from history
         else:
-            w["from"] = now - START_BACK
+            w["from"], w["holes"] = _resume_from(venue, ident, now), []
         _watch[(venue, ident)] = w
     _start()
     return True, ""
@@ -164,6 +224,36 @@ def trades_since(venue, ident, since):
     """[trade], oldest first, newer than `since` (unix seconds), from Redis."""
     rows = ratelimit.client().zrangebyscore(key(venue, ident), f"({since}", "+inf")
     return [json.loads(x) for x in rows]
+
+
+def trades_after(venue, ident, cursor, span=3600):
+    """(trades, next cursor, whether more wait) for a page that has seen
+    everything up to `cursor`, by order of arrival here. Cursor 0: a page that
+    has seen nothing, which gets the last `span` seconds, newest FEED_MOST."""
+    r = ratelimit.client()
+    n = nkey(venue, ident)
+    if not cursor:
+        last = r.zrange(n, -1, -1, withscores=True)     # before the trades: a repeat is dropped, a miss is not
+        return trades_since(venue, ident, time.time() - span)[-FEED_MOST:], int(last[0][1]) if last else 1, False
+    got = r.zrangebyscore(n, f"({cursor}", "+inf", start=0, num=FEED_MOST, withscores=True)
+    return ([json.loads(m) for m, _ in got], int(got[-1][1]) if got else int(cursor), len(got) == FEED_MOST)
+
+
+def stretches(venue, ident):
+    """[[from, to, "down" or "filling"]], unix seconds: where trades may be
+    missing -- no connection from then to now, or not read yet."""
+    now = time.time()
+    with _lock:
+        w = _watch.get((venue, ident))
+        if not w:
+            return []
+        out = [[lo, hi, "filling"] for lo, hi in w.get("holes", []) + w.get("fills", [])]
+        heard = w["alive"] or w["since"]
+        quiet = POLY_QUIET if venue == "poly" else (
+            KALSHI_QUIET if now - w["front"] < 15 else BACKGROUND_EVERY + KALSHI_QUIET)
+        if now - heard > quiet:
+            out.append([heard, now, "down"])
+    return out
 
 
 def status(venue, ident):
@@ -199,27 +289,56 @@ def _kalshi_get(params, path="/markets/trades"):
     return r.json()
 
 
+def _kalshi_trades(ident, lo, hi=None):
+    """(trades from `lo` on, up to `hi`, whether the list went further back
+    than the PAGES read). Kalshi lists newest first."""
+    got, cursor = [], None
+    for _ in range(PAGES):
+        params = {"ticker": ident, "min_ts": int(lo) - 1, "limit": 1000}
+        if hi is not None:
+            params["max_ts"] = int(hi) + 1
+        if cursor:
+            params["cursor"] = cursor
+        data = _kalshi_get(params)
+        for t in data.get("trades") or []:
+            ts = datetime.fromisoformat(t["created_time"].replace("Z", "+00:00")).timestamp()
+            got.append({"t": ts, "p": float(t["yes_price_dollars"]), "s": float(t["count_fp"]),
+                        "side": t.get("taker_side"), "id": t.get("trade_id")})
+        cursor = data.get("cursor")
+        if not cursor or not data.get("trades"):
+            return got, False
+    return got, True
+
+
+def _kalshi_read(ident, w):
+    """What is new, then one hole: the stretch a read that stopped at PAGES
+    left behind, closed from its newer end over the rounds that follow."""
+    got, more = _kalshi_trades(ident, w["from"])
+    _store("kalshi", ident, got)
+    if got:
+        lo, oldest = w["from"], min(t["t"] for t in got)
+        w["from"] = max(w["from"], max(t["t"] for t in got))
+        if more and oldest > lo:
+            w["holes"].append([lo, oldest])
+    if w["holes"] and not more:
+        lo, hi = w["holes"].pop()
+        got, more = _kalshi_trades(ident, lo, hi)
+        _store("kalshi", ident, got)
+        oldest = min((t["t"] for t in got), default=lo)
+        if more and lo < oldest < hi - 1:
+            w["holes"].append([lo, oldest])
+
+
 def _kalshi_round():
+    now = time.time()
     with _lock:
-        todo = [(ident, w) for (v, ident), w in _watch.items() if v == "kalshi"]
+        todo = [(ident, w) for (v, ident), w in _watch.items() if v == "kalshi"
+                and (now - w["front"] < 15 or now - w.get("read", 0) >= BACKGROUND_EVERY)]
     for ident, w in todo:
+        w["read"] = now
         try:
-            got, cursor, pages = [], None, 0
-            while pages < 5:
-                params = {"ticker": ident, "min_ts": int(w["from"]) - 1, "limit": 1000}
-                if cursor:
-                    params["cursor"] = cursor
-                data = _kalshi_get(params)
-                for t in data.get("trades") or []:
-                    ts = datetime.fromisoformat(t["created_time"].replace("Z", "+00:00")).timestamp()
-                    got.append({"t": ts, "p": float(t["yes_price_dollars"]), "s": float(t["count_fp"]),
-                                "side": t.get("taker_side"), "id": t.get("trade_id")})
-                cursor, pages = data.get("cursor"), pages + 1
-                if not cursor or not data.get("trades"):
-                    break
-            _store("kalshi", ident, got)
-            if got:
-                w["from"] = max(w["from"], max(t["t"] for t in got))
+            _kalshi_read(ident, w)
+            w["alive"] = time.time()
             # The book: YES bids as listed; a NO bid at p is a YES ask at 1 - p.
             ob = (_kalshi_get({"depth": BOOK_DEPTH}, f"/markets/{ident}/orderbook")
                   .get("orderbook_fp") or {})
@@ -232,15 +351,15 @@ def _kalshi_round():
 
 
 def _poly_fill():
-    """Each newly opened Polymarket market's trades from START_BACK before it
-    was opened, from the venue's trade list (newest first, ~7 minutes behind):
-    read again each round until it reaches the opening, or for FILL_FOR."""
+    """Each Polymarket fill read from the venue's trade list (newest first,
+    ~7 minutes behind), again each time until the list has got past it: its
+    newest trade is later, or FILL_FOR has gone by since."""
     now = time.time()
     with _lock:
-        todo = [(ident, w) for (v, ident), w in _watch.items()
-                if v == "poly" and w["filled_to"] < w["since"] and now - w["since"] < FILL_FOR]
-    for ident, w in todo:
+        todo = [(ident, w, list(w["fills"])) for (v, ident), w in _watch.items() if v == "poly" and w["fills"]]
+    for ident, w, fills in todo:
         got, newest = [], None
+        start = min(lo for lo, _ in fills)
         try:
             cursor = None
             while True:
@@ -248,19 +367,41 @@ def _poly_fill():
                 for t in page:
                     ts = int(t["timestamp"])
                     newest = ts if newest is None else max(newest, ts)
-                    if w["filled_to"] < ts < w["since"]:
-                        p = float(t["price"])
-                        got.append({"t": float(ts), "p": p if str(t["token_id"]) == str(w["yes"])
-                                    else round(1 - p, 6), "s": float(t["size"]), "side": t.get("side"),
+                    if any(lo < ts < hi for lo, hi in fills):
+                        p, first = float(t["price"]), str(t["token_id"]) == str(w["yes"])
+                        got.append({"t": float(ts), "p": p if first else round(1 - p, 6), "s": float(t["size"]),
+                                    "side": _first_outcome_side(t.get("side"), first),
                                     "id": f"{t.get('transaction_hash')}-{t['token_id']}-{t['size']}"})
-                if not cursor or not page or int(page[-1]["timestamp"]) < w["filled_to"]:
+                if not cursor or not page or int(page[-1]["timestamp"]) < start:
                     break
         except Exception:
             continue
         _store("poly", ident, got)
-        if newest is not None:
-            # Everything before the newest listed trade is in the list now.
-            w["filled_to"] = max(w["filled_to"], min(float(newest) - 1, w["since"]))
+        with _lock:
+            w["fills"] = [f for f in w["fills"] if f not in fills
+                          or not (now - f[1] > FILL_FOR or (newest is not None and newest > f[1]))]
+
+
+def _poly_connected(idents):
+    """A connection is up: what each market missed since it was last heard
+    from becomes a fill."""
+    now = time.time()
+    with _lock:
+        for ident in idents:
+            w = _watch.get(("poly", ident))
+            if w:
+                heard = w["alive"] or w["since"]
+                if now - heard > 1:
+                    w["fills"].append([heard, now])
+                w["alive"] = now
+
+
+def _poly_alive(idents):
+    now = time.time()
+    with _lock:
+        for ident in idents:
+            if ("poly", ident) in _watch:
+                _watch[("poly", ident)]["alive"] = now
 
 
 def _kalshi_loop():
@@ -299,7 +440,8 @@ async def _poly_session(subs):
     async with websockets.connect(POLY_WS, **kwargs) as ws:
         await ws.send(json.dumps({"assets_ids": list(token_to), "type": "market"}))
         _poly_error("")
-        last_ping = time.time()
+        last_ping, connected = time.time(), False
+        heard = time.time()
         while True:
             if _poly_subscriptions().keys() != subs.keys():
                 return
@@ -309,7 +451,15 @@ async def _poly_session(subs):
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=2)
             except asyncio.TimeoutError:
+                if time.time() - heard > POLY_QUIET:    # dead without saying so: not even PONGs
+                    raise ConnectionError("silent")
                 continue
+            heard = time.time()
+            if connected:
+                _poly_alive(subs)
+            else:
+                connected = True
+                _poly_connected(subs)
             if raw.strip() in ("PONG", "[]"):
                 continue
             msg = json.loads(raw)
@@ -341,7 +491,8 @@ async def _poly_session(subs):
                 p = float(e["price"])
                 t = int(e["timestamp"]) / 1000
                 _store("poly", ident, [{"t": t, "p": p if is_yes else round(1 - p, 6), "s": float(e["size"]),
-                                        "side": e.get("side"), "id": f"{e['asset_id'][-8:]}-{e['timestamp']}-{e['price']}-{e['size']}"}])
+                                        "side": _first_outcome_side(e.get("side"), is_yes),
+                                        "id": f"{e['asset_id'][-8:]}-{e['timestamp']}-{e['price']}-{e['size']}"}])
 
 
 def _poly_loop():

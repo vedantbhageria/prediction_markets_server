@@ -4720,6 +4720,8 @@ LIVE_PAGE = """
  .err { color: var(--bad); }
  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); margin-right: 6px; vertical-align: middle; }
  .live-dot.on { background: var(--ok); }
+ .band { display: inline-block; width: 14px; height: 10px; margin: 0 5px 0 12px; vertical-align: -1px; border-radius: 2px; box-sizing: border-box; }
+ .band:first-child { margin-left: 0; }
  @media (max-width: 900px) { .lv-grid { grid-template-columns: 1fr; } .tape { max-height: 300px; } canvas { height: 340px; } }
  .lv-busy { margin: 12px 0; }
  .busy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
@@ -4737,7 +4739,7 @@ LIVE_PAGE = """
   on the right. <b>Compare with</b> a second market draws both as lines on one time axis; tick <b>1 &minus; p</b> to
   turn a line round (a Polymarket match is often priced as the other player). Kalshi's trades are read from its trade
   list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
-  A market is followed while this page is open and for two minutes after; its trades are kept for two hours and then
+  A market is followed while this page is open, in a hidden tab too (read every 10 seconds then), and for up to ten minutes after; its trades are kept for two hours and then
   dropped. Prices are the YES side (Polymarket: the market's first outcome). The <b>order book</b> on the right is
   the YES side's bids and asks now (Kalshi's read every 2 seconds, Polymarket's pushed as it changes); the chart's
   dashed lines are the best bid (green) and best ask (red) over time.</p>
@@ -4795,6 +4797,10 @@ LIVE_PAGE = """
     <div class="tape"><table><thead><tr><th>time</th><th>side</th><th>price</th><th>size</th></tr></thead><tbody id="tape"></tbody></table></div>
   </div>
 </div>
+<div class="bar"><span class="band" style="background:rgba(214,64,58,.45)"></span>no connection
+  <span class="band" style="background:rgba(217,164,0,.45)"></span>connected, this stretch is still filling in
+  <span class="band" style="border:1px solid var(--line)"></span>connected: an empty stretch had no trades
+  &middot; dashed <span style="color:#cc3d3d">red</span> best ask, <span style="color:#1a9c5b">green</span> best bid</div>
 <div class="bar" id="note"></div>
 {% else %}
 <p class="help" style="margin-top:14px">No market picked yet.</p>
@@ -4841,7 +4847,7 @@ LIVE_PAGE = """
   // ---- the feeds: one per market ----
   var COL = ['--ln-a', '--ln-b'], two = MS.length > 1;
   if (two) document.getElementById('cv').classList.add('two');
-  MS.forEach(function (m) { m.trades = []; m.last = 0; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = '';
+  MS.forEach(function (m) { m.trades = []; m.cursor = 0; m.ids = {}; m.busy = false; m.down = 0; m.heard = Date.now() / 1000; m.gaps = []; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = '';
                             m.book = null; m.quotes = []; m.qlast = 0; });
   var step = 5, win = 900, cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   var tip = document.getElementById('tip'), geom = null, seen = false;
@@ -4853,31 +4859,57 @@ LIVE_PAGE = """
   function price(m, p) { return m.inv ? 1 - p : p; }
 
   function poll() {
+    var again = false;
     Promise.all(MS.map(function (m) {
-      return fetch('/live/feed?ticker=' + encodeURIComponent(m.id) + '&since=' + m.last + '&qsince=' + m.qlast)
+      if (m.busy) return [];                        // one question at a time: two at once get the same trades
+      m.busy = true;
+      var ctl = m.ctl = new AbortController(), late = setTimeout(function () { ctl.abort(); }, 15000);
+      return fetch('/live/feed?ticker=' + encodeURIComponent(m.id) + '&cursor=' + m.cursor + '&qsince=' + m.qlast +
+                   (document.hidden ? '&bg=1' : ''), {signal: ctl.signal})
         .then(function (r) { return r.json(); })
         .then(function (d) {
-          m.ok = d.ok; m.msg = d.message || ''; m.error = d.error || ''; m.since = d.watching_since;
+          m.down = 0; m.heard = Date.now() / 1000; m.gaps = d.stretches || []; m.ok = d.ok; m.msg = d.message || ''; m.error = d.error || ''; m.since = d.watching_since;
           if (d.ok) m.book = d.book || null;
           if (d.ok && d.quotes && d.quotes.length) {
-            m.quotes = m.quotes.concat(d.quotes);
-            m.qlast = d.quotes[d.quotes.length - 1].t;
+            // In time order and once each, or the bid and ask lines run back on themselves.
+            m.quotes = m.quotes.concat(d.quotes.filter(function (q) { return q.t > m.qlast; }));
+            m.quotes.sort(function (a, b) { return a.t - b.t; });
+            m.qlast = m.quotes[m.quotes.length - 1].t;
             var qcut = Date.now() / 1000 - 3600;
             if (m.quotes[0].t < qcut) {
               var keep = m.quotes.filter(function (q) { return q.t >= qcut; }), before = m.quotes.filter(function (q) { return q.t < qcut; });
               m.quotes = (before.length ? [before[before.length - 1]] : []).concat(keep);
             }
           }
-          if (!d.ok || !d.trades.length) return [];
-          m.trades = m.trades.concat(d.trades);
-          m.last = d.trades[d.trades.length - 1].t;
+          if (!d.ok) return [];
+          m.cursor = d.cursor;
+          if (d.more) again = true;
           var cut = Date.now() / 1000 - 3600;
-          if (m.trades[0].t < cut) m.trades = m.trades.filter(function (t) { return t.t >= cut; });
-          return d.trades.map(function (t) { return {m: m, t: t}; });
-        }).catch(function () { m.ok = false; m.msg = 'the viewer did not answer; trying again'; return []; });
+          var add = d.trades.filter(function (t) {
+            if (t.t < cut || m.ids[t.id]) return false;
+            return m.ids[t.id] = true; });
+          if (!add.length) return [];
+          var newest = m.trades.length ? m.trades[m.trades.length - 1].t : 0;
+          m.late = add.some(function (t) { return t.t < newest; });      // filled in behind what is shown
+          m.trades = m.trades.concat(add);
+          m.trades.sort(function (a, b) { return a.t - b.t; });
+          if (m.trades[0].t < cut) {
+            m.trades = m.trades.filter(function (t) { if (t.t >= cut) return true; delete m.ids[t.id]; return false; });
+          }
+          return add.map(function (t) { return {m: m, t: t}; });
+        }).catch(function () { 
+          // A short drop is ridden out: nothing is lost, the next answer brings what came meanwhile.
+          if (m.ctl === ctl) { m.down = m.down || Date.now();
+            if (Date.now() - m.down > 10000) { m.ok = false; m.msg = 'no answer from the server for ' +
+              Math.round((Date.now() - m.down) / 1000) + ' s; trying again (what came meanwhile will fill in)'; } }
+          return []; })
+        .then(function (x) { clearTimeout(late); if (m.ctl === ctl) m.busy = false; return x; });
     })).then(function (fresh) {
+      if (again) setTimeout(poll, 50);              // more is waiting than one answer holds
       var all = [].concat.apply([], fresh).sort(function (a, b) { return a.t.t - b.t.t; });
-      if (all.length) tape(all);
+      if (document.hidden) return;                  // kept; drawn when the tab is looked at
+      if (MS.some(function (m) { return m.late || m.unshown; })) retape();
+      else if (all.length) tape(all);
       books(); stats(); draw();
       if (!seen) { seen = true; note(); }
     });
@@ -4937,10 +4969,19 @@ LIVE_PAGE = """
         bids.map(function (x) { return row(x, 'bid'); }).join('') + '</div>';
     }).join('');
   }
-  function tape(fresh) {
+  // The tape again from what is held: for trades that belong further down.
+  function retape() {
+    var all = [];
+    MS.forEach(function (m) { m.late = m.unshown = false;
+      m.trades.slice(-300).forEach(function (t) { all.push({m: m, t: t}); }); });
+    document.getElementById('tape').innerHTML = '';
+    tape(all.sort(function (a, b) { return a.t.t - b.t.t; }), 300);
+    document.querySelectorAll('#tape tr.new').forEach(function (r) { r.className = ''; });
+  }
+  function tape(fresh, most) {
     var body = document.getElementById('tape');
     body.querySelectorAll('tr.new').forEach(function (r) { r.className = ''; });
-    body.insertAdjacentHTML('afterbegin', fresh.slice(-80).reverse().map(function (x) {
+    body.insertAdjacentHTML('afterbegin', fresh.slice(-(most || 80)).reverse().map(function (x) {
       var t = x.t, side = (t.side || '').toLowerCase(), cls = side === 'buy' || side === 'yes' ? 'buy' : side === 'sell' || side === 'no' ? 'sell' : '';
       var i = MS.indexOf(x.m);
       return '<tr class="new"><td>' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + clock(t.t * 1000) +
@@ -4974,7 +5015,9 @@ LIVE_PAGE = """
     cur = {sets: sets};
     ctx.clearRect(0, 0, w, h);
     ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
-    if (hi < lo) { ctx.textAlign = 'center'; ctx.fillText('waiting for trades\\u2026', w / 2, h / 2); return; }
+    bands(from, to, now);
+    if (hi < lo) { ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
+      ctx.fillText(cur.state === 'down' ? 'no connection' : cur.state === 'filling' ? 'filling in\\u2026' : 'connected, no trades', w / 2, h / 2); return; }
     var pd = Math.max((hi - lo) * 0.1, 0.005); lo = Math.max(0, lo - pd); hi = Math.min(1, hi + pd);
     function X(sec) { return geom.left + (sec - from) / (to - from) * geom.plotW; }
     function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.priceH; }
@@ -5055,6 +5098,28 @@ LIVE_PAGE = """
       ctx.stroke(); ctx.setLineDash([]);
     }
   }
+  // Where "no trades" does not mean quiet: red, no connection; amber, not read yet.
+  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)'};
+  function bands(from, to, now) {
+    var all = [];
+    MS.forEach(function (m) {
+      m.gaps.forEach(function (g) { all.push(g); });
+      if (now - m.heard > 5) all.push([m.heard, now, 'down']);      // this page has had no answer
+    });
+    cur.state = '';
+    ['filling', 'down'].forEach(function (kind) {
+      ctx.fillStyle = BAND[kind];
+      all.forEach(function (g) {
+        if (g[2] !== kind) return;
+        var a = Math.max(g[0], from), b = Math.min(g[1], now);
+        if (b <= a) return;
+        cur.state = kind;
+        var x0 = geom.left + (a - from) / (to - from) * geom.plotW, x1 = geom.left + (b - from) / (to - from) * geom.plotW;
+        ctx.fillRect(x0, geom.top, Math.max(2, x1 - x0), geom.h - 26 - geom.top);
+      });
+    });
+    ctx.fillStyle = C('--faint');
+  }
   // The best-price changes since `from`, led by the one in force at `from`.
   function quoteSteps(m, from) {
     var out = [], before = null;
@@ -5109,7 +5174,21 @@ LIVE_PAGE = """
   window.addEventListener('resize', function () { draw(); });
   window.addEventListener('themechange', function () { draw(); });
   poll();
-  setInterval(function () { if (!document.hidden) poll(); }, 2000);
+  // Hidden tabs' timers are slowed to one a minute by browsers; a worker's are
+  // not, so it keeps the time and trades go on filling in behind other tabs.
+  var beat = 0;
+  function tick() { beat += 1; if (!document.hidden || beat % 5 === 0) poll(); }
+  try {
+    var worker = new Worker(URL.createObjectURL(new Blob(['setInterval(function () { postMessage(0); }, 2000);'])));
+    worker.onmessage = tick;
+    worker.onerror = function () { worker.terminate(); setInterval(tick, 2000); };
+  } catch (e) { setInterval(tick, 2000); }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) return;
+    // A question left hanging while away is dropped, not waited for.
+    MS.forEach(function (m) { m.unshown = true; if (m.busy) { var c = m.ctl; m.ctl = null; m.busy = false; c.abort(); } });
+    retape(); books(); stats(); draw(); poll();
+  });
   setInterval(function () { if (!document.hidden) draw(); }, 1000);     // the axis moves on between trades
 })();
 </script>
@@ -5238,15 +5317,16 @@ def pairs_page():
 
 @app.route("/live/feed")
 def live_feed():
-    """Trades newer than ?since= (unix seconds) for ?ticker=; asking keeps the market followed."""
+    """Trades for ?ticker= that arrived after ?cursor= (from the last answer; 0 for
+    the last hour). Asking keeps the market followed; ?bg=1 is a hidden tab."""
     import livetrades
     ident = (request.args.get("ticker") or "").strip()
     venue = "poly" if ident.startswith("0x") else "kalshi"
     try:
-        since = max(float(request.args.get("since") or 0), time.time() - 3600)
+        cursor = max(int(request.args.get("cursor") or 0), 0)
     except ValueError:
-        since = time.time() - 3600
-    ok, message = livetrades.watch(venue, ident)
+        cursor = 0
+    ok, message = livetrades.watch(venue, ident, background=request.args.get("bg") == "1")
     if not ok:
         return jsonify({"ok": False, "message": message, "trades": []})
     try:
@@ -5254,9 +5334,11 @@ def live_feed():
     except ValueError:
         qsince = time.time() - 3600
     st = livetrades.status(venue, ident)
-    return jsonify({"ok": True, "trades": livetrades.trades_since(venue, ident, since)[-5000:],
+    trades, cursor, more = livetrades.trades_after(venue, ident, cursor)
+    return jsonify({"ok": True, "trades": trades, "cursor": cursor, "more": more,
                     "book": livetrades.book(venue, ident),
                     "quotes": livetrades.quotes_since(venue, ident, qsince)[-5000:],
+                    "stretches": livetrades.stretches(venue, ident),
                     "watching_since": st["watching_since"], "error": st["error"]})
 
 
