@@ -612,6 +612,8 @@ PM_CSS = """ .linkbox { line-height: 1.6; }
  .vb { display: inline-block; width: 15px; height: 15px; line-height: 15px; text-align: center; border-radius: 3px; font-size: 9.5px;
        font-weight: 700; color: #fff; margin-right: 6px; vertical-align: 1px; flex: none; }
  .vb.k { background: #2a6099; } .vb.p { background: #99542a; }
+ table.gt td.pof, table.gt th.pof { text-align: left; font-size: 9.5px; color: var(--faint); max-width: 150px; overflow: hidden; text-overflow: ellipsis; padding-left: 4px; }
+ .pof1 { font-size: 11px; font-weight: 500; color: var(--muted); display: inline-block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
  .card2 { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
  .btn2 { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13px;
          padding: 5px 12px; cursor: pointer; white-space: nowrap; } .btn2:hover { border-color: var(--accent); color: var(--accent); }
@@ -4585,7 +4587,7 @@ var BOOT = {{ boot|tojson }};
     candles(t.ticker, t.interval).then(function (d) {
       if (byId(S.active) !== t) return;
       if (!d.bars.length) { status.textContent = 'no trades in this market’s history'; return; }
-      document.getElementById('cstats').innerHTML = summary(d.bars);
+      document.getElementById('cstats').innerHTML = summary(d.bars) + (d.p ? kv('p is', '<span class="pof1">' + esc(d.p) + '</span>') : '');
       show(t, function (T, el) {
         var box = document.getElementById('ind'), ch = T.one(el, d.bars, ind);
         box.innerHTML = T.INDICATORS.map(function (x) {
@@ -4733,11 +4735,12 @@ var BOOT = {{ boot|tojson }};
   function renderMerged(t) {
     if (t.interval === '5s') t.interval = 'auto';     // tabs saved before 5-second bars were taken out
     panel.innerHTML =
-      '<div class="work"><div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th>last</th><th>change</th><th>low</th><th>high</th><th>bars</th>' +
+      '<div class="work"><div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th class="pof" title="what p is the price of, before any 1 &minus; p">p is</th><th>last</th><th>change</th><th>low</th><th>high</th><th>bars</th>' +
       '<th class="c" title="draw it as 1 minus its price">1 &minus; p</th><th class="c" title="count it in the sum">&Sigma;</th><th></th></tr></thead><tbody>' +
       t.items.map(function (it, i) {
         return '<tr><td class="l" title="' + esc(it.title + '  ' + it.ticker) + '"><span class="sw" style="background:var(' + COLS[i] + ')"></span>' + PM.badge(it.venue) +
           '<a href="/table/' + (it.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(it.ticker) + '">' + esc(it.title) + (it.sub ? ' <i>' + esc(it.sub) + '</i>' : '') + '</a></td>' +
+          '<td class="pof" id="po' + i + '"></td>' +
           ['px', 'ch', 'lo', 'hi', 'nb'].map(function (k) { return '<td class="' + k + '" id="' + k + i + '">&hellip;</td>'; }).join('') +
           '<td class="c"><input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') + ' aria-label="Turn this line round: 1 minus the price"></td>' +
           '<td class="c"><input type="checkbox" data-ins="' + i + '"' + (it.nosum ? '' : ' checked') + ' aria-label="Count this line in the sum"></td>' +
@@ -4794,6 +4797,7 @@ var BOOT = {{ boot|tojson }};
             if (!document.getElementById('px' + i)) return;
             var v = closes[i].map(function (p) { return it.invert ? 1 - p[1] : p[1]; }), a = v[0], z = v[v.length - 1], d = (z - a) * 100;
             var put = function (k, h) { document.getElementById(k + i).innerHTML = h; };
+            put('po', esc(ds[i].p || '')); document.getElementById('po' + i).title = 'p is the price of: ' + (ds[i].p || '');
             put('px', P(z)); put('ch', '<span class="' + (d > 0.05 ? 'up' : d < -0.05 ? 'dn' : '') + '">' + (d > 0.05 ? '+' : '') + d.toFixed(1) + '</span>');
             put('lo', P(Math.min.apply(null, v))); put('hi', P(Math.max.apply(null, v))); put('nb', v.length.toLocaleString());
             end = Math.max(end, closes[i][closes[i].length - 1][0]);
@@ -5263,12 +5267,13 @@ LIVE_PAGE = """
   function table() {
     var box = document.getElementById('stats');
     if (!box.firstChild) {
-      box.innerHTML = '<div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th>last</th><th>5 min</th><th>bid</th><th>ask</th>' +
+      box.innerHTML = '<div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th class="pof" title="what p is the price of, before any 1 &minus; p">p is</th><th>last</th><th>5 min</th><th>bid</th><th>ask</th>' +
         '<th>spread</th><th title="trades in the last minute">trades/min</th><th title="contracts or shares in the last minute">size/min</th><th>last trade</th>' +
         '<th class="c" title="draw it as 1 minus its price">1 &minus; p</th><th class="c" title="count it in the sum">&Sigma;</th><th></th></tr></thead><tbody>' +
         MS.map(function (m, i) {
           return '<tr id="r' + i + '"><td class="l" title="' + esc(m.title + (m.sub ? ' \u2014 ' + m.sub : '') + '  ' + m.id) + '"><span class="sw" style="background:var(' + COL[i] + ')"></span>' + PM.badge(m.venue) +
             '<a href="/table/' + (m.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(m.id) + '">' + esc(m.title) + (m.sub ? ' <i>' + esc(m.sub) + '</i>' : '') + '</a></td>' +
+            '<td class="pof" title="p is the price of: ' + esc(m.p) + '">' + esc(m.p) + '</td>' +
             ['px', 'mv', 'bd', 'ak', 'sp', 'tm', 'vm', 'lt'].map(function (k) { return '<td class="' + k + '" id="' + k + i + '"></td>'; }).join('') +
             '<td class="c"><input type="checkbox" class="inv" data-i="' + i + '"' + (m.inv ? ' checked' : '') + ' aria-label="Draw ' + esc(m.title) + ' as 1 minus its price"></td>' +
             '<td class="c"><input type="checkbox" class="ins" data-i="' + i + '" checked aria-label="Count ' + esc(m.title) + ' in the sum"></td>' +
@@ -5321,7 +5326,7 @@ LIVE_PAGE = """
       var q = quote(m);
       return '<div class="quote">' +
         '<span><span class="px">' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + (lt ? P(price(m, lt.p)) : '&ndash;') + '</span>' + moved(m, now) + '</span>' +
-        kv('bid', '<span class="up">' + (q.b != null ? P(q.b) : '&ndash;') + '</span>') + kv('ask', '<span class="dn">' + (q.a != null ? P(q.a) : '&ndash;') + '</span>') +
+        kv('p is', '<span class="pof1">' + esc(m.p) + '</span>') + kv('bid', '<span class="up">' + (q.b != null ? P(q.b) : '&ndash;') + '</span>') + kv('ask', '<span class="dn">' + (q.a != null ? P(q.a) : '&ndash;') + '</span>') +
         kv('spread', q.b != null && q.a != null ? ((q.a - q.b) * 100).toFixed(1) : '&ndash;') +
         kv('last minute', minute.length + ' <span style="font-weight:normal;color:var(--muted)">trades, ' + fmt(vol) + ' ' + (m.venue === 'poly' ? 'shares' : 'contracts') + '</span>') +
         kv('last trade', lt ? clock(lt.t * 1000) : '&ndash;') +
@@ -5610,6 +5615,7 @@ def live_page():
             m["title"] = m["title"] or ident
             if m["sub"].lower() in ("yes", "no") or m["sub"].lower() in m["title"].lower():
                 m["sub"] = ""
+            m["p"] = p_of(ident)
             ms.append(m)
     # ?inv=1,2: which of them (the first is 0) are drawn as 1 - p
     inv = [int(x) for x in (request.args.get("inv") or "").split(",") if x.isdigit() and int(x) < len(ms)]
@@ -5620,6 +5626,20 @@ def live_page():
 
 
 LIVE_MOST = 4           # markets on one Live page
+
+
+def p_of(ident):
+    """The outcome a market's price is the price of, before any 1 - p: Kalshi's
+    YES side, Polymarket's first listed outcome (livetrades and ondemand turn
+    every trade to it). "Yes" where the question is the whole of it."""
+    if ident.startswith("0x"):
+        found = db.query("SELECT raw->>'outcomes' AS o FROM poly_markets WHERE condition_id = %s", (ident,))
+        try:
+            return str(json.loads(found[0]["o"])[0])
+        except (IndexError, KeyError, TypeError, ValueError):
+            return ""
+    found = db.query("SELECT raw->>'yes_sub_title' AS o FROM kalshi_markets WHERE ticker = %s", (ident,))
+    return ((found[0]["o"] or "").strip() or "Yes") if found else ""
 BUSY_ROWS = 15
 
 
@@ -6117,7 +6137,7 @@ def visualise_data():
     return jsonify({"bars": bars, "interval": interval, "updating": state == "running",
                     "interval_label": dict(INTERVALS).get(interval, interval),
                     "source": len(h["rows"]), "partial": bool(h.get("partial")),
-                    "traded": len(bars)})
+                    "p": p_of(ident), "traded": len(bars)})
 
 
 # A full read of a venue's open markets takes minutes (Polymarket's ~8), so its
