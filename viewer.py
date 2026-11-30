@@ -27,7 +27,9 @@ import threading
 import time
 import zlib
 from datetime import datetime, timedelta, timezone
+from collections import OrderedDict
 from functools import lru_cache
+from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -340,8 +342,149 @@ GZIP_TYPES = {"text/html", "text/plain", "text/css", "text/csv", "text/javascrip
               "image/svg+xml"}
 
 
+# Pages whose making takes a while are kept, and shown again at once: for
+# `fresh` seconds as they are, then for `stale` more while a new copy is made
+# behind them. Reloading always makes a new one, and any change made through
+# the viewer (a review, a delete) empties the lot. Only pages that read and do
+# nothing else: a market's own page starts downloads, and /live, /status and
+# every feed are never kept.
+KEEP_PAGES = (  # path or prefix ending in *, fresh, stale
+    ("/pairs", 20, 280), ("/scan", 20, 280), ("/stake", 20, 100), ("/matching", 600, 3000), ("/nearby", 60, 240),
+    ("/stats", 60, 540), ("/table/kalshi_markets", 20, 280), ("/table/poly_markets", 20, 280),
+    ("/table/kalshi_events", 20, 280), ("/table/poly_events", 20, 280), ("/table/kalshi_series", 60, 540))
+KEEP_MOST, KEEP_BYTES = 200, 40 * 1024 * 1024
+NEVER_TAG = {"/live/feed"}
+WARM = ("/pairs?", "/scan?", "/table/kalshi_markets?dim=category", "/table/poly_markets?")
+WARM_EVERY, WARM_WHILE = 120, 1800      # seconds; while someone has looked at a page this recently
+_pages = OrderedDict()          # full path -> {"at", "body", "packed", "tag", "type"}
+_pages_lock = threading.Lock()
+_pages_made = set()             # being made again behind a stale copy
+_pages_turn = [0]               # goes up when emptied: a copy begun before that is not kept
+_looked_at = [0.0]
+
+
+def _keeps(path):
+    for name, fresh, stale in KEEP_PAGES:
+        if path == name:
+            return fresh, stale
+    return None
+
+
+def _keep(key, body, kind, turn):
+    entry = {"at": time.monotonic(), "body": body, "type": kind, "tag": _tag(body),
+             "packed": gzip.compress(body, 6) if len(body) >= 1024 else None}
+    with _pages_lock:
+        if turn != _pages_turn[0]:
+            return
+        _pages[key] = entry
+        _pages.move_to_end(key)
+        size = sum(len(e["body"]) + len(e["packed"] or b"") for e in _pages.values())
+        while _pages and (len(_pages) > KEEP_MOST or size > KEEP_BYTES):
+            _, old = _pages.popitem(last=False)
+            size -= len(old["body"]) + len(old["packed"] or b"")
+
+
+def _remake(key):
+    """Make a page again outside any request (no sign-in: the copy is only
+    ever given to someone who passed it)."""
+    turn = _pages_turn[0]
+    try:
+        with app.test_request_context(key):
+            response = app.make_response(app.dispatch_request())
+            if (response.status_code == 200 and not response.is_streamed
+                    and "no-store" not in response.headers.get("Cache-Control", "")):
+                _keep(key, response.get_data(), response.mimetype, turn)
+    except Exception as exc:
+        print(f"page {key[:80]} not remade: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        with _pages_lock:
+            _pages_made.discard(key)
+
+
+def forget_pages():
+    with _pages_lock:
+        _pages.clear()
+        _pages_turn[0] += 1
+
+
+def keep_warm(stop):
+    """The slow pages made ready, while someone is about."""
+    while not stop.wait(WARM_EVERY):
+        if time.monotonic() - _looked_at[0] < WARM_WHILE and _looked_at[0]:
+            for key in WARM:
+                _remake(key)
+
+
+def _tag(body):
+    return 'W/"' + hashlib.sha256(body).hexdigest()[:20] + '"'
+
+
+def _prefetching():
+    return "prefetch" in (request.headers.get("Sec-Purpose") or request.headers.get("Purpose") or "").lower()
+
+
+@app.before_request
+def serve_kept():
+    if request.method != "GET":
+        return None
+    if not _prefetching() and request.path not in NEVER_TAG:
+        _looked_at[0] = time.monotonic()
+    rule = _keeps(request.path)
+    request.keep_turn = _pages_turn[0]
+    if not rule:
+        return None
+    asked = request.headers.get("Cache-Control", "").lower()
+    if "no-cache" in asked or "max-age=0" in asked:         # a reload
+        return None
+    key = request.full_path
+    with _pages_lock:
+        entry = _pages.get(key)
+        if not entry:
+            return None
+        age = time.monotonic() - entry["at"]
+        if age > rule[0] + rule[1]:
+            return None
+        _pages.move_to_end(key)
+        again = age > rule[0] and key not in _pages_made
+        if again:
+            _pages_made.add(key)
+    if again:
+        threading.Thread(target=_remake, args=(key,), daemon=True).start()
+    packed = entry["packed"] if "gzip" in request.headers.get("Accept-Encoding", "").lower() else None
+    response = Response(packed or entry["body"], mimetype=entry["type"])
+    if packed:
+        response.headers["Content-Encoding"] = "gzip"
+    response.headers["ETag"] = entry["tag"]
+    response.headers["X-Kept"] = str(int(age))
+    return response
+
+
 @app.after_request
 def gzip_response(response):
+    if request.method not in ("GET", "HEAD", "OPTIONS") and response.status_code < 400:
+        forget_pages()
+    if request.path in NEVER_TAG:
+        response.headers.setdefault("Cache-Control", "no-store")
+    elif (request.method == "GET" and response.status_code == 200 and not response.is_streamed
+          and not response.direct_passthrough and response.mimetype in GZIP_TYPES
+          and "Set-Cookie" not in response.headers):
+        # Asked again and nothing has changed: "304, use yours" instead of the page.
+        if "Cache-Control" not in response.headers:
+            # A page fetched ahead (a pointer over its link) may be used for a few
+            # seconds without asking; everything else is always asked about.
+            response.headers["Cache-Control"] = "private, max-age=15" if _prefetching() else "private, no-cache"
+        response.vary.add("Cookie")
+        if "ETag" not in response.headers:
+            body = response.get_data()
+            response.headers["ETag"] = _tag(body)
+            if (_keeps(request.path) and "no-store" not in response.headers["Cache-Control"]
+                    and len(body) < 4 * 1024 * 1024):
+                _keep(request.full_path, body, response.mimetype, getattr(request, "keep_turn", -1))
+        if response.headers["ETag"] in (request.headers.get("If-None-Match") or ""):
+            response.set_data(b"")
+            response.status_code = 304
+            response.headers.pop("Content-Encoding", None)
+            return response
     if (response.status_code != 200 or response.is_streamed or response.direct_passthrough
             or response.mimetype not in GZIP_TYPES or "Content-Encoding" in response.headers):
         return response
@@ -704,6 +847,28 @@ document.addEventListener('DOMContentLoaded', function () {
     box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 200); });
   });
 });
+// A page is fetched ahead when the pointer rests on its link in the top bar, so
+// the click shows it at once. Only pages that read and do nothing else.
+document.addEventListener('DOMContentLoaded', function () {
+  var nav = document.querySelector('.pm-nav'), done = {}, timer = null;
+  if (!nav || (navigator.connection && navigator.connection.saveData)) return;
+  function ahead(a) {
+    var path = a.getAttribute('href');
+    var ok = ['/pairs', '/scan', '/stake', '/stats', '/log', '/docs', '/table/kalshi_markets'].indexOf(path.split('?')[0]) >= 0;
+    if (!ok || a.classList.contains('on')) return;
+    if (done[path] && Date.now() - done[path] < 15000) return;
+    done[path] = Date.now();
+    var l = document.createElement('link'); l.rel = 'prefetch'; l.href = path;
+    l.onload = l.onerror = function () { l.remove(); };
+    document.head.appendChild(l);
+  }
+  nav.addEventListener('pointerover', function (e) {
+    var a = e.target.closest('a'); if (!a) return;
+    clearTimeout(timer); timer = setTimeout(function () { ahead(a); }, 80);
+  });
+  nav.addEventListener('pointerout', function () { clearTimeout(timer); });
+  nav.addEventListener('touchstart', function (e) { var a = e.target.closest('a'); if (a) ahead(a); }, {passive: true});
+});
 // When collection has fallen behind, say so in one quiet line under the top bar.
 document.addEventListener('DOMContentLoaded', function () {
   var top = document.querySelector('.pm-top');
@@ -735,6 +900,64 @@ def static_js():
     return Response(PM_JS, mimetype="text/javascript",
                     headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
+
+# The chart library and its adapter: files, not strings (web/), read again when
+# they change, so a deploy that touches only them needs no restart. A page
+# loads them only when it draws a chart with them.
+WEB = Path(__file__).resolve().parent / "web"
+WEB_FILES = ("lightweight-charts.js", "tv.js")
+_web = {}
+
+
+def _web_file(name):
+    """(body, gzipped, version) of a file in web/."""
+    path = WEB / name
+    stamp = path.stat().st_mtime_ns
+    hit = _web.get(name)
+    if not hit or hit[0] != stamp:
+        body = path.read_bytes()
+        hit = _web[name] = (stamp, body, gzip.compress(body, 9), hashlib.sha256(body).hexdigest()[:10])
+    return hit[1:]
+
+
+@app.route("/static/web/<name>")
+def static_web(name):
+    if name not in WEB_FILES:
+        return Response("no such file", 404)
+    body, packed, _ = _web_file(name)
+    headers = {"Cache-Control": "private, max-age=31536000, immutable", "Vary": "Accept-Encoding"}
+    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        return Response(packed, mimetype="text/javascript", headers={**headers, "Content-Encoding": "gzip"})
+    return Response(body, mimetype="text/javascript", headers=headers)
+
+
+def tv_loader():
+    """The script that defines pmTV(): a promise of window.PMTV, loading the
+    library the first time it is asked for."""
+    urls = [f"/static/web/{n}?v={_web_file(n)[2]}" for n in WEB_FILES]
+    return Markup("""<script>
+(function () {
+  var asked = null;
+  function load(src) { return new Promise(function (ok, no) {
+    var s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = function () { no(new Error('the chart library did not load')); };
+    document.head.appendChild(s); }); }
+  window.pmTV = function () {
+    if (!asked) asked = load(%s).then(function () { return load(%s); }).then(function () { return window.PMTV; });
+    asked.catch(function () { asked = null; });
+    return asked;
+  };
+})();
+</script>
+<style>
+ .tv { position: relative; height: 480px; } .tv.two { height: 560px; }
+ .tv-legend { position: absolute; left: 8px; top: 6px; z-index: 3; font-size: 12px; color: var(--muted); pointer-events: none;
+              max-width: calc(100%% - 80px); font-variant-numeric: tabular-nums; }
+ .tv-legend b { color: var(--ink); font-weight: 600; } .tv-legend span b { color: inherit; }
+ @media (max-width: 900px) { .tv, .tv.two { height: 360px; } }
+</style>""" % (json.dumps(urls[0]), json.dumps(urls[1])))
+
+
+app.jinja_env.globals["tv_loader"] = tv_loader
 
 app.jinja_env.globals["THEME"] = ("""<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
@@ -3566,7 +3789,9 @@ def matching_feed():
         with db.cursor() as cur:
             rows, me = S.similar(cur, ident, MATCH_POOL, venue, status, max_cosine, weights=weights)
     except ApiError as exc:
-        return jsonify({"rows": [], "error": exc.message})
+        answer = jsonify({"rows": [], "error": exc.message})
+        answer.headers["Cache-Control"] = "no-store"
+        return answer
     # Only what the panel shows or weighs.
     return jsonify({"rows": [{
         **{k: r[k] for k in MATCH_FIELDS}, "level_cost": S._level_cost(me, r["level"]),
@@ -4138,6 +4363,7 @@ VISUALISE_PAGE = """
 </style>
 
 {{ topbar('charts') }}
+{{ tv_loader() }}
 <main class="pm-main">
 <div class="pm-head"><h1>Charts</h1><span class="sub">one market per tab; merge two tabs to compare them</span></div>
 <p class="help">Type words from a market's title, a Kalshi ticker or a Polymarket condition id and pick a match:
@@ -4220,7 +4446,33 @@ var BOOT = {{ boot|tojson }};
     return badge('x') + '<span class="t">' + esc(short(t.items[0].title, 20)) + ' &amp; ' + esc(short(t.items[1].title, 20)) + '</span>';
   }
 
+  // Which chart draws the tabs: TradingView's library (with indicators), or the page's own.
+  var kind = 'tv', ind = {};
+  try { kind = localStorage.getItem('pm-chart-kind') || 'tv'; ind = JSON.parse(localStorage.getItem('pm-chart-ind') || '{}') || {}; } catch (e) {}
+  if (kind === 'tv') window.pmTV().catch(function () {});       // on its way while the candles are
+  function clearChart() { if (current && current.destroy) current.destroy(); current = null; }
+  function kindBox() {
+    document.getElementById('kind').addEventListener('change', function (e) {
+      kind = e.target.value; try { localStorage.setItem('pm-chart-kind', kind); } catch (x) {} render(); });
+  }
+  // The chart for this tab: tv(PMTV, element) if TradingView's is chosen and loads, else classic().
+  function show(t, tv, classic) {
+    function own(why) {
+      document.getElementById('tv').style.display = 'none'; document.getElementById('cv').style.display = 'block';
+      current = classic(document.getElementById('cv'), document.getElementById('tip'));
+      if (why) document.getElementById('status').insertAdjacentHTML('beforeend', ' &middot; <span class="err">' + esc(why) + '; the classic chart is shown</span>');
+    }
+    if (kind !== 'tv') { own(); return Promise.resolve(); }
+    return window.pmTV().then(function (T) {
+      if (byId(S.active) !== t || !document.getElementById('tv')) return;
+      clearChart();
+      document.getElementById('cv').style.display = 'none'; document.getElementById('tv').style.display = 'block';
+      current = tv(T, document.getElementById('tv'));
+    }).catch(function (e) { if (byId(S.active) === t) own(e.message); });
+  }
+
   function render() {
+    clearChart();
     tabsEl.innerHTML = S.tabs.map(function (t) {
       return '<span class="tab' + (t.id === S.active ? ' on' : '') + '" data-id="' + t.id + '" role="tab" tabindex="0"' +
         ' title="' + esc(t.type === 'm' ? t.title + (t.sub ? ' \\u2014 ' + t.sub : '') + ' (' + t.ticker + ')' :
@@ -4307,8 +4559,13 @@ var BOOT = {{ boot|tojson }};
       '<label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
       (others.length ? 'another tab\\u2026' : 'open another market first') + '</option>' +
       others.map(function (o) { return '<option value="' + o.id + '">' + esc(short(o.sub ? o.title + ' \\u2014 ' + o.sub : o.title, 70)) +
-        ' (' + (o.venue === 'poly' ? 'Polymarket' : 'Kalshi') + ')</option>'; }).join('') + '</select></label></div>' +
-      '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+        ' (' + (o.venue === 'poly' ? 'Polymarket' : 'Kalshi') + ')</option>'; }).join('') + '</select></label>' +
+      '<label>Chart <select id="kind"><option value="tv"' + (kind === 'tv' ? ' selected' : '') + '>TradingView</option><option value="classic"' +
+      (kind === 'tv' ? '' : ' selected') + '>classic</option></select></label>' +
+      (kind === 'tv' ? '<span class="lines" id="ind"></span>' : '') + '</div>' +
+      '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
+      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+    kindBox();
     document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
     document.getElementById('mergewith').addEventListener('change', function (e) { if (e.target.value) merge(t.id, e.target.value); });
     // The same market on the other venue, if one is linked: one click charts both.
@@ -4327,7 +4584,17 @@ var BOOT = {{ boot|tojson }};
     candles(t.ticker, t.interval).then(function (d) {
       if (byId(S.active) !== t) return;
       if (!d.bars.length) { status.textContent = 'no trades in this market’s history'; return; }
-      current = candleChart(document.getElementById('cv'), document.getElementById('tip'), d.bars);
+      show(t, function (T, el) {
+        var box = document.getElementById('ind'), ch = T.one(el, d.bars, ind);
+        box.innerHTML = T.INDICATORS.map(function (x) {
+          return '<label><input type="checkbox" data-ind="' + x[0] + '"' + (ind[x[0]] ? ' checked' : '') + '>' + x[1] + '</label>'; }).join('');
+        box.onchange = function (e) {
+          ind[e.target.getAttribute('data-ind')] = e.target.checked;
+          try { localStorage.setItem('pm-chart-ind', JSON.stringify(ind)); } catch (x) {}
+          ch.indicators(ind);
+        };
+        return ch;
+      }, function (cv, tip) { return candleChart(cv, tip, d.bars); });
       status.innerHTML = '<b>' + d.bars.length.toLocaleString() + '</b> bars at <b>' + d.interval_label + '</b> from <b>' +
         d.source.toLocaleString() + '</b> downloaded candles &middot; ' +
         stamp(d.bars[0][0]) + ' &rarr; ' + stamp(d.bars[d.bars.length - 1][0]) +
@@ -4471,8 +4738,12 @@ var BOOT = {{ boot|tojson }};
       '</div></div><div class="tools"><label>Bars <select id="iv">' +
       STEPS.map(function (s) {
         return '<option value="' + s[0] + '"' + (s[0] === t.interval ? ' selected' : '') + '>' + s[1] + '</option>'; }).join('') +
-      '</select></label></div>' +
-      '<div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+      '</select></label>' +
+      '<label>Chart <select id="kind"><option value="tv"' + (kind === 'tv' ? ' selected' : '') + '>TradingView</option><option value="classic"' +
+      (kind === 'tv' ? '' : ' selected') + '>classic</option></select></label></div>' +
+      '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
+      (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div>';
+    kindBox();
     document.getElementById('iv').addEventListener('change', function (e) { t.interval = e.target.value; save(); render(); });
     panel.querySelectorAll('[data-inv]').forEach(function (box) {
       box.addEventListener('change', function () { t.items[+box.getAttribute('data-inv')].invert = box.checked; save();
@@ -4491,8 +4762,11 @@ var BOOT = {{ boot|tojson }};
     pick.then(function (iv) {
       return Promise.all(t.items.map(function (it) { return candles(it.ticker, iv); })).then(function (ds) {
         if (byId(S.active) !== t) return;
-        current = lineChart(document.getElementById('cv'), document.getElementById('tip'), t,
-                            ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); }));
+        var closes = ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); });
+        show(t, function (T, el) {
+          return T.lines(el, closes, {colors: ['--ln-a', '--ln-b'], names: function (i) { return short(t.items[i].title, 34); },
+                                      invert: function (i) { return t.items[i].invert; }});
+        }, function (cv, tip) { return lineChart(cv, tip, t, closes); });
         status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; ' + ds.map(function (d, i) {
           return esc(short(t.items[i].title, 30)) + ' ' + d.bars.length.toLocaleString() + ' bars'; }).join(' &middot; ') +
           ' &middot; hover for both values at one moment &middot; <span class="hint">drag to pan, wheel to zoom,' +
@@ -4591,7 +4865,7 @@ var BOOT = {{ boot|tojson }};
   }
 
   window.addEventListener('resize', function () { if (current) current.draw(); });
-  window.addEventListener('themechange', function () { if (current) current.draw(); });
+  window.addEventListener('themechange', function () { if (current) { if (current.theme) current.theme(); else current.draw(); } });
 
   // ---- finding markets --------------------------------------------------------
   var box = document.getElementById('find'), list = document.getElementById('sugg'), timer = null, ctrl = null, rows = [], at = -1;
@@ -4754,6 +5028,7 @@ LIVE_PAGE = """
 </style>
 
 {{ topbar('live') }}
+{{ tv_loader() }}
 <main class="pm-main">
 <div class="pm-head"><h1>Live</h1><span class="sub">trades as they happen; kept two hours in memory, never stored</span></div>
 <p class="help">Pick a market: its trades stream in every 2 seconds, drawn as 1- or 5-second bars, with each trade
@@ -4801,6 +5076,7 @@ LIVE_PAGE = """
 <div class="tools">
   <span>Bars <span class="seg" id="step"><button data-v="1">1 s</button><button data-v="5" class="on">5 s</button></span></span>
   <span>Last <span class="seg" id="win"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">60 min</button></span></span>
+  <span>Chart <span class="seg" id="kind"><button data-k="classic" class="on">classic</button><button data-k="tv">TradingView</button></span></span>
   {% if ms|length > 1 %}
     {% for m in ms %}<label><input type="checkbox" class="inv" data-i="{{ loop.index0 }}"
       aria-label="Turn {{ m.title }} round: 1 minus the price"><span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>1 &minus; p</label>{% endfor %}
@@ -4812,7 +5088,7 @@ LIVE_PAGE = """
   {% endif %}
 </div>
 <div class="lv-grid">
-  <div class="wrap"><canvas id="cv"></canvas><div id="tip"></div></div>
+  <div class="wrap"><canvas id="cv"></canvas><div class="tv{{ ' two' if ms|length > 1 else '' }}" id="tv" style="display:none"></div><div id="tip"></div></div>
   <div class="side-col">
     <div id="books"></div>
     <div class="tape"><table><thead><tr><th>time</th><th>side</th><th>price</th><th>size</th></tr></thead><tbody id="tape"></tbody></table></div>
@@ -4868,7 +5144,7 @@ LIVE_PAGE = """
   // ---- the feeds: one per market ----
   var COL = ['--ln-a', '--ln-b'], two = MS.length > 1;
   if (two) document.getElementById('cv').classList.add('two');
-  MS.forEach(function (m) { m.trades = []; m.cursor = 0; m.ids = {}; m.busy = false; m.down = 0; m.heard = Date.now() / 1000; m.gaps = []; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = '';
+  MS.forEach(function (m) { m.trades = []; m.cursor = 0; m.ids = {}; m.busy = false; m.down = 0; m.heard = Date.now() / 1000; m.gaps = []; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = ''; m.dirty = null;
                             m.book = null; m.quotes = []; m.qlast = 0; });
   var step = 5, win = 900, cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   var tip = document.getElementById('tip'), geom = null, seen = false;
@@ -4878,6 +5154,9 @@ LIVE_PAGE = """
   function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
   function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n.toFixed(n < 10 ? 2 : 0); }
   function price(m, p) { return m.inv ? 1 - p : p; }
+
+  // The oldest moment anything new belongs to: the TradingView chart redraws from there.
+  function touch(m, t) { if (m.dirty == null || t < m.dirty) m.dirty = t; }
 
   function poll() {
     var again = false;
@@ -4893,6 +5172,7 @@ LIVE_PAGE = """
           if (d.ok) m.book = d.book || null;
           if (d.ok && d.quotes && d.quotes.length) {
             // In time order and once each, or the bid and ask lines run back on themselves.
+            touch(m, d.quotes[0].t);
             m.quotes = m.quotes.concat(d.quotes.filter(function (q) { return q.t > m.qlast; }));
             m.quotes.sort(function (a, b) { return a.t - b.t; });
             m.qlast = m.quotes[m.quotes.length - 1].t;
@@ -4912,6 +5192,7 @@ LIVE_PAGE = """
           if (!add.length) return [];
           var newest = m.trades.length ? m.trades[m.trades.length - 1].t : 0;
           m.late = add.some(function (t) { return t.t < newest; });      // filled in behind what is shown
+          add.forEach(function (t) { touch(m, t.t); });
           m.trades = m.trades.concat(add);
           m.trades.sort(function (a, b) { return a.t - b.t; });
           if (m.trades[0].t < cut) {
@@ -5021,8 +5302,42 @@ LIVE_PAGE = """
     });
     return Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) { return a[0] - b[0]; });
   }
-  var cur = null;
+  var cur = null, tv = null, kind = 'classic', want = {};
+  // Either chart, from the same trades; only the one shown does any work.
   function draw(cross) {
+    if (kind !== 'tv' || !tv) { classic(cross); return; }
+    tv.draw({step: step, win: win, reset: want.reset});
+    want.reset = false;
+  }
+  function gapsNow(now) {
+    var all = [];
+    MS.forEach(function (m) {
+      m.gaps.forEach(function (g) { all.push([g[0], Math.min(g[1], now), g[2]]); });
+      if (now - m.heard > 5) all.push([m.heard, now, 'down']);
+    });
+    return all.sort(function (a, b) { return (a[2] === 'down') - (b[2] === 'down'); });
+  }
+  function pick(k, quiet) {
+    kind = k;
+    document.querySelectorAll('#kind button').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-k') === k); });
+    if (!quiet) { try { localStorage.setItem('pm-live-chart', k); } catch (e) {} }
+    var box = document.getElementById('tv');
+    if (k !== 'tv') {
+      if (tv) { tv.destroy(); tv = null; }
+      box.style.display = 'none'; cv.style.display = 'block'; draw();
+      return;
+    }
+    window.pmTV().then(function (T) {
+      if (kind !== 'tv' || tv) return;
+      tip.style.display = 'none'; cv.style.display = 'none'; box.style.display = 'block';
+      tv = T.live(box, {ms: MS, two: two, colors: COL, bars: function (m, from) { return barsOf(m, from); },
+                        quotes: quoteSteps, gaps: gapsNow});
+      want.reset = true; draw();
+    }).catch(function (e) { pick('classic', true); document.getElementById('note').textContent = e.message + '; the classic chart is shown.'; });
+  }
+  document.getElementById('kind').addEventListener('click', function (e) {
+    var b = e.target.closest('button'); if (b && b.getAttribute('data-k') !== kind) pick(b.getAttribute('data-k')); });
+  function classic(cross) {
     var now = Date.now() / 1000, from = Math.floor((now - win) / step) * step, to = Math.ceil(now / step) * step;
     var sets = MS.map(function (m) { return barsOf(m, from); }), lo = 1, hi = 0;
     sets.forEach(function (bs) { bs.forEach(function (b) { lo = Math.min(lo, b[3]); hi = Math.max(hi, b[2]); }); });
@@ -5184,16 +5499,17 @@ LIVE_PAGE = """
     });
   }
   seg('step', function (v) { step = v; });
-  seg('win', function (v) { win = v; });
+  seg('win', function (v) { win = v; if (tv) tv.show(v); });
   if (INV && MS.length > 1) {                 // ?inv=1: the second market is the opposite side
     MS[1].inv = true;
     var ib = document.querySelector('.inv[data-i="1"]'); if (ib) ib.checked = true;
   }
   document.querySelectorAll('.inv').forEach(function (box) {
-    box.addEventListener('change', function () { MS[+box.getAttribute('data-i')].inv = box.checked; books(); stats(); draw(); });
+    box.addEventListener('change', function () { MS[+box.getAttribute('data-i')].inv = box.checked; want.reset = true; books(); stats(); draw(); });
   });
   window.addEventListener('resize', function () { draw(); });
-  window.addEventListener('themechange', function () { draw(); });
+  window.addEventListener('themechange', function () { if (tv) { tv.theme(); want.reset = true; } draw(); });
+  try { if (localStorage.getItem('pm-live-chart') === 'tv') pick('tv', true); } catch (e) {}
   poll();
   // Hidden tabs' timers are slowed to one a minute by browsers; a worker's are
   // not, so it keeps the time and trades go on filling in behind other tabs.
@@ -5640,7 +5956,9 @@ def find_markets(q, limit=12):
 @app.route("/visualise/search")
 def visualise_search():
     """Suggestions for the chart page's box, as JSON."""
-    return jsonify(find_markets(request.args.get("q") or ""))
+    answer = jsonify(find_markets(request.args.get("q") or ""))
+    answer.headers["Cache-Control"] = "private, max-age=60"
+    return answer
 
 
 @app.route("/visualise")
@@ -5791,6 +6109,8 @@ if __name__ == "__main__":
                      name="refresh").start()
     threading.Thread(target=keep_status, args=(threading.Event(),), daemon=True,
                      name="status").start()
+    threading.Thread(target=keep_warm, args=(threading.Event(),), daemon=True,
+                     name="warm").start()
 
     print(f"http://127.0.0.1:{args.port}")
     try:

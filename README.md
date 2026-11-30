@@ -204,6 +204,12 @@ the request: up to 24 hours and 20,000 bars a request.
   downloads in the cache, both venues' budgets, the database and the API. Its
   history is one JSON line a minute in `data/state/monitor/`, kept 30 days.
 - pages are sent gzipped when the browser accepts it (8-12x smaller)
+- **charts** can be drawn with TradingView Lightweight Charts (`web/lightweight-charts.js`
+  5.2.1, Apache 2.0, unchanged; `web/tv.js` is the adapter): the default on Charts, with
+  EMA, VWAP, Bollinger and RSI, and a switch on Live. Loaded only when shown
+- slow pages are kept for seconds to minutes (`KEEP_PAGES` in `viewer.py`), shown at once and
+  remade behind; a reload or any change makes a new one. Unchanged pages are answered 304.
+  The live feed, a market's own page and downloads are never kept
 
 ## Tests
 

@@ -1,0 +1,308 @@
+/* The TradingView-style charts of the Live and Charts pages, drawn with
+   TradingView Lightweight Charts (web/lightweight-charts.js, Apache 2.0; its
+   logo on the chart is the credit it asks for). Loaded only when a page shows
+   one. Nothing here asks for data: the pages hand it what they already have. */
+(function () {
+  'use strict';
+  var L = window.LightweightCharts, UP = '#1a9c5b', DOWN = '#cc3d3d';
+  var BAND = {down: 'rgba(214, 64, 58, 0.22)', filling: 'rgba(217, 164, 0, 0.20)'};
+  function C(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function P(v) { var p = v * 100; return p.toFixed(p < 1 ? 2 : 1) + '%'; }
+  function fmt(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n.toFixed(n < 10 ? 2 : 0); }
+  function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) {
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
+  // The library's times are UTC; the page's are the viewer's own.
+  function local(sec, secs) {
+    var d = new Date(sec * 1000);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + (secs ? ':' + pad(d.getSeconds()) : '');
+  }
+  function date(sec) { var d = new Date(sec * 1000); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+
+  function look() {
+    return {layout: {background: {type: 'solid', color: C('--bg')}, textColor: C('--muted'), fontSize: 11,
+                     attributionLogo: true, panes: {separatorColor: C('--line')}},
+            grid: {vertLines: {color: C('--line2')}, horzLines: {color: C('--line2')}},
+            rightPriceScale: {borderColor: C('--line')},
+            crosshair: {mode: 0}};
+  }
+  function make(el, secs, dated) {
+    var opts = look();
+    opts.autoSize = true;
+    opts.timeScale = {borderColor: C('--line'), timeVisible: true, secondsVisible: secs, rightOffset: 2,
+      tickMarkFormatter: function (t, kind) {
+        var d = new Date(t * 1000);
+        return kind <= 2 ? date(t).slice(kind === 0 ? 0 : 5, kind === 0 ? 4 : 10) : local(t, secs && kind === 4); }};
+    opts.localization = {timeFormatter: function (t) { return (dated ? date(t) + ' ' : '') + local(t, secs); }};
+    return L.createChart(el, opts);
+  }
+  var PRICE = {type: 'custom', minMove: 0.0001, formatter: P};
+  function candles(chart) {
+    return chart.addSeries(L.CandlestickSeries, {upColor: UP, downColor: DOWN, borderVisible: false,
+      wickUpColor: UP, wickDownColor: DOWN, priceFormat: PRICE});
+  }
+  function volume(chart) {
+    var s = chart.addSeries(L.HistogramSeries, {priceScaleId: 'vol', color: C('--accent-line'), lastValueVisible: false,
+      priceLineVisible: false, priceFormat: {type: 'custom', minMove: 0.01, formatter: fmt}});
+    chart.priceScale('vol').applyOptions({scaleMargins: {top: 0.84, bottom: 0}});
+    chart.priceScale('right').applyOptions({scaleMargins: {top: 0.08, bottom: 0.2}});
+    return s;
+  }
+  function line(chart, color, more, pane) {
+    var o = {color: color, lineWidth: 1, priceFormat: PRICE, priceLineVisible: false, crosshairMarkerVisible: false};
+    for (var k in more || {}) o[k] = more[k];
+    return chart.addSeries(L.LineSeries, o, pane || 0);
+  }
+  function legend(el) {
+    var d = document.createElement('div');
+    d.className = 'tv-legend';
+    el.appendChild(d);
+    return d;
+  }
+
+  // ---- Live -------------------------------------------------------------
+  // Every step from t0 to now has a place on the axis, traded or not, so a
+  // quiet stretch is as wide as it lasted. What is drawn is kept: a tick only
+  // touches the places that changed.
+  // o: {ms, two, colors, bars(m, from) -> [[t, o, h, l, c, vol, n]], quotes(m, from) -> [{t, b, a}], gaps(now) -> [[a, b, kind]]}
+  function live(el, o) {
+    var chart = make(el, true, false), leg = legend(el), n = o.ms.length;
+    var step = 5, t0 = 0, last = -1, rows, main = [], vol = null, bid = null, ask = null, sum = null, gaps = [];
+    if (o.two) {
+      o.ms.forEach(function (m, i) { main.push(line(chart, C(o.colors[i]), {lineWidth: 2, lineType: 1})); });
+      sum = line(chart, C('--ink'), {lineType: 1, priceFormat: {type: 'custom', minMove: 0.1, formatter: function (v) { return v.toFixed(1); }}}, 1);
+      sum.createPriceLine({price: 100, color: C('--muted'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false});
+      if (chart.panes()[1]) chart.panes()[1].setHeight(110);
+    } else {
+      main.push(candles(chart));
+      vol = volume(chart);
+      bid = line(chart, UP, {lineStyle: 2, lineType: 1, lastValueVisible: false});
+      ask = line(chart, DOWN, {lineStyle: 2, lineType: 1, lastValueVisible: false});
+    }
+    // The red and amber stretches, behind everything.
+    main[0].attachPrimitive({
+      attached: function () {}, detached: function () {}, updateAllViews: function () {},
+      paneViews: function () {
+        return [{zOrder: function () { return 'bottom'; }, renderer: function () {
+          return {draw: function (target) {
+            target.useBitmapCoordinateSpace(function (s) {
+              // The library only places whole bars (it answers 0 for 10.5): the rest is in between.
+              var x0 = chart.timeScale().logicalToCoordinate(0), x1 = chart.timeScale().logicalToCoordinate(1);
+              if (x0 === null || x1 === null) return;
+              function X(sec) { return x0 + ((sec - t0) / step - 0.5) * (x1 - x0); }
+              gaps.forEach(function (g) {
+                var a = X(g[0]), b = X(g[1]);
+                a = Math.max(0, a); b = Math.min(s.mediaSize.width, b);
+                if (b <= a) return;
+                s.context.fillStyle = BAND[g[2]] || BAND.filling;
+                s.context.fillRect(a * s.horizontalPixelRatio, 0, Math.max(2, (b - a) * s.horizontalPixelRatio), s.bitmapSize.height);
+              });
+            });
+          }};
+        }}];
+      }});
+
+    function idx(t) { return Math.floor((t - t0) / step); }
+    function at(i) { return t0 + i * step; }
+    function dot(t, v) { return v == null ? {time: t} : {time: t, value: v}; }
+    // What each series shows at place i.
+    function points(i) {
+      var t = at(i), out = [];
+      if (o.two) {
+        rows.held.forEach(function (h) { out.push(dot(t, h[i])); });
+        out.push(dot(t, rows.held[0][i] != null && rows.held[1][i] != null ? (rows.held[0][i] + rows.held[1][i]) * 100 : null));
+      } else {
+        var b = rows.bars[0][i];
+        out.push(b ? {time: t, open: b[1], high: b[2], low: b[3], close: b[4],
+                      color: b[4] === b[1] ? C('--faint') : undefined, wickColor: b[4] === b[1] ? C('--faint') : undefined} : {time: t});
+        out.push(b ? {time: t, value: b[5]} : {time: t});
+        out.push(dot(t, rows.bid[i])); out.push(dot(t, rows.ask[i]));
+      }
+      return out;
+    }
+    function series() { return o.two ? main.concat([sum]) : [main[0], vol, bid, ask]; }
+
+    function draw(st) {
+      var now = Date.now() / 1000, fresh = st.reset || st.step !== step || last < 0 || now - t0 > 5 * 3600;
+      if (fresh) {
+        step = st.step; t0 = Math.floor((now - 3600) / step) * step; last = -1;
+        rows = {bars: o.ms.map(function () { return {}; }), held: o.ms.map(function () { return []; }), bid: [], ask: []};
+      }
+      var end = idx(now), from = fresh ? 0 : Math.max(0, Math.min(last, end));
+      // Trades and quotes that came since: back to the oldest place they touch.
+      o.ms.forEach(function (m) {
+        if (!fresh && m.dirty != null) from = Math.min(from, Math.max(0, idx(m.dirty)));
+        m.dirty = null;
+      });
+      o.ms.forEach(function (m, k) {
+        o.bars(m, at(from), step).forEach(function (b) { var i = idx(b[0]); if (i >= 0) rows.bars[k][i] = b; });
+        if (!o.two) return;
+        var v = from > 0 ? rows.held[k][from - 1] : null;
+        for (var i = from; i <= end; i++) { var b = rows.bars[k][i]; if (b) v = b[4]; rows.held[k][i] = v; }
+      });
+      if (!o.two) {
+        // Best bid and ask as they stood at the end of each place.
+        var qs = o.quotes(o.ms[0], at(from)), j = 0, b = from > 0 ? rows.bid[from - 1] : null, a = from > 0 ? rows.ask[from - 1] : null;
+        for (var i = from; i <= end; i++) {
+          while (j < qs.length && qs[j].t < at(i + 1)) { b = qs[j].b; a = qs[j].a; j++; }
+          rows.bid[i] = b; rows.ask[i] = a;
+        }
+      }
+      gaps = o.gaps(now);
+      var ss = series();
+      if (fresh || end - from > 60) {
+        var keep = fresh ? null : chart.timeScale().getVisibleLogicalRange(), data = ss.map(function () { return []; });
+        for (var p = 0; p <= end; p++) points(p).forEach(function (x, k) { data[k].push(x); });
+        ss.forEach(function (s, k) { s.setData(data[k]); });
+        if (!keep) show(st.win, end);
+        else {                                       // still following the newest: go on following
+          var go = keep.to >= last ? end - last : 0;
+          chart.timeScale().setVisibleLogicalRange({from: keep.from + go, to: keep.to + go});
+        }
+      } else {
+        for (var q = from; q <= end; q++) points(q).forEach(function (x, k) { ss[k].update(x, q < last); });
+      }
+      last = end;
+      if (!leg.over) label(null);
+    }
+    function show(win, end) {
+      end = end == null ? last : end;
+      chart.timeScale().setVisibleLogicalRange({from: end - win / step, to: end + 2});
+    }
+    function label(i) {
+      if (!rows) return;
+      if (o.two) {
+        var k = i == null ? last : i;
+        leg.innerHTML = o.ms.map(function (m, j) {
+          var v = rows.held[j][k];
+          return '<span style="color:' + C(o.colors[j]) + '">' + esc(m.title.slice(0, 34)) + (m.inv ? ' (1 &minus; p)' : '') + ' <b>' + (v == null ? '&ndash;' : P(v)) + '</b></span>'; }).join(' ') +
+          (rows.held[0][k] != null && rows.held[1][k] != null ? ' sum <b>' + ((rows.held[0][k] + rows.held[1][k]) * 100).toFixed(1) + '</b>' : '');
+        return;
+      }
+      if (i == null) { for (i = last; i >= 0 && !rows.bars[0][i]; i--); }
+      var b = rows.bars[0][i];
+      leg.innerHTML = b ? local(b[0], true) + ' O <b>' + P(b[1]) + '</b> H <b>' + P(b[2]) + '</b> L <b>' + P(b[3]) + '</b> C <b>' + P(b[4]) +
+        '</b> &middot; ' + b[6] + ' trades, <b>' + fmt(b[5]) + '</b>' : (i >= 0 ? local(at(i), true) + ' no trades' : 'no trades yet');
+    }
+    chart.subscribeCrosshairMove(function (p) {
+      leg.over = !!(p && p.point && p.time != null);
+      label(leg.over ? idx(p.time) : null);
+    });
+    return {draw: draw, show: show, theme: function () { chart.applyOptions(look()); },
+            destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
+  }
+
+  // ---- Charts: indicators ---------------------------------------------------
+  function ema(bars, n) {
+    var k = 2 / (n + 1), e = null, out = [];
+    bars.forEach(function (b, i) {
+      e = e === null ? b[4] : b[4] * k + e * (1 - k);
+      out.push(i >= n - 1 ? e : null);
+    });
+    return out;
+  }
+  function boll(bars, n, w) {
+    var mid = [], up = [], low = [];
+    for (var i = 0; i < bars.length; i++) {
+      if (i < n - 1) { mid.push(null); up.push(null); low.push(null); continue; }
+      var s = 0, q = 0, j;
+      for (j = i - n + 1; j <= i; j++) s += bars[j][4];
+      s /= n;
+      for (j = i - n + 1; j <= i; j++) q += (bars[j][4] - s) * (bars[j][4] - s);
+      q = Math.sqrt(q / n);
+      mid.push(s); up.push(s + w * q); low.push(s - w * q);
+    }
+    return [mid, up, low];
+  }
+  function vwap(bars) {                             // from the first bar shown on
+    var pv = 0, v = 0;
+    return bars.map(function (b) { pv += (b[2] + b[3] + b[4]) / 3 * b[5]; v += b[5]; return v > 0 ? pv / v : null; });
+  }
+  function rsi(bars, n) {                           // Wilder's
+    var out = [], g = 0, l = 0;
+    for (var i = 0; i < bars.length; i++) {
+      if (!i) { out.push(null); continue; }
+      var d = bars[i][4] - bars[i - 1][4], u = Math.max(d, 0), w = Math.max(-d, 0);
+      if (i <= n) { g += u / n; l += w / n; } else { g = (g * (n - 1) + u) / n; l = (l * (n - 1) + w) / n; }
+      out.push(i < n ? null : g + l === 0 ? 50 : 100 * g / (g + l));
+    }
+    return out;
+  }
+  var IND = [['ema9', 'EMA 9'], ['ema21', 'EMA 21'], ['vwap', 'VWAP'], ['boll', 'Bollinger 20, 2'], ['rsi', 'RSI 14']];
+
+  // One market. bars: [[ms, o, h, l, c, vol]]; on: {ema9: true, ...}
+  function one(el, bars, on) {
+    var chart = make(el, false, true), leg = legend(el), main = candles(chart), vol = volume(chart), extra = [], by = {};
+    var T = bars.map(function (b, i) { var t = Math.round(b[0] / 1000); by[t] = i; return t; });
+    main.setData(bars.map(function (b, i) {
+      var flat = b[4] === b[1] ? C('--faint') : undefined;
+      return {time: T[i], open: b[1], high: b[2], low: b[3], close: b[4], color: flat, wickColor: flat}; }));
+    vol.setData(bars.map(function (b, i) { return {time: T[i], value: b[5]}; }));
+    function put(values, color, more, pane) {
+      var s = line(chart, color, more, pane);
+      s.setData(values.map(function (v, i) { return v == null ? {time: T[i]} : {time: T[i], value: v}; }));
+      extra.push(s);
+      return s;
+    }
+    function indicators(set) {
+      extra.forEach(function (s) { chart.removeSeries(s); });
+      extra = [];
+      var quiet = {lastValueVisible: false};
+      if (set.ema9) put(ema(bars, 9), '#2962ff', quiet);
+      if (set.ema21) put(ema(bars, 21), '#ff9800', quiet);
+      if (set.vwap) put(vwap(bars), '#9c27b0', quiet);
+      if (set.boll) boll(bars, 20, 2).forEach(function (v, i) {
+        put(v, '#7a8894', {lastValueVisible: false, lineStyle: i ? 0 : 2}); });
+      if (set.rsi) {
+        var r = put(rsi(bars, 14), '#7e57c2', {priceFormat: {type: 'custom', minMove: 0.1, formatter: function (v) { return v.toFixed(0); }}}, 1);
+        [30, 70].forEach(function (v) { r.createPriceLine({price: v, color: C('--faint'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false}); });
+        if (chart.panes()[1]) chart.panes()[1].setHeight(90);
+      }
+    }
+    function label(i) {
+      var b = bars[i];
+      leg.innerHTML = date(b[0] / 1000) + ' ' + local(b[0] / 1000) + ' O <b>' + P(b[1]) + '</b> H <b>' + P(b[2]) + '</b> L <b>' + P(b[3]) +
+        '</b> C <b>' + P(b[4]) + '</b> vol <b>' + fmt(b[5]) + '</b>';
+    }
+    chart.subscribeCrosshairMove(function (p) {
+      var i = p && p.point && p.time != null ? by[p.time] : undefined;
+      label(i === undefined ? bars.length - 1 : i);
+    });
+    indicators(on || {});
+    label(bars.length - 1);
+    chart.timeScale().fitContent();
+    return {draw: function () {}, theme: function () { chart.applyOptions(look()); }, indicators: indicators,
+            destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
+  }
+
+  // Two markets as lines. raw: [[[ms, v]...], ...]; names(i), invert(i), colors.
+  function lines(el, raw, o) {
+    var chart = make(el, false, true), leg = legend(el), ss = raw.map(function (_, i) {
+      return line(chart, C(o.colors[i]), {lineWidth: 2, lineType: 1, crosshairMarkerVisible: true}); });
+    function val(i, v) { return o.invert(i) ? 1 - v : v; }
+    function fill() {
+      raw.forEach(function (pts, i) {
+        ss[i].setData(pts.map(function (p) { return {time: Math.round(p[0] / 1000), value: val(i, p[1])}; })); });
+      label(null);
+    }
+    function held(pts, sec) {                       // the last value at or before
+      var a = 0, b = pts.length - 1;
+      if (!pts.length || sec * 1000 < pts[0][0]) return null;
+      while (a < b) { var m = (a + b + 1) >> 1; if (pts[m][0] <= sec * 1000) a = m; else b = m - 1; }
+      return pts[a][1];
+    }
+    function label(sec) {
+      leg.innerHTML = (sec == null ? '' : date(sec) + ' ' + local(sec) + ' ') + raw.map(function (pts, i) {
+        var v = sec == null ? (pts.length ? pts[pts.length - 1][1] : null) : held(pts, sec);
+        return '<span style="color:' + C(o.colors[i]) + '">' + esc(o.names(i)) + (o.invert(i) ? ' (1 &minus; p)' : '') + ' <b>' +
+          (v == null ? '&ndash;' : P(val(i, v))) + '</b></span>'; }).join(' ');
+    }
+    chart.subscribeCrosshairMove(function (p) { label(p && p.point && p.time != null ? p.time : null); });
+    fill();
+    chart.timeScale().fitContent();
+    return {series: true, draw: function () {}, redraw: fill, theme: function () { chart.applyOptions(look()); },
+            destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
+  }
+
+  window.PMTV = {live: live, one: one, lines: lines, INDICATORS: IND, _: {ema: ema, boll: boll, vwap: vwap, rsi: rsi}};
+})();
