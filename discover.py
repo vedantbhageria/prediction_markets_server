@@ -19,6 +19,7 @@ and, for both venues together:
   3. series    Kalshi's series list, once a day
   4. prune     markets closed longer ago than MARKET_RETENTION_DAYS are
                deleted, with any event left empty, once an hour
+  5. stake     Stake's odds (stake.py), if a source is set
 
 When each venue's open list was last read in full goes to Redis
 (catalogue:read_at), for the status page and the API's `latest`; and every
@@ -50,6 +51,7 @@ import catalogue
 import paths
 import ratelimit
 import settings
+import stake
 import store
 
 log = logging.getLogger("discovery")
@@ -238,6 +240,26 @@ def _series_loop(state, stop):
         _series(state, stop)
 
 
+def _stake(state):
+    """Stake's odds, read once. A source that fails leaves the last odds where
+    they are, with their own time: they go stale, they are not deleted."""
+    v = state.setdefault("stake", {})
+    try:
+        read_at, events, outcomes = stake.sync()
+        v.update(synced_at=time.time(), error="")
+        log.info("stake: %s events, %s outcomes", f"{events:,}", f"{outcomes:,}")
+    except Exception as exc:
+        v["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        log.warning("stake: read failed: %s", v["error"])
+    save_state(state)
+
+
+def _stake_loop(state, stop):
+    while not stop.is_set():
+        _stake(state)
+        stop.wait(max(5.0, settings.STAKE_POLL_SECONDS))
+
+
 def run(stop, prune=True, after_pass=None):
     """Both venues, each on its own clock, until `stop` is set. `after_pass`
     runs every 30 seconds alongside."""
@@ -247,6 +269,9 @@ def run(stop, prune=True, after_pass=None):
                                 name=f"discover-{v}") for v in settings.VENUES]
     threads.append(threading.Thread(target=_series_loop, args=(state, stop), daemon=True,
                                     name="discover-series"))
+    if stake.enabled():
+        threads.append(threading.Thread(target=_stake_loop, args=(state, stop), daemon=True,
+                                        name="discover-stake"))
     for t in threads:
         t.start()
     pruned = 0.0
@@ -274,6 +299,8 @@ def run_once(stop, prune=True):
         t.start()
     for t in threads:
         t.join()
+    if stake.enabled() and not stop.is_set():
+        _stake(state)
     if prune and settings.MARKET_RETENTION_DAYS > 0 and not stop.is_set():
         _prune(stop)
 

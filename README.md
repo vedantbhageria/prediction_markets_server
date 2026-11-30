@@ -182,6 +182,10 @@ the request: up to 24 hours and 20,000 bars a request.
   one-minute candles, downloaded as the page opens
 - **Charts**: any market, its candles downloaded as its tab opens; two merged
   on one axis
+- **Stake** (`/stake`, `pm.stake()`, `/v1/stake/odds`): Stake's sportsbook odds
+  beside the Kalshi market that asks the same. Off until `STAKE_SOURCE` is set
+  (`stake.py` has the form a source returns); reads only, never signs in or bets,
+  and the scanner ignores it. `stakelinks.py` makes the links, from `scan.py`
 - **Pairs**, and **Catalogue** (both venues by sector, the pairs by matcher)
 - **`/scan`**: the scanner's findings, each with its working and the fee rule
   used (Polymarket's per-market rate; Kalshi's 0.07 x p x (1 - p) times the

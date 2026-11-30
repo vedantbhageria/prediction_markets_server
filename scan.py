@@ -943,6 +943,8 @@ def main():
     last_pairs = 0.0
     log.info("scanner starting")
     import links
+    import stake
+    import stakelinks
     while not stop.is_set():
         try:
             if time.time() - last_pairs >= LINK_SECONDS:
@@ -952,6 +954,11 @@ def main():
                     state = _load_state()
                     state.update(pairs_at=now_utc().isoformat(), pairs=n)
                     _write_state(state)
+                if stake.enabled():             # its links only: its odds are not scanned
+                    try:
+                        stakelinks.run()
+                    except Exception as exc:
+                        log.warning("stake links failed: %s: %s", type(exc).__name__, exc)
             if not stop.is_set():
                 run_round(stop)
         except Exception as exc:

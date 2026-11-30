@@ -364,3 +364,48 @@ ALTER TABLE scan_findings ADD COLUMN IF NOT EXISTS yearly NUMERIC(12, 4);
 
 CREATE UNIQUE INDEX IF NOT EXISTS scan_findings_open_idx ON scan_findings (key) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS scan_findings_ended_idx ON scan_findings (ended_at);
+
+
+-- ---------------------------------------------------------------------------
+-- Stake's sportsbook odds (stake.py), read-only; empty unless STAKE_SOURCE is set
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS stake_events (
+    event_id   TEXT PRIMARY KEY,
+    sport      TEXT NOT NULL,
+    league     TEXT NOT NULL,
+    home       TEXT NOT NULL,
+    away       TEXT NOT NULL,
+    starts_at  TIMESTAMPTZ NOT NULL,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- What is offered now: every read replaces it.
+CREATE TABLE IF NOT EXISTS stake_outcomes (
+    event_id   TEXT NOT NULL REFERENCES stake_events ON DELETE CASCADE,
+    market     TEXT NOT NULL,           -- winner, spread, total
+    line       DOUBLE PRECISION NOT NULL DEFAULT 0,   -- spread: the home team's handicap
+    side       TEXT NOT NULL,           -- home, away, draw, over, under
+    odds       NUMERIC(12, 4) NOT NULL, -- decimal, stake included
+    suspended  BOOLEAN NOT NULL DEFAULT false,
+    read_at    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (event_id, market, line, side)
+);
+
+-- The Kalshi market, and the side of it, that asks the same (stakelinks.py).
+CREATE TABLE IF NOT EXISTS stake_links (
+    event_id       TEXT NOT NULL REFERENCES stake_events ON DELETE CASCADE,
+    market         TEXT NOT NULL,
+    line           DOUBLE PRECISION NOT NULL,
+    side           TEXT NOT NULL,
+    kalshi_ticker  TEXT NOT NULL,
+    kalshi_side    TEXT NOT NULL,       -- yes, no
+    why            TEXT,
+    status         TEXT NOT NULL DEFAULT 'auto',
+    reviewed_at    TIMESTAMPTZ,
+    first_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (event_id, market, line, side)
+);
+CREATE INDEX IF NOT EXISTS stake_links_kalshi_idx ON stake_links (kalshi_ticker);

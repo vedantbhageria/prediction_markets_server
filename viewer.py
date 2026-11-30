@@ -42,6 +42,7 @@ import ondemand
 import paths
 from db import connection
 import linkview
+import stake
 import logbook
 import ratelimit
 import settings
@@ -365,6 +366,7 @@ MARKET_PAGES = {"kalshi_candles": "kalshi", "poly_candles": "poly"}
 NAV_LINKS = [("overview", "Overview", "/"),
              ("markets", "Markets", "/table/kalshi_markets?dim=category"),
              ("charts", "Charts", "/visualise"), ("live", "Live", "/live"), ("pairs", "Pairs", "/pairs"),
+             ("stake", "Stake", "/stake"),
              ("scanner", "Scanner", "/scan"),
              ("catalogue", "Catalogue", "/stats"),
              ("status", "Status", "/status"),
@@ -768,7 +770,8 @@ def key_col(name):
     # The grouping tables key on their own column, not a market id. A table
     # with neither (the API's own, say) is ordered by its first column.
     grouping = {"kalshi_series": "series_ticker", "kalshi_events": "event_ticker",
-                "poly_events": "event_id"}
+                "poly_events": "event_id", "stake_events": "event_id", "stake_outcomes": "event_id",
+                "stake_links": "event_id"}
     key = grouping.get(name, "condition_id" if name in POLY else "ticker")
     columns = _columns(name)
     return key if not columns or key in columns else columns[0]
@@ -794,6 +797,7 @@ TABLE_GROUPS = [
     ["kalshi_series", "kalshi_events", "kalshi_markets"],
     ["poly_events", "poly_markets"],
     ["market_links"],
+    ["stake_events", "stake_outcomes", "stake_links"],
 ]
 
 PAGE = """
@@ -2018,6 +2022,8 @@ STATUS_PAGE = """
   <div class="tile {{ 'warn' if pr.unreviewed else '' }}"><b>{{ '{:,}'.format(pr.unreviewed) }}</b><span>pairs not reviewed yet</span></div>
   <div class="tile {{ 'good' if sc.age is not none and sc.age < 1800 else 'warn' if sc.age is not none else '' }}"><b>{{ sc.age_text }}</b>
     <span>since the scanner's last round &middot; {{ sc.after_fees }} findings after fees</span></div>
+  {% if sk.enabled %}<div class="tile {{ 'bad' if sk.age_s is none or sk.age_s > 21600 else 'warn' if sk.age_s > 3600 or sk.error else 'good' }}"><b>{{ sk.age_text }}</b>
+    <span><a href="/stake">Stake</a> odds read &middot; {{ sk.events }} events, {{ sk.linked }} linked{% if sk.error %} &middot; {{ sk.error }}{% endif %}</span></div>{% endif %}
   <div class="tile"><b>{{ dl.markets }}</b><span>markets' candles in the cache &middot; {{ dl.memory }}</span></div>
   <div class="tile"><b>{{ d.size }}</b><span>database on disk</span></div>
   {% if not missing %}
@@ -2360,6 +2366,17 @@ def _caller(name, agent):
     return f"{name or 'no valid key'} · {who}"
 
 
+def _stake_state():
+    """stake.summary() with its age in words and the last read's error."""
+    s = stake.summary()
+    try:
+        s["error"] = json.loads(paths.state("discovery.json").read_text()).get("stake", {}).get("error") or ""
+    except (OSError, ValueError):
+        s["error"] = ""
+    s["age_text"] = _behind(s["age_s"]) + " ago" if s["age_s"] is not None else "never"
+    return s
+
+
 def _venues():
     """Each venue: reachable, when its open markets were last read, its
     markets, its pairs, its budget -- from Redis, discovery's state file and
@@ -2558,7 +2575,7 @@ def _status_numbers(window):
     pr, sc = _pairing()
     page = dict(windows=list(USAGE_WINDOWS), window=window,
                 bucket_label=bucket_label, now=datetime.now(USAGE_TZ).strftime("%H:%M:%S"),
-                ms=_ms, size=_size, when=_when, venues=_venues(), d=_database(), pr=pr, sc=sc,
+                ms=_ms, size=_size, when=_when, venues=_venues(), d=_database(), pr=pr, sc=sc, sk=_stake_state(),
                 dl=_downloads(), retention=settings.MARKET_RETENTION_DAYS, missing=False,
                 m=_monitor_charts(starts, step), checks=_checks(),
                 first_label=_when(datetime.fromtimestamp(starts[0], timezone.utc)))
@@ -5289,6 +5306,35 @@ def links_review():
     return jsonify({"ok": True})
 
 
+STAKE_ROWS = 600
+
+
+@app.route("/stake")
+def stake_page():
+    """Stake's odds beside the Kalshi market that asks the same. Reads only."""
+    a = request.args
+    args = {"q": (a.get("q") or "").strip(), "league": a.get("league") or "",
+            "show": a.get("show") if a.get("show") in ("all", "linked", "rejected") else "all"}
+    rows = stake.outcomes(league=args["league"] or None, q=args["q"] or None,
+                          linked=True if args["show"] == "linked" else None,
+                          status=["rejected"] if args["show"] == "rejected" else None)
+    leagues = [r["league"] for r in db.query("SELECT DISTINCT league FROM stake_events"
+                                             " WHERE starts_at > now() ORDER BY 1")]
+    return render_template_string(STAKE_PAGE_HTML, rows=rows[:STAKE_ROWS], total=len(rows), leagues=leagues,
+                                  args=args, sk=_stake_state(), tz=USAGE_TZ,
+                                  qs=lambda **kw: urlencode({**args, **kw}))
+
+
+@app.route("/stake/review", methods=["POST"])
+def stake_review():
+    b = request.get_json(silent=True) or {}
+    try:
+        stake.review(b.get("e", ""), b.get("m", ""), b.get("l", 0), b.get("s", ""), b.get("status", ""))
+    except (ValueError, TypeError):
+        return jsonify({"ok": False}), 400
+    return jsonify({"ok": True})
+
+
 @app.route("/pairs")
 def pairs_page():
     """Every market listed on both venues: both prices, the gap, a review."""
@@ -5343,6 +5389,91 @@ def live_feed():
 
 
 PAIRS_PAGE = 200
+STAKE_PAGE_HTML = """<!doctype html>
+{{ THEME|safe }}
+<title>Stake</title>
+<style>
+ .filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; margin: 8px 0 12px; }
+ .filters input[name=q] { width: min(260px, 70vw); padding: 4px 8px; }
+ .chips a { display: inline-block; padding: 2px 9px; border-radius: 10px; background: var(--soft); color: var(--muted);
+            text-decoration: none; margin-right: 3px; font-size: 12px; }
+ .chips a.on { background: var(--accent-soft); color: var(--ink); }
+ .wrapt { overflow-x: auto; }
+ table.sk { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+ table.sk th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line);
+               padding: 5px 6px; white-space: nowrap; }
+ table.sk td { border-bottom: 1px solid var(--line2); padding: 5px 6px; vertical-align: top; }
+ table.sk .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+ table.sk tr.ev td { padding-top: 14px; border-bottom-color: var(--line); }
+ table.sk a { text-decoration: none; color: var(--ink); }
+ tr.off td { opacity: .5; }
+ .pos { color: var(--ok); font-weight: 700; } .neg { color: var(--faint); }
+ .acts button { font-size: 11.5px; margin: 0 3px 2px 0; padding: 1px 6px; }
+ .why { max-width: 75ch; }
+</style>
+{{ topbar('stake') }}
+<main class="pm-main">
+<div class="pm-head"><h1>Stake</h1><span class="sub">{% if sk.enabled %}source: {{ sk.source }} &middot; odds read {{ sk.age_text }}{% else %}not connected{% endif %}</span></div>
+{% if not sk.enabled %}
+<div class="msg why"><b>No odds source is set, so nothing is being read.</b> Stake has no public odds API. Set
+  <code>STAKE_SOURCE=file</code> in the server's <code>.env</code> and have something write
+  <code>data/stake.json</code> in the form described at the top of <code>stake.py</code>; a paid feed would be added
+  there as one more source. This page only reads: no login, no account, no bets.</div>
+{% elif sk.error %}<div class="msg">The last read failed: {{ sk.error }}. What is below is from the read before.</div>{% endif %}
+{% if sk.enabled or rows %}
+<p class="help">One row per outcome. <b>Implied</b> is 1 / odds; <b>fair</b> takes the book's <b>margin</b> out.
+  Kalshi's bid / ask are in that outcome's terms. <b>Edge</b>: backing it on Stake and buying the opposite on Kalshi,
+  what is left of a dollar before fees; not shown once the odds are over 15 minutes old. <b>Nobody has checked that the
+  two settle alike</b> (overtime, ties, postponed games): read both rules before trusting an edge. The scanner ignores
+  these odds.</p>
+<form class="filters" method="get">
+  <input name="q" value="{{ args.q }}" placeholder="search a team">
+  <input type="hidden" name="league" value="{{ args.league }}"><input type="hidden" name="show" value="{{ args.show }}">
+  <span class="chips">{% for v, label in [('all', 'all'), ('linked', 'on Kalshi too'), ('rejected', 'rejected')] %}<a
+    class="{{ 'on' if args.show == v else '' }}" href="?{{ qs(show=v) }}">{{ label }}</a>{% endfor %}</span>
+  <span class="chips"><a class="{{ '' if args.league else 'on' }}" href="?{{ qs(league='') }}">every league</a>{% for l in leagues %}<a
+    class="{{ 'on' if args.league == l else '' }}" href="?{{ qs(league=l) }}">{{ l }}</a>{% endfor %}</span>
+</form>
+<p class="help">{{ '{:,}'.format(total) }} outcomes{% if total > rows|length %}, the first {{ rows|length }} shown{% endif %}</p>
+<div class="wrapt"><table class="sk">
+<tr><th>Outcome</th><th class="n">odds</th><th class="n">implied</th><th class="n">fair</th><th class="n">margin</th>
+  <th>Kalshi</th><th class="n">bid / ask</th><th class="n">edge</th><th></th></tr>
+{% set ns = namespace(ev=None) %}
+{% for o in rows %}
+{% if o.event_id != ns.ev %}{% set ns.ev = o.event_id %}<tr class="ev"><td colspan="9"><b>{{ o.home }} v {{ o.away }}</b>
+  <span class="lk">{{ o.league }}</span> <small>{{ o.starts_at.astimezone(tz).strftime('%d %b %H:%M') }}</small></td></tr>{% endif %}
+<tr class="{{ 'off' if o.suspended or o.stale else '' }}">
+  <td>{{ o.market }}: {% if o.market == 'total' %}{{ o.side }} {{ o.line }}{% elif o.side == 'draw' %}draw{% else %}{{ o[o.side] }}{% if o.market == 'spread' %} {{ '%+g'|format(o.line if o.side == 'home' else -o.line) }}{% endif %}{% endif %}
+    {% if o.suspended %}<span class="lk lk-warn">suspended</span>{% elif o.stale %}<span class="lk lk-warn">old</span>{% endif %}</td>
+  <td class="n">{{ '%.2f'|format(o.odds) }}</td><td class="n">{{ '%.1f'|format(o.implied * 100) }}</td>
+  <td class="n">{{ '%.1f'|format(o.fair * 100) if o.fair is not none else '' }}</td>
+  <td class="n">{{ '%.1f%%'|format(o.margin * 100) if o.margin is not none else '' }}</td>
+  {% if o.kalshi %}{% set k = o.kalshi %}
+  <td><a href="/table/kalshi_candles?ticker={{ k.ticker|urlencode }}">{{ k.title }}</a> <small>{{ k.yes or '' }}</small>
+    <span class="lk">{{ k.side|upper }}</span> <span class="lk lk-warn" title="{{ k.note }}">check rules</span>
+    {% if k.status != 'auto' %}<span class="lk lk-{{ k.status }}">{{ k.status }}</span>{% endif %}
+    {% for c in k.poly_condition_ids %}<a class="lk" href="/table/poly_candles?ticker={{ c|urlencode }}">Polymarket</a>{% endfor %}</td>
+  <td class="n">{{ '%.1f'|format(k.bid * 100) if k.bid is not none else '&ndash;'|safe }} / {{ '%.1f'|format(k.ask * 100) if k.ask is not none else '&ndash;'|safe }}</td>
+  <td class="n {{ 'pos' if o.edge is not none and o.edge > 0 else 'neg' }}">{{ '%+.1f'|format(o.edge * 100) if o.edge is not none else '' }}</td>
+  <td class="acts" style="white-space:nowrap">{% for st, sign, tip in [('confirmed', '&#10003;', 'the same question'), ('rejected', '&#10007;', 'not the same'), ('auto', 'undo', 'undo the review')] %}{% if k.status != st %}<button class="btn" title="{{ tip }}"
+    data-e="{{ o.event_id }}" data-m="{{ o.market }}" data-l="{{ o.line }}" data-s="{{ o.side }}" data-status="{{ st }}">{{ sign|safe }}</button>{% endif %}{% endfor %}</td>
+  {% else %}<td></td><td></td><td></td><td></td>{% endif %}
+</tr>
+{% endfor %}
+</table></div>
+{% endif %}
+</main>
+<script>
+document.querySelectorAll('[data-status]').forEach(function (b) {
+  b.addEventListener('click', function () {
+    fetch('/stake/review', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({e: b.dataset.e, m: b.dataset.m, l: b.dataset.l, s: b.dataset.s, status: b.dataset.status})})
+      .then(function (r) { if (r.ok) location.reload(); });
+  });
+});
+</script>
+"""
+
 PAIRS_PAGE_HTML = """<!doctype html>
 {{ THEME|safe }}
 <title>Pairs</title>

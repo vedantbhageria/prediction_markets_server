@@ -83,3 +83,9 @@ POLY_LIST_LAG = _num("POLY_LIST_LAG_SECONDS", 900)
 # Where Polymarket is (the tests point these at a simulated one).
 POLY_GAMMA_URL = os.environ.get("POLY_GAMMA_URL", "").strip() or "https://gamma-api.polymarket.com"
 POLY_DATA_URL = os.environ.get("POLY_DATA_URL", "").strip() or "https://data-api.polymarket.com"
+
+# --- Stake (stake.py): a third set of odds, read-only -------------------------
+# Where its odds come from; empty = off. "file" is the only source so far.
+STAKE_SOURCE = os.environ.get("STAKE_SOURCE", "").strip()
+STAKE_FILE = os.environ.get("STAKE_FILE", "").strip() or "data/stake.json"
+STAKE_POLL_SECONDS = _num("STAKE_POLL_SECONDS", 300, float)
