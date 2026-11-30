@@ -54,6 +54,28 @@
     for (var k in more || {}) o[k] = more[k];
     return chart.addSeries(L.LineSeries, o, pane || 0);
   }
+  // The sum, always centred on 1: amber above, green below, dashed at the limit.
+  function sumSeries(chart, limit, pane) {
+    var Q = window.PM.sum, lim = {v: limit}, marks = [];
+    var s = chart.addSeries(L.BaselineSeries, {baseValue: {type: 'price', price: 1}, lineWidth: 2, lineType: 1, priceLineVisible: false,
+      topLineColor: Q.OVER, topFillColor1: 'rgba(217,119,6,0.34)', topFillColor2: 'rgba(217,119,6,0.06)',
+      bottomLineColor: Q.UNDER, bottomFillColor1: 'rgba(26,156,91,0.06)', bottomFillColor2: 'rgba(26,156,91,0.34)',
+      priceFormat: {type: 'custom', minMove: 0.001, formatter: function (v) { return v.toFixed(3); }},
+      autoscaleInfoProvider: function (own) {
+        var r = own(), d = Math.max(lim.v * 1.25, 0.01);
+        if (r && r.priceRange) d = Math.max(d, Math.abs(r.priceRange.maxValue - 1), Math.abs(r.priceRange.minValue - 1));
+        return {priceRange: {minValue: 1 - d, maxValue: 1 + d}};
+      }}, pane);
+    s.createPriceLine({price: 1, color: C('--muted'), lineWidth: 1, lineStyle: 0, axisLabelVisible: true, title: ''});
+    function mark() {
+      marks.forEach(function (m) { s.removePriceLine(m); });
+      marks = [1 + lim.v, 1 - lim.v].map(function (v) {
+        return s.createPriceLine({price: v, color: C('--faint'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false}); });
+    }
+    mark();
+    s.setLimit = function (v) { lim.v = v; mark(); s.applyOptions({}); };
+    return s;
+  }
   function legend(el) {
     var d = document.createElement('div');
     d.className = 'tv-legend';
@@ -71,9 +93,7 @@
     var step = 5, t0 = 0, last = -1, rows, main = [], vol = null, bid = null, ask = null, sum = null, gaps = [];
     if (o.two) {
       o.ms.forEach(function (m, i) { main.push(line(chart, C(o.colors[i]), {lineWidth: 2, lineType: 1})); });
-      sum = line(chart, C('--ink'), {lineType: 1, priceFormat: {type: 'custom', minMove: 0.1, formatter: function (v) { return v.toFixed(1); }}}, 1);
-      sum.createPriceLine({price: 100, color: C('--muted'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false});
-      if (chart.panes()[1]) chart.panes()[1].setHeight(110);
+      setSum(o.sum);
     } else {
       main.push(candles(chart));
       vol = volume(chart);
@@ -111,7 +131,7 @@
       var t = at(i), out = [];
       if (o.two) {
         rows.held.forEach(function (h) { out.push(dot(t, h[i])); });
-        out.push(dot(t, rows.held[0][i] != null && rows.held[1][i] != null ? (rows.held[0][i] + rows.held[1][i]) * 100 : null));
+        if (sum) out.push(dot(t, total(i)));
       } else {
         var b = rows.bars[0][i];
         out.push(b ? {time: t, open: b[1], high: b[2], low: b[3], close: b[4],
@@ -121,7 +141,27 @@
       }
       return out;
     }
-    function series() { return o.two ? main.concat([sum]) : [main[0], vol, bid, ask]; }
+    function series() { return o.two ? (sum ? main.concat([sum]) : main) : [main[0], vol, bid, ask]; }
+    // The ticked lines added up, where every one has a price.
+    function total(i) {
+      var s = 0, n = 0;
+      for (var k = 0; k < o.ms.length; k++) {
+        if (o.ms[k].insum === false) continue;
+        if (rows.held[k][i] == null) return null;
+        s += rows.held[k][i]; n++;
+      }
+      return n > 1 ? s : null;
+    }
+    // p: {on, limit}. Draws again from the start on the next tick when it comes or goes.
+    function setSum(p) {
+      if (!o.two) return;
+      if (p.on && !sum) {
+        sum = sumSeries(chart, p.limit, 1);
+        if (chart.panes()[1]) chart.panes()[1].setHeight(Math.max(90, Math.round(el.clientHeight * 0.27)));
+      } else if (!p.on && sum) { chart.removeSeries(sum); sum = null; }
+      else if (sum) sum.setLimit(p.limit);
+      last = -1;
+    }
 
     function draw(st) {
       var now = Date.now() / 1000, fresh = st.reset || st.step !== step || last < 0 || now - t0 > 5 * 3600;
@@ -173,11 +213,11 @@
     function label(i) {
       if (!rows) return;
       if (o.two) {
-        var k = i == null ? last : i;
-        leg.innerHTML = o.ms.map(function (m, j) {
+        var k = i == null ? last : i, tt = sum ? total(k) : null;
+        leg.innerHTML = (i == null ? '' : local(at(k), true) + ' ') + o.ms.map(function (m, j) {
           var v = rows.held[j][k];
-          return '<span style="color:' + C(o.colors[j]) + '">' + esc(m.title.slice(0, 34)) + (m.inv ? ' (1 &minus; p)' : '') + ' <b>' + (v == null ? '&ndash;' : P(v)) + '</b></span>'; }).join(' ') +
-          (rows.held[0][k] != null && rows.held[1][k] != null ? ' sum <b>' + ((rows.held[0][k] + rows.held[1][k]) * 100).toFixed(1) + '</b>' : '');
+          return '<span style="color:' + C(o.colors[j]) + '">' + esc((m.sub || m.title).slice(0, 26)) + (m.inv ? ' (1 &minus; p)' : '') + ' <b>' + (v == null ? '&ndash;' : P(v)) + '</b></span>'; }).join(' &middot; ') +
+          (tt != null ? ' &middot; sum <b>' + tt.toFixed(3) + '</b>' : '');
         return;
       }
       if (i == null) { for (i = last; i >= 0 && !rows.bars[0][i]; i--); }
@@ -189,7 +229,7 @@
       leg.over = !!(p && p.point && p.time != null);
       label(leg.over ? idx(p.time) : null);
     });
-    return {draw: draw, show: show, theme: function () { chart.applyOptions(look()); if (vol) vol.applyOptions({color: C('--accent-line')}); },
+    return {draw: draw, show: show, setSum: setSum, theme: function () { chart.applyOptions(look()); if (vol) vol.applyOptions({color: C('--accent-line')}); },
             destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
   }
 
@@ -276,32 +316,47 @@
             destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
   }
 
-  // Two markets as lines. raw: [[[ms, v]...], ...]; names(i), invert(i), colors.
+  // Several markets as lines. raw: [[[ms, v]...], ...]; names(i), invert(i), insum(i), colors, sum: {on, limit}.
   function lines(el, raw, o) {
-    var chart = make(el, false, true), leg = legend(el), ss = raw.map(function (_, i) {
+    var chart = make(el, false, true), leg = legend(el), sum = null, pts = [], ss = raw.map(function (_, i) {
       return line(chart, C(o.colors[i]), {lineWidth: 2, lineType: 1, crosshairMarkerVisible: true}); });
     function val(i, v) { return o.invert(i) ? 1 - v : v; }
     function fill() {
-      raw.forEach(function (pts, i) {
-        ss[i].setData(pts.map(function (p) { return {time: Math.round(p[0] / 1000), value: val(i, p[1])}; })); });
+      var lists = [];
+      raw.forEach(function (p, i) {
+        ss[i].setData(p.map(function (x) { return {time: Math.round(x[0] / 1000), value: val(i, x[1])}; }));
+        if (o.insum(i)) lists.push(p.map(function (x) { return [x[0], val(i, x[1])]; }));
+      });
+      pts = lists.length > 1 ? window.PM.sum.join(lists) : [];
+      if (sum) sum.setData(pts.map(function (p) { return {time: Math.round(p[0] / 1000), value: p[1]}; }));
       label(null);
     }
-    function held(pts, sec) {                       // the last value at or before
-      var a = 0, b = pts.length - 1;
-      if (!pts.length || sec * 1000 < pts[0][0]) return null;
-      while (a < b) { var m = (a + b + 1) >> 1; if (pts[m][0] <= sec * 1000) a = m; else b = m - 1; }
-      return pts[a][1];
+    function setSum(p) {
+      if (p.on && !sum) {
+        sum = sumSeries(chart, p.limit, 1);
+        if (chart.panes()[1]) chart.panes()[1].setHeight(Math.max(90, Math.round(el.clientHeight * 0.27)));
+        fill();
+      } else if (!p.on && sum) { chart.removeSeries(sum); sum = null; }
+      else if (sum) sum.setLimit(p.limit);
+    }
+    function held(list, ms) {                        // the last value at or before
+      var a = 0, b = list.length - 1;
+      if (!list.length || ms < list[0][0]) return null;
+      while (a < b) { var m = (a + b + 1) >> 1; if (list[m][0] <= ms) a = m; else b = m - 1; }
+      return list[a][1];
     }
     function label(sec) {
-      leg.innerHTML = (sec == null ? '' : date(sec) + ' ' + local(sec) + ' ') + raw.map(function (pts, i) {
-        var v = sec == null ? (pts.length ? pts[pts.length - 1][1] : null) : held(pts, sec);
+      var ms = sec == null ? Infinity : sec * 1000 + 999, t = held(pts, ms);
+      leg.innerHTML = (sec == null ? '' : date(sec) + ' ' + local(sec) + ' ') + raw.map(function (p, i) {
+        var v = held(p, ms);
         return '<span style="color:' + C(o.colors[i]) + '">' + esc(o.names(i)) + (o.invert(i) ? ' (1 &minus; p)' : '') + ' <b>' +
-          (v == null ? '&ndash;' : P(val(i, v))) + '</b></span>'; }).join(' ');
+          (v == null ? '&ndash;' : P(val(i, v))) + '</b></span>'; }).join(' &middot; ') + (t == null || !sum ? '' : ' &middot; sum <b>' + t.toFixed(3) + '</b>');
     }
     chart.subscribeCrosshairMove(function (p) { label(p && p.point && p.time != null ? p.time : null); });
     fill();
+    setSum(o.sum);
     chart.timeScale().fitContent();
-    return {series: true, draw: function () {}, redraw: fill, theme: function () { chart.applyOptions(look()); },
+    return {series: true, draw: function () {}, redraw: fill, setSum: setSum, theme: function () { chart.applyOptions(look()); },
             destroy: function () { chart.remove(); if (leg.parentNode) leg.parentNode.removeChild(leg); }};
   }
 

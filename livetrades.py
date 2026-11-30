@@ -4,7 +4,9 @@ kept a short while in Redis, never written to the database.
     Kalshi       its trade list (GET /markets/trades) and order book (GET
                  /markets/{ticker}/orderbook), each read every KALSHI_EVERY
                  seconds for each watched market, from the shared budget at
-                 the viewer's priority -- so at most KALSHI_MOST at once.
+                 the viewer's priority -- up to KALSHI_FULL of them; with more
+                 (at most KALSHI_MOST) each is read less often, so all of them
+                 together never ask for more than KALSHI_FULL would.
     Polymarket   its market WebSocket, which pushes each trade as it happens
                  (its REST trade list runs about 7 minutes behind). The office
                  and mobile networks here cut that connection, so it goes
@@ -41,6 +43,7 @@ nothing outlives two hours.
 """
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -64,7 +67,8 @@ BACKGROUND_EVERY = 10.0         # seconds between reads of one only hidden tabs 
 PAGES = 5                       # trade-list pages one read takes; what is left is filled next rounds
 FEED_MOST = 5000                # trades one answer to a page holds; it asks again at once for more
 KALSHI_EVERY = 2.0              # seconds between reads of a watched Kalshi market
-KALSHI_MOST = 2                 # Kalshi markets watched at once (each ~60 requests a minute)
+KALSHI_FULL = 2                 # Kalshi markets read at that pace (each ~60 requests a minute)
+KALSHI_MOST = 6                 # Kalshi markets watched at once
 BOOK_DEPTH = 15                 # price levels kept per side
 POLY_MOST = 10                  # Polymarket markets on the WebSocket at once
 START_BACK = 15 * 60            # a newly watched market starts this far back
@@ -250,7 +254,8 @@ def stretches(venue, ident):
         out = [[lo, hi, "filling"] for lo, hi in w.get("holes", []) + w.get("fills", [])]
         heard = w["alive"] or w["since"]
         quiet = POLY_QUIET if venue == "poly" else (
-            KALSHI_QUIET if now - w["front"] < 15 else BACKGROUND_EVERY + KALSHI_QUIET)
+            KALSHI_QUIET + _kalshi_every(now) - KALSHI_EVERY if now - w["front"] < 15
+            else BACKGROUND_EVERY + KALSHI_QUIET)
         if now - heard > quiet:
             out.append([heard, now, "down"])
     return out
@@ -329,13 +334,25 @@ def _kalshi_read(ident, w):
             w["holes"].append([lo, oldest])
 
 
+_turns = itertools.count(1)
+
+
+def _kalshi_every(now):
+    """Seconds between reads of one Kalshi market being looked at: longer the
+    more of them there are. Called with _lock held."""
+    n = sum(1 for (v, _), w in _watch.items() if v == "kalshi" and now - w["front"] < 15)
+    return KALSHI_EVERY * max(1.0, n / KALSHI_FULL)
+
+
 def _kalshi_round():
     now = time.time()
     with _lock:
-        todo = [(ident, w) for (v, ident), w in _watch.items() if v == "kalshi"
-                and (now - w["front"] < 15 or now - w.get("read", 0) >= BACKGROUND_EVERY)]
+        # The longest unread first, and no more in a round than the pace allows.
+        due = [(ident, w) for (v, ident), w in _watch.items() if v == "kalshi"
+               and now - w.get("read", 0) >= (KALSHI_EVERY if now - w["front"] < 15 else BACKGROUND_EVERY) - 0.5]
+        todo = sorted(due, key=lambda x: x[1].get("turn", 0))[:KALSHI_FULL]
     for ident, w in todo:
-        w["read"] = now
+        w["read"], w["turn"] = now, next(_turns)
         try:
             _kalshi_read(ident, w)
             w["alive"] = time.time()

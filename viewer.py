@@ -44,6 +44,7 @@ import ondemand
 import paths
 from db import connection
 import linkview
+import marketsearch
 import logbook
 import ratelimit
 import settings
@@ -569,7 +570,7 @@ def topbar(active=""):
     # The charts page has this box already (its own, with the bar size).
     search = "" if active == "charts" else (
         '<form class="pm-search" action="/visualise" method="get" role="search">'
-        '<input name="ticker" id="pm-q" type="search" placeholder="Search markets   /"'
+        '<input name="ticker" id="pm-q" type="search" placeholder="Search: tennis, Fed, a team   /"'
         ' autocomplete="off" aria-label="Search markets by title, ticker or condition id">'
         '<span class="pm-sugg" id="pm-sugg"></span></form>')
     out = (f'<a href="/logout" title="sign out" aria-label="Sign out">{OUT_ICON}</a>'
@@ -582,7 +583,8 @@ def topbar(active=""):
         '<button type="button" class="pm-helpbtn" onclick="pmHelp()"'
         ' title="show or hide the explanations on this page">?</button>'
         '<button type="button" onclick="pmTheme()" title="light or dark">&#9680;</button>'
-        f'{out}</span></div>')
+        f'{out}</span></div>'
+        f'<script src="/static/web/site.js?v={_web_file("site.js")[2]}"></script>')
 
 
 app.jinja_env.globals["topbar"] = topbar
@@ -595,6 +597,50 @@ app.jinja_env.globals["topbar"] = topbar
 # fetched at once and nothing else ever is. Only the theme stays inline: it has
 # to be set before the page first paints.
 PM_CSS = """ .linkbox { line-height: 1.6; }
+ /* Compact tables: the same everywhere. */
+ table.gt { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 12.5px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+ table.gt th { position: sticky; top: 0; z-index: 1; background: var(--soft); color: var(--muted); font-weight: 500; font-size: 11px;
+               text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+ table.gt td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--line2); white-space: nowrap; height: 22px; }
+ table.gt th.l, table.gt td.l { text-align: left; }
+ table.gt td.l { max-width: 0; width: 60%; overflow: hidden; text-overflow: ellipsis; }
+ table.gt tbody tr:hover td { background: var(--soft2); }
+ table.gt td a { color: inherit; text-decoration: none; } table.gt td a:hover { color: var(--link); }
+ table.gt i { color: var(--muted); font-style: normal; }
+ .vb { display: inline-block; width: 15px; height: 15px; line-height: 15px; text-align: center; border-radius: 3px; font-size: 9.5px;
+       font-weight: 700; color: #fff; margin-right: 6px; vertical-align: 1px; flex: none; }
+ .vb.k { background: #2a6099; } .vb.p { background: #99542a; }
+ .card2 { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+ .btn2 { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; font-size: 13px;
+         padding: 5px 12px; cursor: pointer; white-space: nowrap; } .btn2:hover { border-color: var(--accent); color: var(--accent); }
+ .btn2:disabled { opacity: .45; cursor: default; }
+ .pm-sugg a.all { text-align: center; color: var(--link); } .sugg a.all { text-align: center; color: var(--link); }
+ .sugg i, .pm-sugg i { color: var(--muted); font-style: normal; }
+ /* The market picker. */
+ dialog.pk { width: min(860px, 96vw); height: min(680px, 90vh); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+             color: var(--ink); box-shadow: 0 12px 48px rgba(0,0,0,.35); overflow: hidden; }
+ dialog.pk[open] { display: flex; flex-direction: column; }
+ dialog.pk::backdrop { background: rgba(0,0,0,.45); }
+ .pk .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+ .pk .seg button { border: 0; border-right: 1px solid var(--line2); background: none; color: var(--muted); padding: 4px 11px; font: inherit; font-size: 12.5px; cursor: pointer; }
+ .pk .seg button:last-child { border-right: 0; } .pk .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+ .pk-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px 6px; font-size: 15px; margin: 0; }
+ .pk .icob { border: 0; background: none; color: var(--muted); font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 6px; }
+ .pk-bar { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 8px; } .pk-bar input { flex: 1 1 260px; padding: 7px 10px; font-size: 14px; }
+ .pk-topics { display: flex; gap: 5px; padding: 0 14px 8px; overflow-x: auto; scrollbar-width: none; }
+ .pk-topics button { flex: none; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--muted); font: inherit; font-size: 12px; padding: 2px 10px; cursor: pointer; }
+ .pk-topics button:hover { color: var(--ink); } .pk-topics button.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+ .pk-list { flex: 1; overflow-y: auto; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); min-height: 0; }
+ .pk-list tr { cursor: pointer; } .pk-list tr.had { cursor: default; opacity: .5; } .pk-list tr.on td { background: var(--accent-soft); }
+ .pk-list td.a { color: var(--accent); font-weight: 700; width: 44px; } .pk-list p { text-align: center; color: var(--faint); font-size: 12px; margin: 8px; }
+ .pk-foot { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 8px 14px; font-size: 12.5px; color: var(--muted); min-height: 30px; } .pk-foot .grow { flex: 1; }
+ #pk-sel button { border: 1px solid var(--accent-line); border-radius: 12px; background: var(--accent-soft); color: var(--ink); font: inherit; font-size: 12px; padding: 2px 9px; margin-left: 5px; cursor: pointer; }
+ .pk-foot .go { border: 0; border-radius: 6px; background: #2a6099; color: #fff; font: inherit; font-size: 13.5px; padding: 6px 16px; cursor: pointer; } .pk-foot .go:disabled { opacity: .45; cursor: default; }
+ /* The sum of several lines. */
+ .sumbar { display: flex; flex-wrap: wrap; gap: 3px 18px; align-items: baseline; padding: 5px 10px; font-size: 12.5px; color: var(--muted); background: var(--soft2);
+           border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; } .sumbar b { color: var(--ink); font-weight: 600; }
+ .sm-v { font-size: 16px; font-weight: 700; color: var(--ink); } .sm-d { font-weight: 600; } .sm-v.off, .sm-d.off { color: #d97706; } .sm-none { color: var(--faint); }
+ @media (max-width: 640px) { table.gt td, table.gt th { padding-left: 5px; padding-right: 5px; } }
  .linkbox .btn { margin-right: 4px; }
  .lk { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: 8px; background: var(--soft);
        color: var(--muted); margin-left: 4px; white-space: nowrap; }
@@ -765,60 +811,6 @@ document.addEventListener('keydown', function (e) {
   e.preventDefault();
   pmSearch(true);
 });
-document.addEventListener('DOMContentLoaded', function () {
-  var box = document.getElementById('pm-q'), list = document.getElementById('pm-sugg');
-  if (!box || !list) return;
-  var timer = null, ctrl = null, at = -1;
-  function esc(t) { return (t || '').replace(/[&<>"]/g, function (c) {
-    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
-  function hide() { list.style.display = 'none'; at = -1; }
-  function items() { return list.querySelectorAll('a'); }
-  function mark(i) {
-    var a = items(); if (!a.length) return;
-    at = (i + a.length) % a.length;
-    a.forEach(function (x, k) { x.classList.toggle('on', k === at); });
-    a[at].scrollIntoView({block: 'nearest'});
-  }
-  function ask() {
-    var q = box.value.trim();
-    if (q.length < 2) { hide(); return; }
-    if (ctrl) ctrl.abort();
-    ctrl = new AbortController();
-    fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal})
-      .then(function (r) { return r.json(); })
-      .then(function (rows) {
-        at = -1;
-        if (!rows.length) list.innerHTML = '<span class="none">nothing matches</span>';
-        else list.innerHTML = rows.map(function (m) {
-          var href = m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) : m.page;
-          return '<a href="' + href + '"><b>' + (m.venue === 'poly' ? 'P' : 'K') + '</b>' + esc(m.title) +
-            (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) + ' &middot; ' +
-            (m.n ? m.n.toLocaleString() + ' candles' : 'no candles yet') + '</small></a>';
-        }).join('');
-        list.style.display = 'block';
-      }).catch(function () {});
-  }
-  box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
-  box.addEventListener('focus', function () {
-    if (list.innerHTML && box.value.trim().length >= 2) list.style.display = 'block'; });
-  box.addEventListener('keydown', function (e) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); mark(at + 1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); mark(at - 1); }
-    else if (e.key === 'Enter' && at >= 0 && items()[at]) { e.preventDefault(); location.href = items()[at].href; }
-    else if (e.key === 'Escape') { hide(); box.blur(); }
-  });
-  document.addEventListener('click', function (e) {
-    if (!e.target.closest('.pm-search') && !e.target.closest('.pm-searchbtn')) hide(); });
-});
-function pmTheme() {
-  var root = document.documentElement, now = root.getAttribute('data-theme') ||
-      (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-  var next = now === 'dark' ? 'light' : 'dark';
-  root.setAttribute('data-theme', next);
-  try { localStorage.setItem('pm-theme', next); } catch (e) {}
-  window.dispatchEvent(new Event('themechange'));
-  return false;
-}
 // Subcategory search on a table's category panel: tags from /tags as you type.
 document.addEventListener('DOMContentLoaded', function () {
   document.querySelectorAll('.tagq').forEach(function (box) {
@@ -901,7 +893,7 @@ def static_js():
 # they change, so a deploy that touches only them needs no restart. A page
 # loads them only when it draws a chart with them.
 WEB = Path(__file__).resolve().parent / "web"
-WEB_FILES = ("lightweight-charts.js", "tv.js")
+WEB_FILES = ("lightweight-charts.js", "tv.js", "site.js")
 _web = {}
 
 
@@ -930,7 +922,7 @@ def static_web(name):
 def tv_loader():
     """The script that defines pmTV(): a promise of window.PMTV, loading the
     library the first time it is asked for."""
-    urls = [f"/static/web/{n}?v={_web_file(n)[2]}" for n in WEB_FILES]
+    urls = [f"/static/web/{n}?v={_web_file(n)[2]}" for n in ("lightweight-charts.js", "tv.js")]
     return Markup("""<script>
 (function () {
   var asked = null;
@@ -1339,7 +1331,7 @@ PAGE = """
       <input type="hidden" name="dim" value="{{ dim }}">
       <input type="hidden" name="asset" value="{{ asset_value }}">
       <input type="hidden" name="ticker" value="{{ ticker_value }}">
-      <input name="q" value="{{ q or '' }}" placeholder="search tickers and titles">
+      <input name="q" value="{{ q or '' }}" placeholder="title, ticker or topic (tennis)">
       <button type="submit">search</button>
       {% if q %}<a href="/table/{{ table_name }}?dim={{ dim }}&asset={{ asset_value }}&ticker={{ ticker_value }}">clear</a>{% endif %}
       <select name="limit" onchange="this.form.submit()">
@@ -3528,6 +3520,16 @@ def _tag_counts(venue):
     return [(r["tag"], r["n"]) for r in db.query(sql)]
 
 
+def _topic(name, q):
+    """The label spelt like `q` on this table's venue, or None."""
+    venue = "poly" if name.startswith("poly") else "kalshi"
+    try:
+        rows = _cached(("tags", venue), 600, lambda: _tag_counts(venue), stale=True)
+    except Exception:
+        return None
+    return next((t for t, n in rows if t.lower() == q.lower()), None)
+
+
 @app.route("/tags")
 def tags_search():
     """Subcategories matching ?q= for the venue of ?table=, as JSON, busiest first
@@ -4108,6 +4110,12 @@ def table(name):
     ticker = request.args.get("ticker")
 
     q = (request.args.get("q") or "").strip()
+    if q and name in TAG_TABLES and not asset and not ticker and not request.args.get("titles"):
+        # "tennis" is what a market is about more often than a word in its title.
+        tag = _topic(name, q)
+        if tag:
+            return redirect(f"/table/{name}?" + urlencode({"dim": "tag", "asset": tag, "msg":
+                            f"everything labelled {tag}"}))
     raw_limit = request.args.get("limit", "")
     if raw_limit == "all":
         cap = None
@@ -4223,9 +4231,9 @@ VISUALISE_PAGE = """
 {{ THEME|safe }}
 <title>Charts</title>
 <style>
- :root { --ln-a: var(--accent); --ln-b: #c4621a; }
- @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; } }
- :root[data-theme="dark"] { --ln-b: #f0a35e; }
+ :root { --ln-a: var(--accent); --ln-b: #c4621a; --ln-c: #7c4dbd; --ln-d: #12877a; }
+ @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; } }
+ :root[data-theme="dark"] { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; }
  .ch-find { position: relative; display: inline-block; }
  .ch-find input { width: min(440px, 80vw); padding: 5px 8px; font-size: 13px; }
  .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
@@ -4251,7 +4259,7 @@ VISUALISE_PAGE = """
  .tab .x:hover { color: var(--bad); }
  .tab.add { color: var(--link); padding-right: 10px; }
  .panel { border: 1px solid var(--line); border-top: 0; border-radius: 0 0 8px 8px; padding: 4px 14px 12px; background: var(--bg); min-width: 0; }
- .work { --ch: clamp(380px, calc(100vh - 290px), 1000px); }
+ .work { --ch: clamp(340px, calc(100vh - 400px), 1000px); }
  .work:fullscreen { background: var(--bg); padding: 12px 16px; overflow: auto; --ch: calc(100vh - 150px); }
  .tb { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; padding: 7px 10px;
        border: 1px solid var(--line); border-radius: 8px 8px 0 0; background: var(--soft2); }
@@ -4296,11 +4304,10 @@ VISUALISE_PAGE = """
  .err { color: var(--bad); }
  .empty { padding: 14px 4px 4px; color: var(--muted); font-size: 13px; }
  .top20 { margin-top: 22px; font-size: 13px; overflow-x: auto; }
- .top20 table { border-collapse: collapse; font-size: 13px; width: 100%; max-width: 980px; margin-top: 6px; }
- .top20 th, .top20 td { border-bottom: 1px solid var(--line2); padding: 6px 9px; text-align: left; }
- .top20 th { color: var(--muted); font-weight: normal; font-size: 12px; } .top20 th:nth-child(2) { text-align: right; }
- .top20 tr:hover td { background: var(--soft2); } .top20 td a { color: inherit; text-decoration: none; display: block; }
- .top20 td.n { text-align: right; font-variant-numeric: tabular-nums; }
+ .top20 .card2 { max-width: 980px; margin-top: 6px; }
+ .mk { margin: 10px 0; } .mk .tscroll { overflow-x: auto; } .mk td.px { font-weight: 700; font-size: 13.5px; } .mk td.l { width: 46%; min-width: 150px; }
+ .mk .sw { width: 12px; height: 12px; border-radius: 3px; margin-right: 8px; vertical-align: -1px; } .mk td.c, .mk th.c { text-align: center; } .mk td.c input { margin: 0; vertical-align: -1px; }
+ .mk .rm { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 4px; } .mk .rm:hover { color: var(--bad); }
  @media (max-width: 900px) { .work { --ch: 380px; } .panel { padding: 2px 8px 8px; } }
 </style>
 
@@ -4314,26 +4321,27 @@ VISUALISE_PAGE = """
   player). Each market's candles are downloaded from its venue as its tab opens. Tabs are kept in this browser.</p>
 
 <span class="ch-find">
-  <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
+  <input id="find" placeholder="tennis, Bitcoin, a player, a ticker&hellip;" autocomplete="off" aria-label="Find a market">
   <span class="sugg" id="sugg"></span>
 </span>
+<button type="button" class="btn2" id="browse">Browse markets</button>
 
 <nav class="tabs" id="tabs" aria-label="Open charts"></nav>
 <section class="panel" id="panel"></section>
 
 <div class="top20">
   <b>Busiest open markets</b> <span class="meta">by the last day's volume; any market can be charted: its candles download when it opens</span>
-  <table>
-    <tr><th>market</th><th>volume, last day</th><th>closes</th></tr>
+  <div class="card2"><table class="gt">
+    <tr><th class="l">market</th><th>traded, last day</th><th>closes</th></tr>
     {% for a in top %}
-      <tr><td><a href="/visualise?ticker={{ a.id|urlencode }}" data-open="{{ a.id }}" data-venue="{{ a.venue }}"
-              data-title="{{ a.title or a.id }}"><span class="venue {{ 'v-p' if a.venue == 'poly' else 'v-k' }}">{{
-              'P' if a.venue == 'poly' else 'K' }}</span>{{ (a.title or a.id)[:90] }}</a></td>
-          <td class="n">{{ '{:,.0f}'.format(a.n or 0) }}{{ ' $' if a.venue == 'poly' else '' }}</td><td>{{ a.last }}</td></tr>
+      <tr><td class="l"><a href="/visualise?ticker={{ a.id|urlencode }}" data-open="{{ a.id }}" data-venue="{{ a.venue }}"
+              data-title="{{ a.title or a.id }}"><span class="vb {{ 'p' if a.venue == 'poly' else 'k' }}">{{
+              'P' if a.venue == 'poly' else 'K' }}</span>{{ a.title or a.id }}</a></td>
+          <td>{{ '{:,.0f}'.format(a.n or 0) }}{{ ' $' if a.venue == 'poly' else '' }}</td><td>{{ a.last }}</td></tr>
     {% else %}
       <tr><td colspan="3">the catalogue is empty</td></tr>
     {% endfor %}
-  </table>
+  </table></div>
 </div>
 </main>
 
@@ -4375,6 +4383,26 @@ var BOOT = {{ boot|tojson }};
     var t = {id: 't' + (++S.n), type: 'x', items: [item(a), item(b)], interval: 'auto', start: null, end: null};
     S.tabs.push(t); activate(t.id);
   }
+  var MOST = 4;
+  function itemOf(m) {
+    var sub = m.sub || ''; if (sub && (m.title || '').toLowerCase().indexOf(sub.toLowerCase()) >= 0) sub = '';
+    return {ticker: m.id, venue: m.venue, title: m.title || m.id, sub: sub, invert: false};
+  }
+  // More markets on this tab: a market's own tab becomes a merged one beside it.
+  function addTo(t) {
+    var now = t.type === 'x' ? t.items : [{ticker: t.ticker, venue: t.venue, title: t.title, sub: t.sub, invert: false}];
+    PM.pick({title: 'Add markets to this chart', button: 'Add to chart', max: MOST - now.length, have: now.map(function (i) { return i.ticker; }),
+      done: function (l) {
+        var more = l.map(itemOf);
+        if (t.type === 'x') { t.items = t.items.concat(more); save(); render(); return; }
+        var x = {id: 't' + (++S.n), type: 'x', items: now.concat(more), interval: 'auto', start: null, end: null};
+        S.tabs.push(x); activate(x.id);
+      }});
+  }
+  function browse(q) {
+    PM.pick({title: 'Open markets', q: q || '', button: 'Open', max: 8,
+             done: function (l) { l.forEach(function (m) { openMarket(m); }); }});
+  }
   function closeTab(id) {
     var i = S.tabs.findIndex(function (t) { return t.id === id; });
     if (i < 0) return;
@@ -4385,7 +4413,8 @@ var BOOT = {{ boot|tojson }};
   function activate(id) { S.active = id; save(); render(); }
   function label(t) {
     if (t.type === 'm') return badge(t.venue) + '<span class="t">' + esc(short(t.sub ? t.title + ' \\u2014 ' + t.sub : t.title, 46)) + '</span>';
-    return badge('x') + '<span class="t">' + esc(short(t.items[0].title, 20)) + ' &amp; ' + esc(short(t.items[1].title, 20)) + '</span>';
+    return badge('x') + '<span class="t">' + t.items.slice(0, 2).map(function (i) { return esc(short(i.sub || i.title, 20)); }).join(' &amp; ') +
+      (t.items.length > 2 ? ' +' + (t.items.length - 2) : '') + '</span>';
   }
 
   // Which chart draws the tabs: TradingView's library (with indicators), or the page's own.
@@ -4447,7 +4476,7 @@ var BOOT = {{ boot|tojson }};
     tabsEl.innerHTML = S.tabs.map(function (t) {
       return '<span class="tab' + (t.id === S.active ? ' on' : '') + '" data-id="' + t.id + '" role="tab" tabindex="0"' +
         ' title="' + esc(t.type === 'm' ? t.title + (t.sub ? ' \\u2014 ' + t.sub : '') + ' (' + t.ticker + ')' :
-                     t.items[0].title + ' & ' + t.items[1].title) + '">' + label(t) +
+                     t.items.map(function (i) { return i.title; }).join(' & ')) + '">' + label(t) +
         '<button class="x" data-close="' + t.id + '" aria-label="Close tab">&times;</button></span>';
     }).join('') + '<span class="tab add" id="addtab" role="button" tabindex="0">+ open a market</span>';
     var t = byId(S.active);
@@ -4461,7 +4490,7 @@ var BOOT = {{ boot|tojson }};
   tabsEl.addEventListener('click', function (e) {
     var x = e.target.closest('[data-close]');
     if (x) { e.stopPropagation(); closeTab(x.getAttribute('data-close')); return; }
-    if (e.target.closest('#addtab')) { document.getElementById('find').focus(); return; }
+    if (e.target.closest('#addtab')) { browse(); return; }
     var tab = e.target.closest('[data-id]');
     if (tab) activate(tab.getAttribute('data-id'));
   });
@@ -4469,7 +4498,7 @@ var BOOT = {{ boot|tojson }};
     if (e.key !== 'Enter' && e.key !== ' ') return;
     var tab = e.target.closest('[data-id]');
     if (tab) { e.preventDefault(); activate(tab.getAttribute('data-id')); }
-    else if (e.target.closest('#addtab')) { e.preventDefault(); document.getElementById('find').focus(); }
+    else if (e.target.closest('#addtab')) { e.preventDefault(); browse(); }
   });
 
   // ---- data -------------------------------------------------------------
@@ -4526,7 +4555,7 @@ var BOOT = {{ boot|tojson }};
       '">market page</a><span id="partner" style="font-size:12.5px;font-weight:normal"></span></div><div class="quote" id="cstats"></div>' +
       '<div class="tb">' + ivs(t) +
       (kind === 'tv' ? '<details class="menu"><summary>Indicators &#9662;</summary><span class="lines" id="ind"></span></details>' : '') +
-      '<span class="grow"></span><label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
+      '<span class="grow"></span><button type="button" class="btn2" id="addm">+ Add market</button><label>Merge with <select id="mergewith"' + (others.length ? '' : ' disabled') + '><option value="">' +
       (others.length ? 'another tab\\u2026' : 'open another market first') + '</option>' +
       others.map(function (o) { return '<option value="' + o.id + '">' + esc(short(o.sub ? o.title + ' \\u2014 ' + o.sub : o.title, 70)) +
         ' (' + (o.venue === 'poly' ? 'Polymarket' : 'Kalshi') + ')</option>'; }).join('') + '</select></label>' +
@@ -4536,6 +4565,7 @@ var BOOT = {{ boot|tojson }};
       '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
       (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div></div>';
     kindBox(); ivBox(t);
+    document.getElementById('addm').addEventListener('click', function () { addTo(t); });
     document.getElementById('mergewith').addEventListener('change', function (e) { if (e.target.value) merge(t.id, e.target.value); });
     // The same market on the other venue, if one is linked: one click charts both.
     fetch('/links/of?id=' + encodeURIComponent(t.ticker)).then(function (r) { return r.json(); }).then(function (ls) {
@@ -4697,45 +4727,88 @@ var BOOT = {{ boot|tojson }};
   }
 
   // ---- two markets: lines ---------------------------------------------------
+  var COLS = ['--ln-a', '--ln-b', '--ln-c', '--ln-d'];
   function renderMerged(t) {
     if (t.interval === '5s') t.interval = 'auto';     // tabs saved before 5-second bars were taken out
     panel.innerHTML =
-      '<div class="work"><div class="mhead" style="font-size:14px"><div class="lines">' + t.items.map(function (it, i) {
-        return '<label title="' + esc(it.ticker) + '"><span class="sw" style="background:var(' + (i ? '--ln-b' : '--ln-a') + ')"></span>' +
-          badge(it.venue) + esc(short(it.sub ? it.title + ' \\u2014 ' + it.sub : it.title, 60)) +
-          ' <input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') +
-          ' aria-label="Turn this line round: 1 minus the price"> 1 &minus; p</label>'; }).join('') +
-      '</div></div><div class="tb">' + ivs(t) + '<span class="grow"></span>' +
+      '<div class="work"><div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th>last</th><th>change</th><th>low</th><th>high</th><th>bars</th>' +
+      '<th class="c" title="draw it as 1 minus its price">1 &minus; p</th><th class="c" title="count it in the sum">&Sigma;</th><th></th></tr></thead><tbody>' +
+      t.items.map(function (it, i) {
+        return '<tr><td class="l" title="' + esc(it.title + '  ' + it.ticker) + '"><span class="sw" style="background:var(' + COLS[i] + ')"></span>' + PM.badge(it.venue) +
+          '<a href="/table/' + (it.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(it.ticker) + '">' + esc(it.title) + (it.sub ? ' <i>' + esc(it.sub) + '</i>' : '') + '</a></td>' +
+          ['px', 'ch', 'lo', 'hi', 'nb'].map(function (k) { return '<td class="' + k + '" id="' + k + i + '">&hellip;</td>'; }).join('') +
+          '<td class="c"><input type="checkbox" data-inv="' + i + '"' + (it.invert ? ' checked' : '') + ' aria-label="Turn this line round: 1 minus the price"></td>' +
+          '<td class="c"><input type="checkbox" data-ins="' + i + '"' + (it.nosum ? '' : ' checked') + ' aria-label="Count this line in the sum"></td>' +
+          '<td class="c"><button type="button" class="rm" data-rm="' + i + '" title="take it off" aria-label="Take ' + esc(it.title) + ' off">&times;</button></td></tr>'; }).join('') +
+      '</tbody></table></div><div class="sumbar" id="sumbar" style="display:none"></div></div><div class="tb">' + ivs(t) + '<span class="grow"></span>' +
+      PM.sum.controls() + '<button type="button" class="btn2" id="addm"' + (t.items.length >= MOST ? ' disabled title="no room for more"' : '') + '>+ Add market</button>' +
+      '<a class="btn2" style="text-decoration:none" href="' + '/live?ticker=' + encodeURIComponent(t.items[0].ticker) + t.items.slice(1).map(function (i) { return '&with=' + encodeURIComponent(i.ticker); }).join('') +
+      (t.items.some(function (i) { return i.invert; }) ? '&inv=' + t.items.map(function (i, k) { return i.invert ? k : -1; }).filter(function (k) { return k >= 0; }).join(',') : '') + '">Live</a>' +
       '<span class="seg" id="kind">' + ['classic', 'tv'].map(function (k) { return '<button data-k="' + k + '"' + (k === kind ? ' class="on"' : '') + '>' +
         (k === 'tv' ? 'TradingView' : 'Classic') + '</button>'; }).join('') + '</span><button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button></div>' +
       '<div class="wrap"><canvas id="cv"' + (kind === 'tv' ? ' style="display:none"' : '') + '></canvas><div class="tv" id="tv"' +
       (kind === 'tv' ? '' : ' style="display:none"') + '></div><div id="tip"></div></div><div class="bar" id="status">loading&hellip;</div></div>';
     kindBox(); ivBox(t);
-    panel.querySelectorAll('[data-inv]').forEach(function (box) {
-      box.addEventListener('change', function () { t.items[+box.getAttribute('data-inv')].invert = box.checked; save();
-        if (current && current.series) current.redraw(t); });
+    document.getElementById('addm').addEventListener('click', function () { addTo(t); });
+    PM.sum.wire(function (p) { if (current && current.setSum) current.setSum(p); if (t.fill) t.fill(); });
+    panel.querySelectorAll('[data-inv], [data-ins]').forEach(function (box) {
+      box.addEventListener('change', function () {
+        var i = box.getAttribute('data-inv');
+        if (i !== null) t.items[+i].invert = box.checked; else t.items[+box.getAttribute('data-ins')].nosum = !box.checked;
+        save();
+        if (current && current.series) current.redraw(t);
+        if (t.fill) t.fill();
+      });
     });
-    var status = document.getElementById('status');
-    drawMinutes(t, status);
+    panel.querySelectorAll('[data-rm]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        t.items.splice(+b.getAttribute('data-rm'), 1);
+        if (t.items.length === 1) {                       // one left: its own tab again
+          var it = t.items[0];
+          t.type = 'm'; t.ticker = it.ticker; t.venue = it.venue; t.title = it.title; t.sub = it.sub; delete t.items;
+        }
+        save(); render();
+      });
+    });
+    drawMinutes(t, document.getElementById('status'));
   }
 
   function drawMinutes(t, status) {
-    // One bar size for both: the coarser of the two that "auto" picks, or the one chosen.
+    // One bar size for all: the coarsest of those "auto" picks, or the one chosen.
     var pick = t.interval === 'auto'
       ? Promise.all(t.items.map(function (it) { return candles(it.ticker, 'auto'); })).then(function (ds) {
-          return rank(ds[0].interval) >= rank(ds[1].interval) ? ds[0].interval : ds[1].interval; })
+          return ds.map(function (d) { return d.interval; }).sort(function (a, b) { return rank(b) - rank(a); })[0]; })
       : Promise.resolve(t.interval);
     pick.then(function (iv) {
       return Promise.all(t.items.map(function (it) { return candles(it.ticker, iv); })).then(function (ds) {
         if (byId(S.active) !== t) return;
+        var empty = t.items.filter(function (it, i) { return !ds[i].bars.length; });
+        if (empty.length) { status.innerHTML = '<span class="err">no trades in this market&rsquo;s history: ' + esc(empty[0].title) + '</span>'; return; }
         var closes = ds.map(function (d) { return d.bars.map(function (b) { return [b[0], b[4]]; }); });
+        // The table's numbers, as drawn (turned round where ticked), and the sum's.
+        Object.defineProperty(t, 'fill', {configurable: true, enumerable: false, writable: true, value: function () {
+          var lists = [], end = 0;
+          t.items.forEach(function (it, i) {
+            if (!document.getElementById('px' + i)) return;
+            var v = closes[i].map(function (p) { return it.invert ? 1 - p[1] : p[1]; }), a = v[0], z = v[v.length - 1], d = (z - a) * 100;
+            var put = function (k, h) { document.getElementById(k + i).innerHTML = h; };
+            put('px', P(z)); put('ch', '<span class="' + (d > 0.05 ? 'up' : d < -0.05 ? 'dn' : '') + '">' + (d > 0.05 ? '+' : '') + d.toFixed(1) + '</span>');
+            put('lo', P(Math.min.apply(null, v))); put('hi', P(Math.max.apply(null, v))); put('nb', v.length.toLocaleString());
+            end = Math.max(end, closes[i][closes[i].length - 1][0]);
+            if (!it.nosum) lists.push(closes[i].map(function (p, j) { return [p[0], v[j]]; }));
+          });
+          var bar = document.getElementById('sumbar'), p = PM.sum.pref();
+          if (!bar) return;
+          bar.style.display = p.on ? '' : 'none';
+          bar.innerHTML = '<b>&Sigma; ' + lists.length + ' lines, all that is downloaded</b>' +
+            PM.sum.line(lists.length > 1 ? PM.sum.numbers(PM.sum.join(lists), end, p.limit) : null, p.limit, lists.length);
+        }});
+        t.fill();
         show(t, function (T, el) {
-          return T.lines(el, closes, {colors: ['--ln-a', '--ln-b'], names: function (i) { return short(t.items[i].title, 34); },
-                                      invert: function (i) { return t.items[i].invert; }});
+          return T.lines(el, closes, {colors: COLS, names: function (i) { return short(t.items[i].sub || t.items[i].title, 26); }, sum: PM.sum.pref(),
+                                      invert: function (i) { return t.items[i].invert; }, insum: function (i) { return !t.items[i].nosum; }});
         }, function (cv, tip) { return lineChart(cv, tip, t, closes); });
-        status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; ' + ds.map(function (d, i) {
-          return esc(short(t.items[i].title, 30)) + ' ' + d.bars.length.toLocaleString() + ' bars'; }).join(' &middot; ') +
-          ' &middot; hover for both values at one moment &middot; <span class="hint">drag to pan, wheel to zoom,' +
+        status.innerHTML = '<b>' + labelOf(iv) + '</b> closes &middot; hover for every value at one moment &middot; <span class="hint">drag to pan, wheel to zoom,' +
           ' shift+wheel to scroll, double-click for all</span>';
       });
     }).catch(function (e) { status.innerHTML = '<span class="err">' + esc(e.message || 'failed to load') + '</span>'; });
@@ -4743,14 +4816,16 @@ var BOOT = {{ boot|tojson }};
 
   function lineChart(cv, tip, t, raw) {
     var ctx = cv.getContext('2d'), geom = null, series = [], x0, x1, lo, hi, view = {a: 0, b: 0}, pz = null;
-    var COL = ['--ln-a', '--ln-b'];
+    var COL = COLS, sumP = PM.sum.pref(), sums = [], SUMH = 0;
     function build() {
       series = raw.map(function (pts, i) {
         var inv = t.items[i].invert;
         return pts.map(function (p) { return [p[0], inv ? 1 - p[1] : p[1]]; });
       });
-      x0 = Math.min(series[0][0][0], series[1][0][0]);
-      x1 = Math.max(series[0][series[0].length - 1][0], series[1][series[1].length - 1][0]);
+      x0 = Math.min.apply(null, series.map(function (s) { return s[0][0]; }));
+      x1 = Math.max.apply(null, series.map(function (s) { return s[s.length - 1][0]; }));
+      var lists = series.filter(function (_, i) { return !t.items[i].nosum; });
+      sums = lists.length > 1 ? PM.sum.join(lists) : [];
       if (!view.b) { view.a = x0; view.b = x1; }
     }
     function fit() {                              // the price axis follows what is in view
@@ -4768,7 +4843,8 @@ var BOOT = {{ boot|tojson }};
     function layout() {
       var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
       cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      geom = {w: w, h: h, top: 12, plotH: h - 12 - 30, left: 54, plotW: w - 54 - 14};
+      SUMH = sumP.on ? Math.max(90, Math.round(h * 0.27)) : 0;
+      geom = {w: w, h: h, top: 12, plotH: h - 12 - 30 - (SUMH ? SUMH + 16 : 0), left: 54, plotW: w - 54 - 14};
     }
     function X(ms) { return geom.left + (ms - view.a) / ((view.b - view.a) || 1) * geom.plotW; }
     function Y(v) { return geom.top + (hi - v) / (hi - lo || 1) * geom.plotH; }
@@ -4802,6 +4878,8 @@ var BOOT = {{ boot|tojson }};
         ctx.stroke(); ctx.lineWidth = 1;
       });
       ctx.restore();
+      if (SUMH) PM.sum.panel(ctx, {left: geom.left, top: geom.top + geom.plotH + 16, w: geom.plotW, h: SUMH},
+                             sums.filter(function (p, i) { return p[0] <= view.b && (i + 1 >= sums.length || sums[i + 1][0] >= view.a); }), X, Math.min(x1, view.b), sumP.limit, C);
       if (cross != null) {
         ctx.strokeStyle = C('--line'); ctx.setLineDash([3, 3]); ctx.beginPath();
         ctx.moveTo(Math.round(X(cross)) + 0.5, geom.top); ctx.lineTo(Math.round(X(cross)) + 0.5, geom.top + geom.plotH);
@@ -4817,7 +4895,8 @@ var BOOT = {{ boot|tojson }};
       tip.innerHTML = '<b>' + stamp(ms) + '</b>' + series.map(function (s, i) {
         var p = at(s, ms);
         return '<span class="sw" style="background:var(' + COL[i] + ')"></span> ' + esc(short(t.items[i].title, 34)) +
-          (t.items[i].invert ? ' (1 &minus; p)' : '') + ' <span>' + (p ? P(p[1]) : '&ndash;') + '</span>'; }).join('<br>');
+          (t.items[i].invert ? ' (1 &minus; p)' : '') + ' <span>' + (p ? P(p[1]) : '&ndash;') + '</span>'; }).join('<br>') +
+        (sums.length && ms >= sums[0][0] ? '<br>sum <span>' + at(sums, ms)[1].toFixed(3) + '</span>' : '');
       place(tip, e, r, geom.w);
     });
     cv.addEventListener('mouseleave', function () { tip.style.display = 'none'; draw(); });
@@ -4827,69 +4906,17 @@ var BOOT = {{ boot|tojson }};
     pz = panZoom(cv, view, x0, x1, minSpan, function () { return geom; },
                  function () { tip.style.display = 'none'; draw(); });
     draw();
-    return {series: true, draw: function () { draw(); }, redraw: function (tt) { t = tt; build(); draw(); }};
+    return {series: true, draw: function () { draw(); }, redraw: function (tt) { t = tt; build(); draw(); },
+            setSum: function (p) { sumP = p; draw(); }};
   }
 
   window.addEventListener('resize', function () { if (current) current.draw(); });
   window.addEventListener('themechange', function () { if (current) { if (current.theme) current.theme(); else current.draw(); } });
 
   // ---- finding markets --------------------------------------------------------
-  var box = document.getElementById('find'), list = document.getElementById('sugg'), timer = null, ctrl = null, rows = [], at = -1;
-  var enterWaiting = false, asked = '';
-  function hide() { list.style.display = 'none'; at = -1; }
-  function mark(i) {
-    var a = list.querySelectorAll('a'); if (!a.length) return;
-    at = (i + a.length) % a.length;
-    a.forEach(function (el, k) { el.classList.toggle('on', k === at); });
-  }
-  function choose(m) {
-    hide(); box.value = '';
-    if (m.n) openMarket(m); else location.href = m.page;
-  }
-  function ask() {
-    var q = box.value.trim();
-    if (q.length < 2) { hide(); return; }
-    if (ctrl) ctrl.abort();
-    ctrl = new AbortController();
-    asked = q;
-    fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal})
-      .then(function (r) { return r.json(); })
-      .then(function (found) {
-        rows = found; at = -1; asked = '';
-        if (enterWaiting) {
-          enterWaiting = false;
-          var first = rows.filter(function (r) { return r.n; })[0];
-          if (first) { choose(first); return; }
-        }
-        list.setAttribute('data-q', q);
-        list.innerHTML = !rows.length ? '<span class="none">nothing matches</span>' : rows.map(function (m, i) {
-          return '<a href="' + (m.n ? '/visualise?ticker=' + encodeURIComponent(m.id) : m.page) + '" data-i="' + i + '">' +
-            badge(m.venue) + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) +
-            ' &middot; opens in a new tab</small></a>';
-        }).join('');
-        list.style.display = 'block';
-      }).catch(function (e) { if (!e || e.name !== 'AbortError') { asked = ''; enterWaiting = false; } });
-  }
-  box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
-  box.addEventListener('focus', function () { if (rows.length && box.value.trim().length >= 2) list.style.display = 'block'; });
-  box.addEventListener('keydown', function (e) {
-    if (e.key === 'ArrowDown') { e.preventDefault(); mark(at + 1); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); mark(at - 1); }
-    else if (e.key === 'Enter') {
-      e.preventDefault();
-      // Still typing-to-answer: the matches shown are for older words, or none yet.
-      if (asked || box.value.trim() !== (list.getAttribute('data-q') || '')) {
-        enterWaiting = true; if (!asked) { clearTimeout(timer); ask(); } return;
-      }
-      var m = at >= 0 ? rows[at] : rows.filter(function (r) { return r.n; })[0];
-      if (m) choose(m);
-    } else if (e.key === 'Escape') hide();
-  });
-  list.addEventListener('click', function (e) {
-    var a = e.target.closest('a[data-i]'); if (!a) return;
-    e.preventDefault(); choose(rows[+a.getAttribute('data-i')]);
-  });
-  document.addEventListener('click', function (e) { if (!e.target.closest('.ch-find')) hide(); });
+  var box = document.getElementById('find');
+  PM.box(box, document.getElementById('sugg'), {pick: function (m) { openMarket(m); }, href: function (m) { return '/visualise?ticker=' + encodeURIComponent(m.id); }, all: browse});
+  document.getElementById('browse').addEventListener('click', function () { browse(); });
   document.querySelector('.top20').addEventListener('click', function (e) {
     var a = e.target.closest('a[data-open]'); if (!a) return;
     e.preventDefault();
@@ -4909,7 +4936,7 @@ var BOOT = {{ boot|tojson }};
       if (mt && BOOT.inv) { mt.items[1].invert = true; save(); render(); }
     }
   }
-  else if (BOOT.q) { box.value = BOOT.q; ask(); render(); }
+  else if (BOOT.q) { render(); browse(BOOT.q); }
   else render();
   if (BOOT.open || BOOT.q) history.replaceState(null, '', '/visualise');
 })();
@@ -4922,9 +4949,9 @@ LIVE_PAGE = """
 {{ THEME|safe }}
 <title>Live</title>
 <style>
- :root { --ln-a: var(--accent); --ln-b: #c4621a; }
- @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; } }
- :root[data-theme="dark"] { --ln-b: #f0a35e; }
+ :root { --ln-a: var(--accent); --ln-b: #c4621a; --ln-c: #7c4dbd; --ln-d: #12877a; }
+ @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; } }
+ :root[data-theme="dark"] { --ln-b: #f0a35e; --ln-c: #b794f4; --ln-d: #4fd1c5; }
  .lv-find { position: relative; display: inline-block; }
  .lv-find input { width: min(440px, 80vw); padding: 5px 8px; font-size: 13px; }
  .sugg { display: none; position: absolute; top: 100%; left: 0; z-index: 20; width: min(600px, 92vw);
@@ -4938,7 +4965,7 @@ LIVE_PAGE = """
           border-radius: 3px; font-size: 10px; color: #fff; margin-right: 5px; }
  .v-k { background: var(--accent); } .v-p { background: #99542a; }
  .sw { display: inline-block; width: 16px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
- .work { --ch: clamp(380px, calc(100vh - 290px), 1000px); }
+ .work { --ch: clamp(340px, calc(100vh - 350px), 1000px); }
  .work:fullscreen { background: var(--bg); padding: 12px 16px; overflow: auto; --ch: calc(100vh - 150px); }
  .tb { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 13px; padding: 7px 10px;
        border: 1px solid var(--line); border-radius: 8px 8px 0 0; background: var(--soft2); }
@@ -4987,9 +5014,9 @@ LIVE_PAGE = """
                   border-bottom: 1px solid var(--line2); }
  .book .none { padding: 8px; color: var(--faint); }
  .tape { border: 1px solid var(--line); border-radius: 8px; height: calc(var(--ch) + 3px); overflow-y: auto; font-size: 12px; scrollbar-width: thin; }
- .tape table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
- .tape th { position: sticky; top: 0; background: var(--soft); text-align: right; padding: 4px 8px; font-weight: 500; }
- .tape td { text-align: right; padding: 2px 8px; border-top: 1px solid var(--line2); }
+ .tape table.gt { font-size: 12px; table-layout: fixed; } .tape table.gt td { padding: 2px 8px; height: 19px; overflow: hidden; }
+ .tape table.gt th.l { width: 40%; } .tape table.gt td.l { padding-left: 6px; }
+ .tape table.gt th, .tape table.gt td { padding-left: 4px; padding-right: 6px; } .tape table.gt td.w { font-size: 11.5px; } .tape .sw { width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
  .tape th:first-child, .tape td:first-child { text-align: left; }
  .tape .buy { color: var(--ok); } .tape .sell { color: var(--bad); }
  .tape tr.new td { background: var(--accent-soft); }
@@ -5006,10 +5033,12 @@ LIVE_PAGE = """
  @media (max-width: 900px) { .lv-grid { grid-template-columns: minmax(0, 1fr); } .side-col { height: auto; margin-top: 0; } .tape { height: 300px; flex: none; } #books { max-height: none; } .work { --ch: 340px; } }
  details.lv-busy { margin: 0 !important; flex: 1 1 320px; } details.lv-busy[open] { flex: 1 1 100%; } details.lv-busy:not([open]) > summary { padding-top: 5px; padding-bottom: 5px; } .head-row { align-items: flex-start; }
  .busy-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
- table.busy { border-collapse: collapse; width: 100%; font-size: 13px; }
- table.busy th, table.busy td { border-bottom: 1px solid var(--line2); padding: 3px 6px; text-align: right; white-space: nowrap; }
- table.busy th.l, table.busy td.l { text-align: left; white-space: normal; }
- table.busy th { color: var(--muted); font-weight: normal; font-size: 12px; }
+ .mk { margin: 10px 0; } .mk .tscroll { overflow-x: auto; }
+ .mk td.px { font-weight: 700; font-size: 13.5px; } .mk td.l { width: 42%; min-width: 150px; } .mk .sw { width: 12px; height: 12px; border-radius: 3px; margin-right: 8px; }
+ .mk td.c, .mk th.c { text-align: center; } .mk td.c input { margin: 0; vertical-align: -1px; }
+ .mk .rm { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 4px; } .mk .rm:hover { color: var(--bad); }
+ .mk .live-dot { margin: 0; } .mk td small { color: var(--faint); font-size: 11px; }
+ .mk tr.trouble td.l { color: var(--bad); }
  @media (max-width: 800px) { .busy-grid { grid-template-columns: 1fr; } }
 </style>
 
@@ -5018,8 +5047,9 @@ LIVE_PAGE = """
 <main class="pm-main">
 <div class="pm-head"><h1>Live</h1><span class="sub">trades as they happen; kept two hours in memory, never stored</span></div>
 <p class="help">Pick a market: its trades stream in every 2 seconds, drawn as 1- or 5-second bars, with each trade
-  on the right. <b>Compare with</b> a second market draws both as lines on one time axis; tick <b>1 &minus; p</b> to
-  turn a line round (a Polymarket match is often priced as the other player). Kalshi's trades are read from its trade
+  on the right. <b>Add market</b> draws up to {{ most }} as lines on one time axis; tick <b>1 &minus; p</b> to
+  turn a line round (a Polymarket match is often priced as the other player). <b>&Sigma; sum</b> adds the ticked lines up in a
+  graph of its own, centred on 1, and marks where it is further from 1 than the limit. Kalshi's trades are read from its trade
   list (at most {{ kalshi_most }} Kalshi markets at once, as each costs requests); Polymarket's come over its live feed.
   A market is followed while this page is open, in a hidden tab too (read every 10 seconds then), and for up to ten minutes after; its trades are kept for two hours and then
   dropped. Prices are the YES side (Polymarket: the market's first outcome). The <b>order book</b> on the right is
@@ -5027,16 +5057,17 @@ LIVE_PAGE = """
   dashed lines are the best bid (green) and best ask (red) over time.</p>
 
 <div class="head-row">
+<button type="button" class="btn2" id="choose">{{ 'Choose another market' if ms else 'Choose a market' }}</button>
 <span class="lv-find">
-  <input id="find" placeholder="title, ticker or condition id" autocomplete="off" aria-label="Find a market">
+  <input id="find" placeholder="tennis, Bitcoin, a player, a ticker&hellip;" autocomplete="off" aria-label="Find a market">
   <span class="sugg" id="sugg"></span>
 </span>
-<details class="fold lv-busy" id="busy"{% if not ms %} open{% endif %}><summary>Busiest markets now
+<details class="fold lv-busy" id="{{ 'busy-shown' if ms else 'busy' }}"{% if not ms %} open{% endif %}><summary>Busiest markets now
   <small class="help">open markets with the most trading lately, each venue, worked out from the catalogue's volumes;
   &ldquo;both&rdquo; opens a market with its pair on the other venue</small></summary><div class="in">
 <div class="busy-grid">
 {% for venue, rows, span in busy %}
-  <table class="busy">
+  <div class="card2"><table class="gt busy">
     <tr><th class="l">{{ 'Kalshi' if venue == 'kalshi' else 'Polymarket' }}</th>
         <th title="{{ 'contracts' if venue == 'kalshi' else 'USDC' }}">{{ ('last ' ~ (span // 60) ~ ' min') if span else 'last day' }}</th><th>closes</th><th></th></tr>
     {% for r in rows %}
@@ -5044,8 +5075,8 @@ LIVE_PAGE = """
         <td>{{ '{:,.0f}'.format(r.v24 or 0) }}{{ ' $' if venue == 'poly' else '' }}</td>
         <td>{{ r.closes }}</td>
         <td>{% if r.pair %}<a href="/live?ticker={{ r.pair.k|urlencode }}&with={{ r.pair.p|urlencode }}{{ '&inv=1' if r.pair.inv else '' }}">both</a>{% endif %}</td></tr>
-    {% else %}<tr><td colspan="4" class="help">none open</td></tr>{% endfor %}
-  </table>
+    {% else %}<tr><td colspan="4">none open</td></tr>{% endfor %}
+  </table></div>
 {% endfor %}
 </div>
 </div></details>
@@ -5053,35 +5084,28 @@ LIVE_PAGE = """
 
 {% if ms %}
 <div class="work">
-{% for m in ms %}
-<div class="mhead">{% if ms|length > 1 %}<span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>{% endif %}<span
-  class="venue {{ 'v-p' if m.venue == 'poly' else 'v-k' }}">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{{ m.title }}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}
+{% if ms|length == 1 %}{% set m = ms[0] %}
+<div class="mhead"><span class="vb {{ 'p' if m.venue == 'poly' else 'k' }}" style="margin:0">{{ 'P' if m.venue == 'poly' else 'K' }}</span>{{ m.title }}{% if m.sub %} &mdash; {{ m.sub }}{% endif %}
   <small>{{ m.id }}</small>
-  <a href="/table/{{ 'poly' if m.venue == 'poly' else 'kalshi' }}_candles?ticker={{ m.id|urlencode }}">market page</a>
-  {% if ms|length > 1 %}<a class="rm" href="/live?ticker={{ ms[1 - loop.index0].id|urlencode }}">remove</a>{% endif %}</div>
-{% endfor %}
+  <a href="/table/{{ 'poly' if m.venue == 'poly' else 'kalshi' }}_candles?ticker={{ m.id|urlencode }}">market page</a></div>
+{% endif %}
 <div id="stats"></div>
 <div class="tb">
   <span class="seg" id="step" title="how long each bar is"><button data-v="1">1 s</button><button data-v="5" class="on">5 s</button></span>
   <span class="seg" id="win" title="how much to show"><button data-v="300">5 min</button><button data-v="900" class="on">15 min</button><button data-v="3600">60 min</button></span>
   <span class="seg" id="kind" title="which chart"><button data-k="classic" class="on">Classic</button><button data-k="tv">TradingView</button></span>
   <span class="grow"></span>
-  {% if ms|length > 1 %}
-    {% for m in ms %}<label><input type="checkbox" class="inv" data-i="{{ loop.index0 }}"
-      aria-label="Turn {{ m.title }} round: 1 minus the price"><span class="sw" style="background:var({{ '--ln-b' if loop.index0 else '--ln-a' }})"></span>1 &minus; p</label>{% endfor %}
-  {% else %}
-  {% for l in partner %}<a class="btn" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
-    title="{{ l.poly.title if ms[0].venue == 'kalshi' else l.kalshi.title }}">with the same market on {{ 'Polymarket' if ms[0].venue == 'kalshi' else 'Kalshi' }}</a>{% endfor %}
-  <span class="lv-find">Compare with <input id="find2" placeholder="a second market" autocomplete="off"
-    aria-label="Compare with a second market" style="width:min(230px,50vw)"><span class="sugg" id="sugg2"></span></span>
-  {% endif %}
+  {% if ms|length > 1 %}<span id="sumctl" style="display:inline-flex;gap:10px;align-items:center;flex-wrap:wrap"></span>{% endif %}
+  {% for l in partner %}<a class="btn2" style="text-decoration:none" href="/live?ticker={{ l.kalshi.ticker|urlencode }}&with={{ l.poly.condition_id|urlencode }}{{ '&inv=1' if l.poly.outcome_index == 1 else '' }}"
+    title="{{ l.poly.title if ms[0].venue == 'kalshi' else l.kalshi.title }}">+ same market on {{ 'Polymarket' if ms[0].venue == 'kalshi' else 'Kalshi' }}</a>{% endfor %}
+  <button type="button" class="btn2" id="add"{{ ' disabled title="no room for more"' if ms|length >= most else '' }}>+ Add market</button>
   <button class="icob" id="fs" title="full screen" aria-label="Full screen">&#x26F6;</button>
 </div>
 <div class="lv-grid">
   <div class="wrap"><canvas id="cv"></canvas><div class="tv{{ ' two' if ms|length > 1 else '' }}" id="tv" style="display:none"></div><div id="tip"></div></div>
   <div class="side-col">
     <div id="books"></div>
-    <div class="tape"><table><thead><tr><th>time</th><th>side</th><th>price</th><th>size</th></tr></thead><tbody id="tape"></tbody></table></div>
+    <div class="tape"><table class="gt"><thead><tr><th class="l">time</th><th>side</th><th>price</th><th>size</th></tr></thead><tbody id="tape"></tbody></table></div>
   </div>
 </div>
 <div class="bar"><span class="band" style="background:rgba(214,64,58,.45)"></span>no connection
@@ -5099,43 +5123,29 @@ LIVE_PAGE = """
 (function () {
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) {
     return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); }
-  var MS = {{ ms|tojson }}, INV = {{ 'true' if inv else 'false' }};
+  var MS = {{ ms|tojson }}, INV = {{ inv|tojson }}, MOST = {{ most }};
 
-  // ---- finding a market: any market, candles or not ----
-  function finder(box, list, href) {
-    if (!box) return;
-    var timer = null, ctrl = null;
-    function ask() {
-      var q = box.value.trim();
-      if (q.length < 2) { list.style.display = 'none'; return; }
-      if (ctrl) ctrl.abort();
-      ctrl = new AbortController();
-      fetch('/visualise/search?q=' + encodeURIComponent(q), {signal: ctrl.signal}).then(function (r) { return r.json(); })
-        .then(function (rows) {
-          list.innerHTML = !rows.length ? '<span style="display:block;padding:8px 10px;color:var(--faint)">nothing matches</span>' :
-            rows.map(function (m) {
-              return '<a href="' + href(m.id) + '"><span class="venue ' + (m.venue === 'poly' ? 'v-p">P' : 'v-k">K') +
-                '</span>' + esc(m.title) + (m.sub ? ' &mdash; ' + esc(m.sub) : '') + '<small>' + esc(m.id.slice(0, 46)) + '</small></a>'; }).join('');
-          list.style.display = 'block';
-        }).catch(function () {});
-    }
-    box.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(ask, 250); });
-    box.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') { var a = list.querySelector('a'); if (a) location.href = a.href; }
-      if (e.key === 'Escape') list.style.display = 'none';
-    });
-    document.addEventListener('click', function (e) { if (!box.parentNode.contains(e.target)) list.style.display = 'none'; });
+  // ---- choosing markets ----
+  function liveUrl(ids, inv) {
+    return '/live?ticker=' + encodeURIComponent(ids[0]) + ids.slice(1).map(function (i) { return '&with=' + encodeURIComponent(i); }).join('') +
+      (inv && inv.length ? '&inv=' + inv.join(',') : '');
   }
-  finder(document.getElementById('find'), document.getElementById('sugg'),
-         function (id) { return '/live?ticker=' + encodeURIComponent(id); });
-  if (MS) finder(document.getElementById('find2'), document.getElementById('sugg2'),
-         function (id) { return '/live?ticker=' + encodeURIComponent(MS[0].id) + '&with=' + encodeURIComponent(id); });
+  function turned() { var l = []; (MS || []).forEach(function (m, i) { if (m.inv) l.push(i); }); return l; }
+  function choose(q) {
+    PM.pick({title: MS ? 'Watch another market instead' : 'Choose a market to watch', q: q || '', single: true,
+             done: function (l) { location.href = liveUrl([l[0].id]); }});
+  }
+  document.getElementById('choose').addEventListener('click', function () { choose(); });
+  PM.box(document.getElementById('find'), document.getElementById('sugg'), {href: function (m) { return liveUrl([m.id]); }, all: choose});
   if (!MS) return;
+  document.getElementById('add').addEventListener('click', function () {
+    PM.pick({title: 'Add markets to this view', button: 'Add to Live', max: MOST - MS.length, have: MS.map(function (m) { return m.id; }),
+             done: function (l) { location.href = liveUrl(MS.map(function (m) { return m.id; }).concat(l.map(function (m) { return m.id; })), turned()); }});
+  });
 
   // ---- the feeds: one per market ----
-  var COL = ['--ln-a', '--ln-b'], two = MS.length > 1;
-  if (two) document.getElementById('cv').classList.add('two');
-  MS.forEach(function (m) { m.trades = []; m.cursor = 0; m.ids = {}; m.busy = false; m.down = 0; m.heard = Date.now() / 1000; m.gaps = []; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = ''; m.dirty = null;
+  var COL = ['--ln-a', '--ln-b', '--ln-c', '--ln-d'], two = MS.length > 1, sumP = PM.sum.pref();
+    MS.forEach(function (m) { m.trades = []; m.cursor = 0; m.ids = {}; m.busy = false; m.down = 0; m.heard = Date.now() / 1000; m.gaps = []; m.since = null; m.error = ''; m.inv = false; m.ok = true; m.msg = ''; m.dirty = null; m.inv = INV.indexOf(MS.indexOf(m)) >= 0; m.insum = true;
                             m.book = null; m.quotes = []; m.qlast = 0; });
   var step = 5, win = 900, cv = document.getElementById('cv'), ctx = cv.getContext('2d');
   var tip = document.getElementById('tip'), geom = null, seen = false;
@@ -5221,17 +5231,80 @@ LIVE_PAGE = """
         'was opened here come from its trade history, which runs about 7 minutes behind, so that stretch fills in over the first minutes.' : '');
   }
   // How far the price has moved in the last five minutes, or since the first trade held.
-  function moved(m, now) {
+  function moved(m, now, bare) {
     var ts = m.trades;
     if (ts.length < 2) return '';
     var then = ts[0];
     for (var i = 0; i < ts.length && ts[i].t <= now - 300; i++) then = ts[i];
     var d = (price(m, ts[ts.length - 1].p) - price(m, then.p)) * 100, mins = Math.max(1, Math.round(Math.min(300, now - then.t) / 60));
+    if (bare) return '<span class="' + (d >= 0.05 ? 'up' : d <= -0.05 ? 'dn' : '') + '">' + (d >= 0.05 ? '+' : '') + (Math.abs(d) < 0.05 ? '0.0' : d.toFixed(1)) + '</span>';
     if (Math.abs(d) < 0.05) return '<span class="chg" style="color:var(--faint)">unchanged, ' + mins + ' min</span>';
     return '<span class="chg ' + (d > 0 ? 'up' : 'dn') + '">' + (d > 0 ? '&#9650; +' : '&#9660; ') + d.toFixed(1) + '<small style="font-weight:normal;color:var(--faint)"> in ' + mins + ' min</small></span>';
   }
   function kv(k, v) { return '<span class="kv"><small>' + k + '</small><b>' + v + '</b></span>'; }
+  // Each line's closes in the window, led by the price in force at its start.
+  function closesOf(m, from) {
+    var before = null;
+    for (var i = 0; i < m.trades.length && m.trades[i].t < from; i++) before = m.trades[i];
+    return (before ? [[from, price(m, before.p)]] : []).concat(barsOf(m, from).map(function (b) { return [b[0], b[4]]; }));
+  }
+  function sumOf(from) {
+    var on = MS.filter(function (m) { return m.insum; });
+    return on.length > 1 ? PM.sum.join(on.map(function (m) { return closesOf(m, from); })) : [];
+  }
+  function cell(id, html) { var e = document.getElementById(id); if (e && e._h !== html) { e._h = html; e.innerHTML = html; } }
+  function table() {
+    var box = document.getElementById('stats');
+    if (!box.firstChild) {
+      box.innerHTML = '<div class="card2 mk"><div class="tscroll"><table class="gt"><thead><tr><th class="l">market</th><th>last</th><th>5 min</th><th>bid</th><th>ask</th>' +
+        '<th>spread</th><th title="trades in the last minute">trades/min</th><th title="contracts or shares in the last minute">size/min</th><th>last trade</th>' +
+        '<th class="c" title="draw it as 1 minus its price">1 &minus; p</th><th class="c" title="count it in the sum">&Sigma;</th><th></th></tr></thead><tbody>' +
+        MS.map(function (m, i) {
+          return '<tr id="r' + i + '"><td class="l" title="' + esc(m.title + (m.sub ? ' \u2014 ' + m.sub : '') + '  ' + m.id) + '"><span class="sw" style="background:var(' + COL[i] + ')"></span>' + PM.badge(m.venue) +
+            '<a href="/table/' + (m.venue === 'poly' ? 'poly' : 'kalshi') + '_candles?ticker=' + encodeURIComponent(m.id) + '">' + esc(m.title) + (m.sub ? ' <i>' + esc(m.sub) + '</i>' : '') + '</a></td>' +
+            ['px', 'mv', 'bd', 'ak', 'sp', 'tm', 'vm', 'lt'].map(function (k) { return '<td class="' + k + '" id="' + k + i + '"></td>'; }).join('') +
+            '<td class="c"><input type="checkbox" class="inv" data-i="' + i + '"' + (m.inv ? ' checked' : '') + ' aria-label="Draw ' + esc(m.title) + ' as 1 minus its price"></td>' +
+            '<td class="c"><input type="checkbox" class="ins" data-i="' + i + '" checked aria-label="Count ' + esc(m.title) + ' in the sum"></td>' +
+            '<td class="c"><button type="button" class="rm" data-i="' + i + '" title="take it off" aria-label="Take ' + esc(m.title) + ' off">&times;</button></td></tr>'; }).join('') +
+        '</tbody></table></div><div class="sumbar" id="sumbar"></div></div>';
+      box.addEventListener('change', function (e) {
+        var i = +e.target.getAttribute('data-i');
+        if (e.target.classList.contains('inv')) {
+          MS[i].inv = e.target.checked;
+          history.replaceState(null, '', liveUrl(MS.map(function (m) { return m.id; }), turned()));
+        } else if (e.target.classList.contains('ins')) MS[i].insum = e.target.checked;
+        else return;
+        want.reset = true; books(); stats(); draw();
+      });
+      box.addEventListener('click', function (e) {
+        var b = e.target.closest('.rm'); if (!b) return;
+        var out = +b.getAttribute('data-i'), ids = [], inv = [];
+        MS.forEach(function (m, k) { if (k !== out) { if (m.inv) inv.push(ids.length); ids.push(m.id); } });
+        location.href = liveUrl(ids, ids.length > 1 ? inv : []);
+      });
+    }
+    var now = Date.now() / 1000;
+    MS.forEach(function (m, i) {
+      var minute = m.trades.filter(function (t) { return t.t > now - 60; }), lt = m.trades[m.trades.length - 1], q = quote(m);
+      var vol = minute.reduce(function (a, t) { return a + t.s; }, 0), bad = !m.ok ? m.msg : m.error;
+      cell('px' + i, lt ? P(price(m, lt.p)) : '&ndash;');
+      cell('mv' + i, moved(m, now, true) || '&ndash;');
+      cell('bd' + i, '<span class="up">' + (q.b != null ? P(q.b) : '&ndash;') + '</span>');
+      cell('ak' + i, '<span class="dn">' + (q.a != null ? P(q.a) : '&ndash;') + '</span>');
+      cell('sp' + i, q.b != null && q.a != null ? ((q.a - q.b) * 100).toFixed(1) : '&ndash;');
+      cell('tm' + i, String(minute.length)); cell('vm' + i, fmt(vol));
+      cell('lt' + i, '<span class="live-dot' + (m.ok && !m.error && m.since ? ' on' : '') + '" title="' + esc(bad || (m.since ? 'following' : 'connecting')) + '"></span> ' + (lt ? clock(lt.t * 1000) : m.since ? 'none yet' : '\u2026'));
+      var row = document.getElementById('r' + i);
+      row.classList.toggle('trouble', !!bad);
+      row.firstChild.title = bad ? bad : m.title + (m.sub ? ' \u2014 ' + m.sub : '') + '  ' + m.id;
+    });
+    var bar = document.getElementById('sumbar'), trouble = MS.filter(function (m) { return !m.ok; }).map(function (m) { return m.msg; })[0];
+    bar.style.display = sumP.on || trouble ? '' : 'none';
+    cell('sumbar', (sumP.on ? '<b>&Sigma; ' + MS.filter(function (m) { return m.insum; }).length + ' lines, last ' + win / 60 + ' min</b>' +
+      PM.sum.line(PM.sum.numbers(sumOf(now - win), now, sumP.limit), sumP.limit, MS.filter(function (m) { return m.insum; }).length) : '') + (trouble ? '<span class="err">' + esc(trouble) + '</span>' : ''));
+  }
   function stats() {
+    if (two) { table(); return; }
     var now = Date.now() / 1000;
     document.getElementById('stats').innerHTML = MS.map(function (m, i) {
       var minute = m.trades.filter(function (t) { return t.t > now - 60; }), lt = m.trades[m.trades.length - 1];
@@ -5255,10 +5328,10 @@ LIVE_PAGE = """
   }
   function books() {
     document.getElementById('books').innerHTML = MS.map(function (m, i) {
-      var bk = m.book, head = '<h4><span>' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') +
-        'order book' + (m.inv ? ' (1 &minus; p)' : '') + '</span><span>' + (bk ? 'as of ' + clock(bk.t * 1000) : '') + '</span></h4>';
+      var bk = m.book, head = '<h4><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (two ? '<span class="sw" style="background:var(' + COL[i] + ');width:10px;height:10px"></span>' + esc((m.sub || m.title).slice(0, 18)) : 'order book') +
+        (m.inv ? ' (1 &minus; p)' : '') + '</span><span style="white-space:nowrap">' + (bk ? (two ? '' : 'as of ') + clock(bk.t * 1000) : '') + '</span></h4>';
       if (!bk) return '<div class="book">' + head + '<div class="none">' + (m.ok ? 'waiting for the book\u2026' : '&ndash;') + '</div></div>';
-      var n = two ? 6 : 10;
+      var n = MS.length > 2 ? 4 : two ? 6 : 10;
       var bids = bk.bids.slice(0, n), asks = bk.asks.slice(0, n);
       if (m.inv) {                                  // a YES bid at p is a NO ask at 1 - p
         var nb = asks.map(function (x) { return [1 - x[0], x[1]]; }), na = bids.map(function (x) { return [1 - x[0], x[1]]; });
@@ -5292,7 +5365,7 @@ LIVE_PAGE = """
     body.insertAdjacentHTML('afterbegin', fresh.slice(-(most || 80)).reverse().map(function (x) {
       var t = x.t, side = (t.side || '').toLowerCase(), cls = side === 'buy' || side === 'yes' ? 'buy' : side === 'sell' || side === 'no' ? 'sell' : '';
       var i = MS.indexOf(x.m);
-      return '<tr class="new"><td>' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + clock(t.t * 1000) +
+      return '<tr class="new"><td class="l w" style="max-width:none;width:auto">' + (two ? '<span class="sw" style="background:var(' + COL[i] + ')"></span>' : '') + clock(t.t * 1000) +
         '</td><td class="' + cls + '">' + esc(side) + '</td><td>' + P(price(x.m, t.p)) + '</td><td>' + fmt(t.s) + '</td></tr>'; }).join(''));
     while (body.rows.length > 300) body.deleteRow(body.rows.length - 1);
   }
@@ -5336,7 +5409,7 @@ LIVE_PAGE = """
     window.pmTV().then(function (T) {
       if (kind !== 'tv' || tv) return;
       tip.style.display = 'none'; cv.style.display = 'none'; box.style.display = 'block';
-      tv = T.live(box, {ms: MS, two: two, colors: COL, bars: function (m, from) { return barsOf(m, from); },
+      tv = T.live(box, {ms: MS, two: two, colors: COL, sum: sumP, bars: function (m, from) { return barsOf(m, from); },
                         quotes: quoteSteps, gaps: gapsNow});
       want.reset = true; draw();
     }).catch(function (e) { pick('classic', true); document.getElementById('note').textContent = e.message + '; the classic chart is shown.'; });
@@ -5352,8 +5425,8 @@ LIVE_PAGE = """
     var dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
     cv.width = w * dpr; cv.height = h * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var volH = two ? 0 : 50;
-    var SUMH = two ? 110 : 0;                       // the sum panel under the two lines
-    geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? SUMH + 14 : 60), volTop: h - 26 - 54, from: from, to: to};
+    var SUMH = two && sumP.on ? Math.max(90, Math.round(h * 0.27)) : 0;      // the sum's own graph, under the lines
+    geom = {w: w, h: h, left: 54, top: 10, plotW: w - 64, priceH: h - 36 - (two ? (SUMH ? SUMH + 16 : 0) : 60), volTop: h - 26 - 54, from: from, to: to};
     cur = {sets: sets};
     ctx.clearRect(0, 0, w, h);
     ctx.font = '11px system-ui'; ctx.fillStyle = C('--faint'); ctx.strokeStyle = C('--line2'); ctx.textAlign = 'right';
@@ -5403,33 +5476,9 @@ LIVE_PAGE = """
         ctx.lineTo(X(bs[bs.length - 1][0] + step), Y(bs[bs.length - 1][4]));
         ctx.stroke(); ctx.lineWidth = 1;
       });
-      // The sum: both lines' latest closes added at every bar either has, as a percentage.
-      var keys = {}, sums = [];
-      sets.forEach(function (bs) { bs.forEach(function (b) { keys[b[0]] = 1; }); });
-      Object.keys(keys).map(Number).sort(function (a, b) { return a - b; }).forEach(function (k) {
-        var a = lastAt(sets[0], k), b = lastAt(sets[1], k);
-        if (a && b) sums.push([k, (a[4] + b[4]) * 100]);
-      });
-      cur.sums = sums;
-      var sTop = geom.top + geom.priceH + 14, sMax = Math.max(110, Math.ceil(Math.max.apply(null, sums.map(function (x) { return x[1]; }).concat([0])) + 1));
-      function SY(v) { return sTop + (sMax - Math.max(90, Math.min(sMax, v))) / (sMax - 90) * SUMH; }
-      ctx.strokeStyle = C('--line2'); ctx.fillStyle = C('--faint'); ctx.textAlign = 'right';
-      [90, 100, sMax].forEach(function (v) {
-        var py = Math.round(SY(v)) + 0.5;
-        ctx.setLineDash(v === 100 ? [3, 3] : []); ctx.strokeStyle = v === 100 ? C('--muted') : C('--line2');
-        ctx.beginPath(); ctx.moveTo(geom.left, py); ctx.lineTo(geom.left + geom.plotW, py); ctx.stroke();
-        ctx.fillText(String(v), geom.left - 6, py + 3);
-      });
-      ctx.setLineDash([]);
-      ctx.textAlign = 'left'; ctx.fillText('sum', geom.left + 4, sTop + 11);
-      if (sums.length) {
-        ctx.strokeStyle = C('--ink'); ctx.beginPath();
-        sums.forEach(function (x, j) {
-          if (j === 0) ctx.moveTo(X(x[0]), SY(x[1]));
-          else { ctx.lineTo(X(x[0]), SY(sums[j - 1][1])); ctx.lineTo(X(x[0]), SY(x[1])); }
-        });
-        ctx.lineTo(X(Math.min(to, sums[sums.length - 1][0] + step)), SY(sums[sums.length - 1][1]));
-        ctx.stroke();
+      if (SUMH) {
+        cur.sums = sumOf(from);
+        PM.sum.panel(ctx, {left: geom.left, top: geom.top + geom.priceH + 16, w: geom.plotW, h: SUMH}, cur.sums, X, now, sumP.limit, C);
       }
     }
     ctx.fillStyle = C('--faint'); ctx.textAlign = 'center';
@@ -5489,8 +5538,8 @@ LIVE_PAGE = """
         var b = lastAt(cur.sets[i], k);
         return '<br><span class="sw" style="background:var(' + COL[i] + ')"></span>' + esc(m.title.slice(0, 34)) +
           (m.inv ? ' (1 &minus; p)' : '') + ' <span>' + (b ? P(b[4]) : '&ndash;') + '</span>'; }).join('') +
-        (function () { var a = lastAt(cur.sets[0], k), b = lastAt(cur.sets[1], k);
-          return a && b ? '<br>sum <span>' + ((a[4] + b[4]) * 100).toFixed(1) + '</span>' : ''; })();
+        (function () { var b = null; (cur.sums || []).forEach(function (x) { if (x[0] <= sec) b = x; });
+          return b ? '<br>sum <span>' + b[1].toFixed(3) + '</span>' : ''; })();
     }
     tip.style.display = 'block';
     var tx = e.clientX - r.left + 14; if (tx + tip.offsetWidth > geom.w) tx = e.clientX - r.left - tip.offsetWidth - 14;
@@ -5506,13 +5555,10 @@ LIVE_PAGE = """
   }
   seg('step', function (v) { step = v; });
   seg('win', function (v) { win = v; if (tv) tv.show(v); });
-  if (INV && MS.length > 1) {                 // ?inv=1: the second market is the opposite side
-    MS[1].inv = true;
-    var ib = document.querySelector('.inv[data-i="1"]'); if (ib) ib.checked = true;
+  if (two) {
+    document.getElementById('sumctl').innerHTML = PM.sum.controls();
+    PM.sum.wire(function (p) { sumP = p; if (tv) { tv.setSum(p); want.reset = true; } stats(); draw(); });
   }
-  document.querySelectorAll('.inv').forEach(function (box) {
-    box.addEventListener('change', function () { MS[+box.getAttribute('data-i')].inv = box.checked; want.reset = true; books(); stats(); draw(); });
-  });
   window.addEventListener('resize', function () { draw(); });
   window.addEventListener('themechange', function () { if (tv) { tv.theme(); want.reset = true; } draw(); });
   try { if (localStorage.getItem('pm-live-chart') === 'tv') pick('tv', true); } catch (e) {}
@@ -5540,12 +5586,12 @@ LIVE_PAGE = """
 
 @app.route("/live")
 def live_page():
-    """Trades as they happen for one market, or two drawn together (?with=),
-    from livetrades (nothing stored)."""
+    """Trades as they happen for one market, or several drawn together (?with=,
+    more than once), from livetrades (nothing stored)."""
     import livetrades
-    ms = []
-    for ident in [(request.args.get("ticker") or "").strip(), (request.args.get("with") or "").strip()]:
-        if not ident or any(m["id"] == ident for m in ms):
+    ms, ids = [], [request.args.get("ticker") or ""] + request.args.getlist("with")
+    for ident in (i.strip() for i in ids):
+        if not ident or len(ms) >= LIVE_MOST or any(m["id"] == ident for m in ms):
             continue
         found = db.query("""
             SELECT m.ticker AS id, 'kalshi' AS venue, m.title, COALESCE(m.raw->>'yes_sub_title', '') AS sub
@@ -5554,15 +5600,19 @@ def live_page():
             SELECT condition_id, 'poly', question, '' FROM poly_markets WHERE condition_id = %s""", (ident, ident))
         if found:
             m = dict(found[0])
-            if m["sub"].lower() in ("yes", "no") or m["sub"].lower() in (m["title"] or "").lower():
+            m["title"] = m["title"] or ident
+            if m["sub"].lower() in ("yes", "no") or m["sub"].lower() in m["title"].lower():
                 m["sub"] = ""
             ms.append(m)
+    # ?inv=1,2: which of them (the first is 0) are drawn as 1 - p
+    inv = [int(x) for x in (request.args.get("inv") or "").split(",") if x.isdigit() and int(x) < len(ms)]
     partner = linkview.linked(ms[0]["id"])[:1] if len(ms) == 1 else []
-    return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST,
-                                  inv=request.args.get("inv") == "1", partner=partner,
+    return render_template_string(LIVE_PAGE, ms=ms or None, kalshi_most=livetrades.KALSHI_MOST, most=LIVE_MOST,
+                                  inv=inv, partner=partner,
                                   busy=_cached(("busy",), 60, _busy, stale=True))
 
 
+LIVE_MOST = 4           # markets on one Live page
 BUSY_ROWS = 15
 
 
@@ -5648,7 +5698,7 @@ def pairs_page():
     except ValueError:
         page = 0
     rows, total = linkview.pairs(status=statuses, method=[method] if method else None,
-                                 settles=[settles] if settles else None, q=q or None,
+                                 settles=[settles] if settles else None, q=q or None, topics=True,
                                  sort=sort, limit=PAIRS_PAGE, offset=page * PAIRS_PAGE)
     counts = {}
     for r in linkview.counts():
@@ -5695,10 +5745,10 @@ PAIRS_PAGE_HTML = """<!doctype html>
  .chips a { display: inline-block; padding: 2px 9px; border-radius: 10px; background: var(--soft); color: var(--muted);
             text-decoration: none; margin-right: 3px; font-size: 12px; }
  .chips a.on { background: var(--accent-soft); color: var(--ink); }
- table.pr { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+ table.pr { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 12.5px; line-height: 1.25; }
  table.pr th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line);
                padding: 5px 6px; white-space: nowrap; position: sticky; top: 0; background: var(--bg); }
- table.pr td { border-bottom: 1px solid var(--line2); padding: 5px 6px; vertical-align: top; }
+ table.pr td { border-bottom: 1px solid var(--line2); padding: 3px 6px; vertical-align: top; } table.pr tr:hover td { background: var(--soft2); }
  table.pr td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
  .side { max-width: 380px; }
  .side a { text-decoration: none; color: var(--ink); }
@@ -5722,7 +5772,7 @@ PAIRS_PAGE_HTML = """<!doctype html>
   <b>fed</b> (meeting, move) or <b>general</b> (wording: read both rules). Confirm or reject a pair: the scanner and the
   API keep your answer.</p>
 <form class="filters" method="get">
-  <input name="q" value="{{ args.q }}" placeholder="search either title or a ticker">
+  <input name="q" value="{{ args.q }}" placeholder="a title, a ticker, or a topic: tennis, NBA, Fed">
   <input type="hidden" name="status" value="{{ args.status }}"><input type="hidden" name="method" value="{{ args.method }}">
   <input type="hidden" name="settles" value="{{ args.settles }}"><input type="hidden" name="sort" value="{{ args.sort }}">
   <span class="chips">{% for m, label in [('', 'all'), ('sports', 'sports'), ('crypto', 'crypto'), ('fed', 'fed'), ('events', 'elections and people'), ('general', 'general')] %}<a
@@ -5844,6 +5894,34 @@ def find_markets(q, limit=12):
              "n": 1,
              "page": f"/table/{'poly' if r['venue'] == 'poly' else 'kalshi'}_candles?ticker={quote(r['id'])}"}
             for r in rows]
+
+
+@app.route("/markets/find")
+def markets_find():
+    """Open markets on both venues for any words -- a title, a ticker, or what
+    they are about ("tennis"), the busiest first: marketsearch.py. When nothing
+    open matches, closed markets whose title or ticker does."""
+    a = request.args
+    q = (a.get("q") or "").strip()[:200]
+
+    def number(key, default, top):
+        try:
+            return min(max(int(a.get(key) or default), 0), top)
+        except ValueError:
+            return default
+    limit, offset = number("limit", 50, 200) or 50, number("offset", 0, 100000)
+    venue = a.get("venue") if a.get("venue") in ("kalshi", "poly") else None
+    got = marketsearch.find(q, venue, limit, offset)
+    if got is None or (not got["total"] and not offset and len(q) >= 2):
+        rows = [dict(r, v24=0, closes=None, bid=None, ask=None, open=None if got is None else False)
+                for r in find_markets(q, 30) if venue in (None, r["venue"])]
+        got = {"rows": rows, "total": len(rows), "made": None,
+               "kalshi": sum(r["venue"] == "kalshi" for r in rows), "poly": sum(r["venue"] == "poly" for r in rows)}
+    if a.get("topics"):
+        got["topics"] = marketsearch.topics()
+    answer = jsonify(got)
+    answer.headers["Cache-Control"] = "private, max-age=30"
+    return answer
 
 
 @app.route("/visualise/search")
@@ -6002,6 +6080,8 @@ if __name__ == "__main__":
                      name="refresh").start()
     threading.Thread(target=keep_status, args=(threading.Event(),), daemon=True,
                      name="status").start()
+    threading.Thread(target=marketsearch.keep, args=(threading.Event(),), daemon=True,
+                     name="search").start()
     threading.Thread(target=keep_warm, args=(threading.Event(),), daemon=True,
                      name="warm").start()
 

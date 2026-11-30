@@ -103,6 +103,7 @@ def main():
     # Watching: room, hidden tabs, coming back.
     L._start = lambda: None
     L._watch.clear()
+    most, L.KALSHI_MOST = L.KALSHI_MOST, 2
     check("two Kalshi markets fit", L.watch("kalshi", "A")[0] and L.watch("kalshi", "B")[0])
     check("a third does not while both are wanted", not L.watch("kalshi", "C")[0])
     L._watch[("kalshi", "A")]["asked"] -= L.ROOM_AFTER + 1
@@ -111,10 +112,10 @@ def main():
     keep, L._kalshi_read = L._kalshi_read, lambda ident, w: reads.append(ident)
     for w in L._watch.values():
         w["front"], w["read"] = 0.0, time.time()
-    L._watch[("kalshi", "B")]["front"] = time.time()
+    L._watch[("kalshi", "B")].update(front=time.time(), read=time.time() - 2)
     L._kalshi_round()
     check("a market only hidden tabs want is read less often", reads == ["B"], reads)
-    L._kalshi_read = keep
+    L._kalshi_read, L.KALSHI_MOST = keep, most
     L._watch.clear()
     L.watch("kalshi", "T")
     last = max(t for t, _ in V if t < time.time())

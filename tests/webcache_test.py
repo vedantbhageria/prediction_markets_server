@@ -122,7 +122,8 @@ def main():
     for path in ("/live", "/visualise"):
         html = c.get(path).get_data(as_text=True)
         check(f"{path}: the library is named but not loaded with the page",
-              "/static/web/lightweight-charts.js?v=" in html and '<script src="/static/web/' not in html)
+              "/static/web/lightweight-charts.js?v=" in html and '<script src="/static/web/lightweight' not in html
+              and '<script src="/static/web/tv.js' not in html)
     if failures:
         print(f"{len(failures)} failed")
         sys.exit(1)

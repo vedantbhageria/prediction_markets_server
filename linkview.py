@@ -79,7 +79,7 @@ def shape(r):
     }
 
 
-def pairs(status=None, method=None, settles=None, q=None, category=None, open_only=True,
+def pairs(status=None, method=None, settles=None, q=None, topics=False, category=None, open_only=True,
           sort="gap", limit=500, offset=0):
     where, params = [], []
     if status:
@@ -97,8 +97,11 @@ def pairs(status=None, method=None, settles=None, q=None, category=None, open_on
         where.append("e.category = %s")
         params.append(category)
     if q:
-        where.append("(m.title ILIKE %s OR p.question ILIKE %s OR l.kalshi_ticker ILIKE %s)")
-        params += [f"%{q}%"] * 3
+        # With `topics`, also what the Kalshi market is about: its series' title and tags, its category.
+        about = (" OR e.category ILIKE %s OR EXISTS (SELECT 1 FROM kalshi_series s WHERE s.series_ticker = e.series_ticker"
+                 " AND (s.title ILIKE %s OR array_to_string(s.tags, ' ') ILIKE %s))") if topics else ""
+        where.append("(m.title ILIKE %s OR p.question ILIKE %s OR l.kalshi_ticker ILIKE %s" + about + ")")
+        params += [f"%{q}%"] * (6 if topics else 3)
     if open_only:
         where.append("m.close_time > now() AND p.closed IS NOT TRUE")
     rows = db.query(SELECT + (" WHERE " + " AND ".join(where) if where else ""), tuple(params))
