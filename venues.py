@@ -210,6 +210,11 @@ UNREACHABLE = (requests.ConnectionError,)
 # Requests that reached the link but kept failing once it was back up give up
 # after this many tries, so one bad request cannot wait forever.
 MAX_UNREACHABLE = 5
+# Immediate retries of a dropped connection before the host counts as down.
+# The mobile network here resets up to half of all new HTTPS connections to
+# the venues during the handshake (measured 24 Nov 2026), so a few tries are
+# not enough: 8 more make 9 failures in a row ~0.2% at that rate.
+QUICK_RETRIES = settings.QUICK_RETRIES
 
 
 def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None):
@@ -223,7 +228,7 @@ def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None)
     status = None
     venue = "kalshi" if url.startswith(KALSHI) else "poly" if url.startswith(POLY_HOSTS) else None
     net = link(url)
-    attempt = unreachable = 0
+    attempt = unreachable = blips = 0
     via, tried = None, set()
     while True:
         if not net.wait(stop):
@@ -254,6 +259,14 @@ def call(method, url, params=None, body=None, timeout=10, attempts=1, stop=None)
             if via is not None:
                 continue
             tried.clear()
+            # This network drops single connections now and then: try again
+            # at once a few times before calling the host down (which makes
+            # every request to it wait for the next 30 s check).
+            if blips < QUICK_RETRIES:
+                blips += 1
+                time.sleep(min(0.3 * blips, 2.0))
+                continue
+            blips = 0
             unreachable += 1
             if unreachable >= MAX_UNREACHABLE:
                 raise
@@ -283,13 +296,6 @@ def _notice(url, headers):
 
 def _chunks(items, size):
     return [items[i:i + size] for i in range(0, len(items), size)]
-
-
-def _f(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -337,29 +343,8 @@ def kalshi_events(status, min_close_ts=None, cursor=None):
         params["cursor"] = cursor
 
 
-def kalshi_candles(tickers, start, end, timeout=30, attempts=3, stop=None):
-    """{ticker: [candlestick payloads]} for one-minute candles ending in
-    [start, end] (unix seconds, both inclusive, as Kalshi reads them).
-
-    A ticker Kalshi did not answer for is missing from the result, which is
-    different from one that is present with no candles.
-    """
-    tickers = list(tickers)
-    if len(tickers) > KALSHI_BATCH:
-        raise ValueError(f"{len(tickers)} tickers in one candle request")
-    if len(tickers) * ((end - start) // 60 + 1) > KALSHI_MAX_CANDLES:
-        raise ValueError(f"{len(tickers)} tickers x {(end - start) // 60 + 1} minutes"
-                         " is more than one candle request may ask for")
-    data = call("GET", KALSHI + "/markets/candlesticks",
-                params={"market_tickers": ",".join(tickers), "start_ts": int(start),
-                        "end_ts": int(end), "period_interval": 1},
-                timeout=timeout, attempts=attempts, stop=stop)
-    return {m.get("market_ticker"): m.get("candlesticks") or []
-            for m in data.get("markets") or []}
-
-
-def kalshi_series():
-    return call("GET", KALSHI + "/series", timeout=120, attempts=6).get("series") or []
+def kalshi_series(stop=None):
+    return call("GET", KALSHI + "/series", timeout=120, attempts=6, stop=stop).get("series") or []
 
 
 # ---------------------------------------------------------------------------
@@ -394,13 +379,41 @@ def poly_events(closed=False, end_date_min=None, cursor=None):
         params["after_cursor"] = cursor
 
 
+def _keyset_markets(params):
+    """Every market the keyset listing gives for these filters, following its
+    cursor. It answers {"markets": [...], "next_cursor": ...} like the events
+    listing; a bare list is accepted too."""
+    params, out, seen = dict(params), [], set()
+    while True:
+        data = call("GET", GAMMA + "/markets/keyset", params=params, timeout=60, attempts=6)
+        if isinstance(data, list):
+            return out + data
+        out += (data or {}).get("markets") or []
+        cursor = (data or {}).get("next_cursor") or None
+        if not cursor or cursor in seen:
+            return out
+        seen.add(cursor)
+        params["after_cursor"] = cursor
+
+
 def poly_markets(condition_ids):
-    """Current payloads by condition id, for markets that left the open list."""
+    """Current payloads by condition id (open or closed): the scanner's fresh
+    prices, and markets that left the open list.
+
+    Read from the keyset listing (/markets/keyset): Polymarket retired the
+    offset listing (/markets) with a Sunset date of 1 May 2026. Whether the
+    keyset listing includes closed markets unasked is not relied on: any id
+    missing from the first answer is asked for again as closed."""
     out = []
     for batch in _chunks(list(condition_ids), GAMMA_BATCH):
-        out += call("GET", GAMMA + "/markets",
-                    params={"condition_ids": batch, "limit": len(batch)},
-                    timeout=60, attempts=6) or []
+        got = _keyset_markets({"condition_ids": batch, "limit": len(batch)})
+        found = {m.get("conditionId") for m in got}
+        missing = [c for c in batch if c not in found]
+        if missing:
+            got += [m for m in _keyset_markets({"condition_ids": missing, "limit": len(missing),
+                                                "closed": "true"})
+                    if m.get("conditionId") not in found]
+        out += got
     return out
 
 

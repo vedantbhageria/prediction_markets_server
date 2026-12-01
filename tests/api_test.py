@@ -2,21 +2,19 @@
 
     .venv/bin/python tests/api_test.py          # about five minutes
 
-Builds its own schema (pm_api_test) and Redis prefix, lets discover.py and
-activity.py read the mock once, starts the API on port 18100 and checks:
+Builds its own schema (pm_api_test) and Redis prefix, lets discover.py read
+the mock once, starts the API on port 18100 and checks:
 
   1  keys: none, wrong, revoked, read-only, and the per-key request limit
   2  errors: every refusal has the documented status and code
-  3  the push command: backfills of busy, quiet, closed and never-traded
-     markets store exactly the mock's true trades, and move coverage
-  4  candles: raw = the true traded minutes; forward fill = a fill of the
-     truth worked out here, at 1m, 5m, 1h and 1d, whole-life and mid-life
+  3  candles, downloaded from the mock when asked: raw = the true traded
+     minutes of busy, quiet, closing, closed and never-traded markets
+  4  forward fill = a fill of the truth worked out here, at 1m, 5m, 1h and
+     1d, the whole window and a middle third
   5  paging: small pages joined = one big page; json = csv = parquet
   6  many tickers in one request = each one asked alone
-  7  markets, events, series, categories, latest, hot and status agree
-     with the database
-  8  a duplicate push is refused while one is running, and a job cut short
-     by the API dying is picked up again when it restarts
+  7  markets, events, series, categories, latest and status agree with the
+     database
   9  pmapi.py returns the same data as DataFrames
  10  every request is recorded in api_requests -- key, status, error code,
      rows, bytes, User-Agent -- requests still answer while that table cannot
@@ -42,11 +40,10 @@ API = f"http://127.0.0.1:{API_PORT}"
 ENV = dict(os.environ,
            PGSCHEMA="pm_api_test", REDIS_PREFIX="pmapitest:", PM_STATE_DIR=str(WORK / "state"),
            KALSHI_API_URL=f"http://127.0.0.1:{MOCK_PORT}/trade-api/v2", LIVE_VENUES="kalshi",
-           KALSHI_REQUESTS_PER_MIN="600", BACKFILL_DAYS="2", API_RATE_PER_MIN="100000",
-           API_BACKFILL_PER_MIN="1000", API_JOB_LEASE_SECONDS="20",
+           KALSHI_REQUESTS_PER_MIN="600", API_RATE_PER_MIN="100000",
            PYTHONUNBUFFERED="1")
 os.environ.update({k: ENV[k] for k in ("PGSCHEMA", "REDIS_PREFIX", "PM_STATE_DIR",
-                                       "KALSHI_API_URL", "BACKFILL_DAYS")})
+                                       "KALSHI_API_URL")})
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
@@ -240,9 +237,8 @@ def setup():
             break
         time.sleep(0.2)
     t0 = json.loads((WORK / "mock.json").read_text())["t0"]
-    say("mock Kalshi up; one discovery pass and one scoring")
+    say("mock Kalshi up; one discovery pass")
     run("discover.py", "--once", "--no-prune")
-    run("activity.py", "--once")
     start_api()
     keys = {}
     for name, extra in (("full", []), ("reader", ["--read-only"]), ("slow", ["--rate", "5"]),
@@ -254,7 +250,7 @@ def setup():
 
 
 def test_keys(keys):
-    anon, full = Api(None), Api(keys["full"])
+    anon = Api(None)
     check(requests.get(API + "/health").status_code == 200, "1 /health answers without a key")
     check(error_code(anon.get("/v1/markets")) == (401, "missing_key"), "1 no key: 401")
     check(error_code(Api("pm_wrong").get("/v1/markets")) == (401, "invalid_key"), "1 wrong key")
@@ -265,9 +261,6 @@ def test_keys(keys):
     check(bearer.status_code == 200, "1 Authorization: Bearer works too")
     reader = Api(keys["reader"])
     check(reader.get("/v1/markets").status_code == 200, "1 read-only key reads")
-    t = full.json("/v1/markets", limit=1)["markets"][0]["ticker"]
-    check(error_code(reader.post("/v1/backfill", {"ticker": t})) == (403, "read_only_key"),
-          "1 read-only key cannot backfill")
     slow = Api(keys["slow"])
     # Start at the top of a minute, so all six land in one window.
     time.sleep(61 - time.time() % 60)
@@ -297,11 +290,8 @@ def test_errors(api, ticker):
          (400, "invalid_parameter"), "101 tickers"),
         (api.get("/v1/candles", tickers=f"{ticker},NOPE"), (404, "not_found"),
          "one unknown ticker of two"),
-        (api.post("/v1/backfill", {"ticker": "NO-SUCH-MARKET"}), (404, "not_found"),
-         "backfill of an unknown market"),
-        (api.post("/v1/backfill", {"tick": ticker}), (400, "invalid_parameter"),
-         "backfill without a ticker"),
-        (api.get("/v1/backfill/999999"), (404, "not_found"), "unknown job"),
+        (api.get(f"/v1/markets/{ticker}/trades"), (400, "invalid_parameter"),
+         "trades of a Kalshi market"),
         (api.get("/v1/nothing-here"), (404, "not_found"), "unknown path"),
     ]
     for r, want, what in cases:
@@ -309,58 +299,41 @@ def test_errors(api, ticker):
     say("errors checked")
 
 
-def push(api, tickers):
-    started = {}
-    for t in tickers:
-        r = api.post("/v1/backfill", {"ticker": t})
-        if check(r.status_code == 202, f"3 backfill of {t} accepted: {r.status_code} {r.text[:200]}"):
-            started[t] = r.json()["job_id"]
-    deadline = time.time() + 600
-    done = {}
-    while len(done) < len(started) and time.time() < deadline:
-        for t, job_id in started.items():
-            if t not in done:
-                j = api.json(f"/v1/backfill/{job_id}")
-                if j["status"] in ("done", "failed"):
-                    done[t] = j
-        time.sleep(1)
-    return done
-
-
-def test_push_and_candles(api, by_ticker, picks):
-    jobs_done = push(api, picks)
+def test_candles(api, by_ticker, picks):
+    """Each market's candles, downloaded by the API from the mock when asked:
+    raw over the market's last two days = its true traded minutes; forward
+    fill at every interval = a fill of the truth worked out here, inside what
+    the API says it downloaded."""
+    now = time.time()
     for t in picks:
-        j = jobs_done.get(t)
-        if not check(j is not None and j["status"] == "done", f"3 job for {t} finished: {j}"):
-            continue
         m = by_ticker[t]
-        lo, hi = int(epoch(j["from"])), int(epoch(j["to"]))
-        true_minutes = sum(1 for x in range(lo, hi, 60) if mock_kalshi.candle(m, x))
-        check(j["candles"] == true_minutes, f"3 {t} ({m['kind']}): job wrote {j['candles']}"
-              f" candles, the mock has {true_minutes} traded minutes")
-        info = api.json(f"/v1/markets/{t}")
-        cov = info["candles"]
-        check(epoch(cov["from"]) <= lo and epoch(cov["to"]) >= hi,
-              f"3 {t}: coverage {cov} takes in the job's [{j['from']}, {j['to']})")
-
-        # Raw over the whole job window: exactly the true traded minutes.
+        lo = floor(max(m["open"], now - 2 * 86400), 60)
+        hi = floor(min(m["close"], now) - 120, 60)
+        if hi <= lo:
+            continue
         raw = api.json(f"/v1/markets/{t}/candles", start=lo, end=hi, fill="raw")
-        want = [r for r in expected(m, 60, lo, hi, raw["coverage"], (lo, hi)) if not r[6]]
+        cov = raw["coverage"]
+        stored = (floor(epoch(cov["from"]), 60), floor(epoch(cov["to"]), 60)) if cov["from"] else (lo, lo)
+        want = [r for r in expected(m, 60, lo, hi, cov, stored) if not r[6]]
         check(as_tuples(raw["candles"]) == rounded(want),
-              f"3 {t}: raw candles = the true trades ({len(raw['candles'])} vs {len(want)})")
-        check(raw["coverage"]["complete"], f"3 {t}: coverage complete for the job window")
+              f"3 {t} ({m['kind']}): raw candles = the true trades ({len(raw['candles'])} vs {len(want)})")
+        check(cov["complete"], f"3 {t}: what was downloaded covers the window: {cov}")
 
-        # Forward fill, every interval, whole job window and a mid-life one.
+        # Forward fill, every interval, the whole window and a middle third.
         for name, step in (("1m", 60), ("5m", 300), ("1h", 3600), ("1d", 86400)):
             for a, b in ((lo, hi), (lo + (hi - lo) // 3, lo + 2 * (hi - lo) // 3)):
                 got = all_pages(api, f"/v1/markets/{t}/candles", interval=name, start=a, end=b)
-                body = api.json(f"/v1/markets/{t}/candles", interval=name, start=a, end=b,
-                                limit=1)
-                want = expected(m, step, a, b, body["coverage"], (lo, hi))
-                check(as_tuples(got) == rounded(want),
+                body = api.json(f"/v1/markets/{t}/candles", interval=name, start=a, end=b, limit=1)
+                c = body["coverage"]
+                held = (floor(epoch(c["from"]), 60), floor(epoch(c["to"]), 60)) if c["from"] else (a, a)
+                want = expected(m, step, a, b, c, held)
+                # A bucket still being filled (it runs past what was downloaded)
+                # is the venue's own up-to-the-minute candle: left out.
+                edge = held[1] - step
+                check(as_tuples([g for g in got if epoch(g["ts"]) < edge])
+                      == rounded([w for w in want if w[0] < edge]),
                       f"4 {t} {name} [{a}, {b}) forward: {len(got)} rows vs {len(want)} expected")
-    say(f"pushed {len(picks)} backfills and checked their candles")
-    return jobs_done
+    say(f"checked the candles of {len(picks)} markets")
 
 
 def test_paging_and_formats(api, tickers):
@@ -434,43 +407,11 @@ def test_lists(api):
     lat = api.json("/v1/latest", tickers=",".join(m["ticker"] for m in every[:20]))["latest"]
     check([r["ticker"] for r in lat] == [m["ticker"] for m in every[:20]],
           "7 /latest keeps the order asked for")
-    hot = api.json("/v1/hot")
-    published = json.loads(ratelimit.client().get(ratelimit.KEY + "hot"))
-    check(hot["count"] == len(published["tickers"]) and len(hot["markets"]) == hot["count"],
-          f"7 /hot = the published hot list ({hot['count']})")
+    check(all(r["as_of"] for r in lat), "7 /latest says when the catalogue read it")
     st = api.json("/v1/status")
-    check(st["kalshi"]["reachable"] and st["scans"] and "budget" in st, "7 /status answers")
+    check(st["kalshi"]["reachable"] and "budget" in st["kalshi"]
+          and st["catalogue_read_at"].get("kalshi"), "7 /status answers")
     say("lists and collection state checked")
-
-
-def test_duplicate_and_restart(api, by_ticker, ticker):
-    m = by_ticker[ticker]
-    mock_mode("slow")                       # every Kalshi answer takes 20 s
-    first = api.post("/v1/backfill", {"ticker": ticker})
-    second = api.post("/v1/backfill", {"ticker": ticker})
-    check(first.status_code == 202, "8 the first push is accepted")
-    check(error_code(second) == (409, "already_queued"), f"8 a second push while the first"
-          f" runs is refused: {error_code(second)}")
-    job_id = first.json()["job_id"]
-    for _ in range(60):
-        if api.json(f"/v1/backfill/{job_id}")["status"] == "running":
-            break
-        time.sleep(0.5)
-    stop("api", signal.SIGKILL)             # dies mid-job
-    say("API killed in the middle of a job")
-    mock_mode("normal")
-    start_api()
-    deadline = time.time() + 300
-    while time.time() < deadline:
-        j = api.json(f"/v1/backfill/{job_id}")
-        if j["status"] in ("done", "failed"):
-            break
-        time.sleep(1)
-    check(j["status"] == "done", f"8 the job finished after the restart: {j}")
-    lo, hi = int(epoch(j["from"])), int(epoch(j["to"]))
-    want = sum(1 for x in range(lo, hi, 60) if mock_kalshi.candle(m, x))
-    check(j["candles"] == want, f"8 ...with every candle: {j['candles']} of {want}")
-    say("duplicate refused; a job cut short was finished after the restart")
 
 
 def test_client(key, ticker, many):
@@ -493,9 +434,7 @@ def test_client(key, ticker, many):
     n = db.query("SELECT count(*) AS n FROM kalshi_markets WHERE close_time > now()")[0]["n"]
     check(len(mk) == n, f"9 pm.markets(status='open'): {len(mk)} of {n}")
     check(pm.market(ticker)["ticker"] == ticker, "9 pm.market")
-    j = pm.wait(pm.backfill(ticker, start=time.time() - 3 * 3600))
-    check(j["status"] == "done", "9 pm.backfill + pm.wait")
-    check(len(pm.hot()) > 0 and "kalshi" in pm.status(), "9 pm.hot, pm.status")
+    check("kalshi" in pm.status() and len(pm.latest(many)) == len(many), "9 pm.status, pm.latest")
     say("pmapi client checked")
 
 
@@ -516,9 +455,9 @@ def test_usage(keys, ticker):
              " ORDER BY at LIMIT 1", ticker)
     check(bool(c) and c[0]["row_count"] is not None and c[0]["bytes"] > 0 and c[0]["ms"] > 0,
           f"10 a candles request is recorded with its ticker, rows, bytes and time: {c[:1]}")
-    pushed = rows("SELECT count(*) AS n FROM api_requests WHERE endpoint = '/v1/backfill'"
-                  " AND method = 'POST' AND status = 202 AND tickers IS NOT NULL")[0]["n"]
-    check(pushed >= 13, f"10 backfill pushes are recorded with their ticker ({pushed})")
+    asked = rows("SELECT count(*) AS n FROM api_requests WHERE endpoint = '/v1/markets/{ticker}/candles'"
+                 " AND status = 200 AND tickers IS NOT NULL")[0]["n"]
+    check(asked >= 13, f"10 candle requests are recorded with their ticker ({asked})")
     ua = rows("SELECT count(*) AS n FROM api_requests WHERE user_agent LIKE 'pmapi/1.0 (%%)'")[0]["n"]
     check(ua > 0, f"10 pmapi's requests carry the machine name ({ua})")
 
@@ -562,7 +501,7 @@ def test_usage(keys, ticker):
     for w in ("1h", "7d", "30d"):
         r = requests.get(f"http://127.0.0.1:{VIEWER_PORT}/api-usage?window={w}&refresh=off",
                          timeout=30)
-        check(r.status_code == 200 and "Kalshi request budget" in r.text, f"10 /api-usage?window={w}")
+        check(r.status_code == 200 and "Request budget" in r.text, f"10 /api-usage?window={w}")
     stop("viewer")
     say("request records and the usage page checked")
 
@@ -580,10 +519,9 @@ def main():
     try:
         test_keys(keys)
         test_errors(api, picks[0])
-        test_push_and_candles(api, by_ticker, picks)
+        test_candles(api, by_ticker, picks)
         test_paging_and_formats(api, picks)
         test_lists(api)
-        test_duplicate_and_restart(api, by_ticker, kinds["hot"][5])
         test_client(keys["full"], picks[0], picks[:4])
         test_usage(keys, picks[0])
     finally:

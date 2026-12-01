@@ -1,83 +1,91 @@
-"""Database side of collection: schema setup, upserts, candles in, old rows out.
+"""Database side of the catalogue: schema setup, upserts, old rows out.
 
-Every candle is one minute, stamped with the start of that minute, and only
-minutes with a trade are stored.
+Only the catalogue (markets, events, series), the pairs and the search's
+records are stored. Candles and trades are downloaded when asked for and kept
+in Redis for a while (ondemand.py), never here.
 """
 
+import hashlib
+import time
 from datetime import datetime, timedelta, timezone
 
+from psycopg2 import errors
 from psycopg2.extras import execute_values
 
 import db
 import paths
 from db import connection
 
-# Deleting or overwriting candles in a compressed chunk decompresses them, and
-# TimescaleDB refuses by default past 100,000 rows in one transaction: prune
-# and backfills into compressed days would fail. 0 lifts the limit for the
-# transactions that set it.
-UNLIMITED_DECOMPRESSION = "SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"
-# Every writer that touches several kalshi_tracking rows locks them first, in
-# ticker order. Two writers taking rows in the same order can only queue,
-# never deadlock (live's fetches, activity's scoring and backfill used to).
-LOCK_TRACKING = ("SELECT 1 FROM kalshi_tracking WHERE ticker = ANY(%s)"
-                 " ORDER BY ticker FOR UPDATE")
 SCHEMA_LOCK = 72405210          # pg_advisory_lock key: one schema check at a time
+SCHEMA_TRIES = 5
+SCHEMA_WAIT = "20s"             # the longest a layout change waits for a table
 
-# Per venue: where candles live, what they key on, and which table owns the key.
-VENUES = {
-    "kalshi": {"table": "kalshi_candles", "key": "ticker", "dim": "kalshi_markets",
-               "cols": ["open", "high", "low", "close", "volume", "open_interest"]},
-    "poly": {"table": "poly_candles", "key": "condition_id", "dim": "poly_markets",
-             "cols": ["open", "high", "low", "close", "volume"]},
-}
-
-
-TIMESCALE_SQL = paths.ROOT / "timescale.sql"
 VECTOR_SQL = paths.ROOT / "vector.sql"
-# (rollup, end offset, how often it refreshes)
-ROLLUPS = [("kalshi_candles_5m", "5 minutes", "5 minutes"),
-           ("kalshi_candles_15m", "15 minutes", "15 minutes"),
-           ("kalshi_candles_1h", "1 hour", "30 minutes"),
-           ("poly_candles_5m", "5 minutes", "5 minutes"),
-           ("poly_candles_15m", "15 minutes", "15 minutes"),
-           ("poly_candles_1h", "1 hour", "30 minutes")]
 
 
-def has_timescale():
-    return bool(db.query("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"))
+def _schema_mark():
+    """What the layout files say now (and which extensions they apply to)."""
+    h = hashlib.sha256()
+    for path in (paths.SCHEMA, VECTOR_SQL):
+        h.update(path.read_bytes())
+    h.update(f"{has_vector()}".encode())
+    return h.hexdigest()
 
 
-def _statements(sql):
-    """Split a script into statements, keeping $$-quoted blocks whole."""
-    out, current, quoted = [], [], False
-    for line in sql.splitlines():
-        if line.strip().startswith("--") and not quoted:
-            continue
-        current.append(line)
-        quoted ^= line.count("$$") % 2 == 1
-        if not quoted and line.rstrip().endswith(";"):
-            out.append("\n".join(current).strip())
-            current = []
-    if "".join(current).strip():
-        out.append("\n".join(current).strip())
-    return out
+def _schema_applied():
+    """The mark of the layout this schema last had applied, or None.
+
+    Looked up in the current schema only: the tests put their own schema in
+    front of public on the search path, and an unqualified name would find
+    public's mark -- the layout would then never be made in the test's schema,
+    and every write would land in the real tables (25 Nov 2026)."""
+    r = db.query("SELECT current_schema() AS s,"
+                 " to_regclass(quote_ident(current_schema()) || '.schema_applied') AS t")[0]
+    if not r["t"]:
+        return None
+    rows = db.query(f'SELECT mark FROM "{r["s"]}".schema_applied')
+    return rows[0]["mark"] if rows else None
 
 
 def ensure_schema():
-    """Tables, then the TimescaleDB layer if the extension is installed.
+    """Tables, then the vector search's layer if pgvector is enabled.
 
-    The Timescale part runs statement by statement outside a transaction,
-    because continuous aggregates cannot be created inside one. Programs
-    starting together (the API's worker processes) take turns.
+    The layout files are applied only when they have changed since they were
+    last applied here (schema_applied remembers), so a program starting does
+    not touch the layout at all: applying it takes exclusive locks, and doing
+    that on every start deadlocked with programs that were writing. When they
+    have changed, programs starting together take turns, the change gives up
+    on a table it cannot have within SCHEMA_WAIT rather than queueing every
+    reader behind it, and is tried again.
     """
+    mark = _schema_mark()
+    if _schema_applied() == mark:
+        return
     pool = db.get_pool()
     holder = pool.getconn()
     holder.autocommit = True
     try:
         with holder.cursor() as cur:
             cur.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK,))
-        return _ensure_schema()
+        if _schema_applied() == mark:       # another program applied it while this one waited
+            return
+        for attempt in range(1, SCHEMA_TRIES + 1):
+            try:
+                _ensure_schema()
+                break
+            except (errors.DeadlockDetected, errors.LockNotAvailable) as exc:
+                if attempt == SCHEMA_TRIES:
+                    raise
+                print(f"layout change could not get a table ({type(exc).__name__});"
+                      f" trying again in {5 * attempt}s", flush=True)
+                time.sleep(5 * attempt)
+        with connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS schema_applied (only_row boolean PRIMARY KEY"
+                            " DEFAULT true CHECK (only_row), mark text NOT NULL,"
+                            " at timestamptz NOT NULL DEFAULT now())")
+                cur.execute("INSERT INTO schema_applied (mark) VALUES (%s) ON CONFLICT (only_row)"
+                            " DO UPDATE SET mark = EXCLUDED.mark, at = now()", (mark,))
     finally:
         try:
             with holder.cursor() as cur:
@@ -95,36 +103,13 @@ def has_vector():
 def _ensure_schema():
     with connection() as conn:
         with conn.cursor() as cur:
+            cur.execute(f"SET LOCAL lock_timeout = '{SCHEMA_WAIT}'")
             cur.execute(paths.SCHEMA.read_text(encoding="utf-8"))
     if has_vector():
         with connection() as conn:
             with conn.cursor() as cur:
+                cur.execute(f"SET LOCAL lock_timeout = '{SCHEMA_WAIT}'")
                 cur.execute(VECTOR_SQL.read_text(encoding="utf-8"))
-    if not has_timescale():
-        return False
-
-    pool = db.get_pool()
-    conn = pool.getconn()
-    try:
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            for statement in _statements(TIMESCALE_SQL.read_text(encoding="utf-8")):
-                cur.execute(statement)
-
-            # Replace the refresh jobs so a changed schedule takes effect. No
-            # start offset: a refresh only re-reads stretches whose raw candles
-            # changed, so covering all of history costs nothing extra -- and it
-            # means deleting a market's candles also removes its rollups.
-            for view, end, every in ROLLUPS:
-                cur.execute("SELECT remove_continuous_aggregate_policy(%s, if_exists => true)",
-                            (view,))
-                cur.execute("SELECT add_continuous_aggregate_policy(%s,"
-                            " start_offset => NULL, end_offset => %s::interval,"
-                            " schedule_interval => %s::interval)", (view, end, every))
-    finally:
-        conn.autocommit = False
-        pool.putconn(conn)
-    return True
 
 
 def upsert(cur, table, columns, rows, key, watch):
@@ -144,124 +129,74 @@ def upsert(cur, table, columns, rows, key, watch):
     return len(rows)
 
 
-def write_candles(venue, candles, cur=None):
-    """Insert or refresh candles. Returns the number of rows offered.
-
-    Each candle is (key, ts, open, high, low, close, volume, open_interest);
-    open_interest is ignored for Polymarket. A minute that is fetched again
-    replaces the stored row, so trades the venue recorded late are not lost.
-    Rows are filtered against the market table in the same statement: a market
-    deleted mid-flight would otherwise fail the foreign key and take the whole
-    batch down with it.
-    """
-    if not candles:
-        return 0
-    v = VENUES[venue]
-    values = len(v["cols"])
-    names = [v["key"], "ts"] + v["cols"]
-    select = ", ".join(["v.k", "v.ts::timestamptz"] +
-                       [f"v.c{i}::numeric" for i in range(values)])
-    alias = ", ".join(["k", "ts"] + [f"c{i}" for i in range(values)])
-    sets = ", ".join(f"{c} = EXCLUDED.{c}" for c in v["cols"])
-    changed = " OR ".join(f"t.{c} IS DISTINCT FROM EXCLUDED.{c}" for c in v["cols"])
-    sql = (f"INSERT INTO {v['table']} AS t ({', '.join(names)})"
-           f" SELECT {select} FROM (VALUES %s) AS v({alias})"
-           f" WHERE EXISTS (SELECT 1 FROM {v['dim']} d WHERE d.{v['key']} = v.k)"
-           f" ON CONFLICT ({v['key']}, ts) DO UPDATE SET {sets} WHERE {changed}")
-    # Sorted, so concurrent writers of the same minutes take them in one order.
-    rows = sorted((tuple(c[:2 + values]) for c in candles), key=lambda r: (r[0], str(r[1])))
-    if cur is not None:
-        execute_values(cur, sql, rows, page_size=1000)
-        return len(rows)
-    with connection() as conn:
-        with conn.cursor() as c:
-            execute_values(c, sql, rows, page_size=1000)
-    return len(rows)
+def _has_table(cur, name):
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+    return cur.fetchone()[0]
 
 
-def write_kalshi_fetch(candles, fetched):
-    """Kalshi candles plus the stretch of time they were fetched for, in one
-    transaction, so the bookkeeping can never claim minutes that were not
-    written.
-
-    `fetched` is [(ticker, lo, hi)]: every trade in [lo, hi) is now stored. It
-    is merged into the market's [candles_fetched_from, candles_fetched_to) only
-    where it touches or overlaps it -- a stretch with a hole between it and
-    what was already covered is stored but not counted, so the hole stays
-    visible to whoever fills it.
-    """
-    with connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(UNLIMITED_DECOMPRESSION)
-            write_candles("kalshi", candles, cur)
-            if fetched:
-                cur.execute(LOCK_TRACKING, (sorted({f[0] for f in fetched}),))
-                execute_values(cur, """
-                    UPDATE kalshi_tracking t SET
-                      candles_fetched_to = CASE WHEN f.lo <= t.candles_fetched_to
-                          THEN GREATEST(t.candles_fetched_to, f.hi) ELSE t.candles_fetched_to END,
-                      candles_fetched_from = CASE WHEN f.hi >= t.candles_fetched_from
-                          THEN LEAST(t.candles_fetched_from, f.lo) ELSE t.candles_fetched_from END
-                    FROM (VALUES %s) AS f(ticker, lo, hi)
-                    WHERE t.ticker = f.ticker""",
-                    list(fetched), template="(%s, %s::timestamptz, %s::timestamptz)",
-                    page_size=1000)
-    return len(candles)
+PRUNE_BATCH = 500           # markets deleted per transaction
 
 
-def prune(days):
-    """Drop everything that closed more than `days` ago, candles included.
+def _prune_markets(cutoff, counts, stop=None):
+    """Markets closed before `cutoff`, a batch at a time: each batch is its
+    own short transaction, so a pass that is interrupted keeps what it has
+    done.
 
     Polymarket's end_date is nominal -- plenty of markets trade on past it --
     so there the market also has to be marked closed.
     """
+    venues = [
+        ("SELECT ticker FROM kalshi_markets WHERE close_time < %s ORDER BY close_time LIMIT %s",
+         "kalshi markets", "DELETE FROM kalshi_markets WHERE ticker = ANY(%s)"),
+        ("SELECT condition_id FROM poly_markets WHERE closed IS TRUE AND end_date < %s"
+         " ORDER BY end_date LIMIT %s",
+         "poly markets", "DELETE FROM poly_markets WHERE condition_id = ANY(%s)"),
+    ]
+    for pick, label, delete in venues:
+        while stop is None or not stop.is_set():      # a stop is taken between batches
+            with connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(pick, (cutoff, PRUNE_BATCH))
+                    ids = sorted(r[0] for r in cur.fetchall())
+                    if not ids:
+                        break
+                    cur.execute(delete, (ids,))
+                    counts[label] = counts.get(label, 0) + cur.rowcount
+
+
+def prune(days, stop=None):
+    """Drop every market that closed more than `days` ago, and what was only
+    there for it. Returns {what: rows deleted}. Every step commits by itself."""
     if days <= 0:
         return {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    counts = {}
+    _prune_markets(cutoff, counts, stop)
+    if stop is not None and stop.is_set():
+        return {k: v for k, v in counts.items() if v}   # the rest on the next pass
     steps = [
-        ("kalshi candles", "DELETE FROM kalshi_candles WHERE ticker IN"
-                           " (SELECT ticker FROM kalshi_markets WHERE close_time < %s)", True),
-        ("kalshi markets", "DELETE FROM kalshi_markets WHERE close_time < %s", True),
         ("kalshi events", "DELETE FROM kalshi_events e WHERE NOT EXISTS"
                           " (SELECT 1 FROM kalshi_markets m WHERE m.event_ticker = e.event_ticker)", False),
-        ("poly candles", "DELETE FROM poly_candles WHERE condition_id IN"
-                         " (SELECT condition_id FROM poly_markets"
-                         "  WHERE closed IS TRUE AND end_date < %s)", True),
-        ("poly trades", "DELETE FROM poly_trades WHERE condition_id IN"
-                        " (SELECT condition_id FROM poly_markets"
-                        "  WHERE closed IS TRUE AND end_date < %s)", True),
-        # Trades and marked minutes of markets never listed (the feed has
-        # everything, discovery keeps only what is inside the window).
-        ("poly unlisted trades", "DELETE FROM poly_trades t WHERE t.ts < %s AND NOT EXISTS"
-                                 " (SELECT 1 FROM poly_markets m WHERE m.condition_id = t.condition_id)",
-         True),
-        ("poly unlisted minutes", "DELETE FROM poly_dirty d WHERE d.minute < now() - interval '2 days'"
-                                  " AND NOT EXISTS (SELECT 1 FROM poly_markets m"
-                                  "  WHERE m.condition_id = d.condition_id)", False),
-        ("poly markets", "DELETE FROM poly_markets WHERE closed IS TRUE AND end_date < %s", True),
         ("poly events", "DELETE FROM poly_events e WHERE NOT EXISTS"
                         " (SELECT 1 FROM poly_markets p WHERE p.event_id = e.event_id)", False),
-        # Observations activity.py has scored, or too old to be worth scoring.
-        ("kalshi observations", "DELETE FROM kalshi_observations o USING kalshi_scans s"
-                                " WHERE s.scan_id = o.scan_id AND (s.scored_at IS NOT NULL"
-                                "  OR s.started_at < now() - interval '1 day')", False),
-        ("kalshi scans", "DELETE FROM kalshi_scans WHERE started_at < now() - interval '7 days'",
-         False),
         ("api requests", "DELETE FROM api_requests WHERE at < now() - interval '30 days'", False),
     ]
-    counts = {}
-    with connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(UNLIMITED_DECOMPRESSION)
-            for label, sql, dated in steps:
+    # The search records (match.py) of markets that went: only looked for when
+    # markets did, as each is a pass over every record.
+    if counts.get("kalshi markets"):
+        steps.append(("kalshi records",
+                      "DELETE FROM propositions p WHERE p.venue = 'kalshi' AND NOT EXISTS"
+                      " (SELECT 1 FROM kalshi_markets m WHERE m.ticker = p.market_id)", False))
+    if counts.get("poly markets"):
+        steps.append(("poly records",
+                      "DELETE FROM propositions p WHERE p.venue = 'poly' AND NOT EXISTS"
+                      " (SELECT 1 FROM poly_markets m WHERE m.condition_id = p.market_id)", False))
+    for label, sql, dated in steps:
+        with connection() as conn:
+            with conn.cursor() as cur:
+                if label.endswith("records") and not _has_table(cur, "propositions"):
+                    continue
                 cur.execute(sql, (cutoff,) if dated else None)
                 if cur.rowcount:
                     counts[label] = cur.rowcount
-            # Titles no market carries any more -- only worth looking for
-            # when markets went.
-            if counts.get("kalshi markets"):
-                cur.execute("DELETE FROM kalshi_titles t WHERE NOT EXISTS"
-                            " (SELECT 1 FROM kalshi_markets m WHERE m.title = t.title)")
-                if cur.rowcount:
-                    counts["kalshi titles"] = cur.rowcount
-    return counts
+    return {k: v for k, v in counts.items() if v}

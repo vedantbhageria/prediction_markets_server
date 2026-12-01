@@ -13,8 +13,14 @@ parquet (smaller, and the column types arrive intact).
                                                       # DataFrame indexed by ts
     pm.candles(["A", "B"], "1h", fill="raw")          # long: a ticker column
     pm.closes(["A", "B"], "1h")                       # wide: one close column each
-    job = pm.backfill("KXBTCD-26NOV0117-T70000")      # download it again, now
-    pm.wait(job)                                      # ...and wait until done
+    pm.bars("KXBTCD-26NOV0117-T70000", 5, start="2026-11-06T19:00Z", end="2026-11-06T20:00Z")
+                                                      # 5-second bars, made from trades now
+    pm.latest(["A", "B"])                             # last traded price, from the catalogue
+    pm.links(status="confirmed")                      # the same market on both venues
+
+Candles, bars and trades are downloaded from the venue when asked (the server
+keeps them a while in its cache, never in its database), so a first call for
+a long window of a busy market can take a little while.
 
 Polymarket too, through the same calls: its markets are named by condition id
 (0x...), and lists of markets take venue="poly" (or "all").
@@ -98,7 +104,7 @@ class Client:
                     raise
                 time.sleep(2 ** attempt)
                 continue
-            if r.status_code in (429, 503) and attempt < self.retries:
+            if r.status_code in (429, 502, 503, 504) and attempt < self.retries:
                 time.sleep(float(r.headers.get("Retry-After", 2 ** attempt)))
                 continue
             if r.status_code >= 400:
@@ -191,9 +197,10 @@ class Client:
         for every bucket; quiet ones repeat the last close, filled=True) or
         "raw" (only buckets with a trade). Default window: the last day.
 
-        For one ticker, df.attrs["coverage"] says what stretch the store
-        holds and whether it covers the window asked for (pm.coverage()
-        asks for any ticker).
+        For one ticker, df.attrs["coverage"] says what stretch was
+        downloaded and whether it covers the window asked for (pm.coverage()
+        asks for any ticker); partial=True when a Polymarket market had more
+        trades than one download reads, and only the newest part came back.
         """
         params = dict(interval=interval, start=_time(start), end=_time(end), fill=fill,
                       limit=10_000)
@@ -218,6 +225,23 @@ class Client:
             df = pd.DataFrame(columns=columns)
             df["ts"] = pd.to_datetime(df["ts"], utc=True)
         df["filled"] = df["filled"].astype(bool)
+        return df
+
+    def bars(self, ticker, seconds=5, start=None, end=None, fill="forward"):
+        """Bars of 1, 5, 10, 15 or 30 seconds, made from the market's trades
+        when asked and not stored anywhere: the market's trades are
+        downloaded from the venue for the call (1,000 a request). Indexed by ts, with
+        a trades column; df.attrs["meta"] says where they came from. At most
+        24 hours and 20,000 bars a call; default window: the hour before end.
+        """
+        r = self._get(f"/v1/markets/{ticker}/bars", seconds=seconds, start=_time(start),
+                      end=_time(end), fill=fill, format="json")
+        body = r.json()
+        df = pd.DataFrame(body["bars"], columns=["ts", "open", "high", "low", "close", "volume",
+                                                 "trades", "filled"])
+        df["ts"] = pd.to_datetime(df["ts"], utc=True)
+        df = df.set_index("ts")
+        df.attrs["meta"] = {k: v for k, v in body.items() if k not in ("bars", "next_page_token")}
         return df
 
     def coverage(self, ticker, interval="1m", start=None, end=None):
@@ -254,27 +278,45 @@ class Client:
                       w_opposite=w_opposite, w_name=w_name, format=_WIRE)
         return self._frame(r, "markets")
 
+    def links(self, status=None, method=None, settles=None, q=None, category=None,
+              include_closed=False, sort="gap", limit=5000):
+        """The same market on both venues, one row per link, as a DataFrame:
+        the Kalshi ticker and the Polymarket outcome that pays exactly when
+        its YES pays (relation "opposite": Polymarket's No), how each venue
+        settles it (settles: same / differs / unknown, with a note), the
+        review status (auto / confirmed / rejected), both venues' listed
+        best bid and ask in Kalshi-YES terms, their gap and the edge left of
+        a dollar by buying the cheaper side on each venue, before fees."""
+        r = self._get("/v1/links", status=status, method=method, settles=settles, q=q,
+                      category=category, include_closed=include_closed, sort=sort, limit=limit,
+                      format=_WIRE)
+        return self._frame(r, "links")
+
+    def linked(self, ticker):
+        """The same market on the other venue: a list of links (dicts), best
+        first. `ticker` is a Kalshi ticker or a Polymarket condition id."""
+        return self._get(f"/v1/markets/{ticker}/linked").json()["linked"]
+
     def trades(self, condition_id, start=None, end=None, max_rows=None, limit=None):
-        """Every stored trade of one Polymarket market, oldest first: price in
+        """One Polymarket market's trades in [start, end) -- default: the last
+        hour -- downloaded from Polymarket for the call, oldest first: price in
         the token traded and as the first outcome's price (yes_price), size
-        in shares, notional in USDC, the taker's wallet and the transaction."""
-        df = self._pages(f"/v1/markets/{condition_id}/trades", "trades", max_rows or limit,
-                         start=_time(start), end=_time(end), limit=10_000)[0]
+        in shares, notional in USDC, the taker's wallet and the transaction.
+        At most `limit` (10,000) of the newest."""
+        df = self._pages(f"/v1/markets/{condition_id}/trades", "trades", max_rows,
+                         start=_time(start), end=_time(end), limit=limit or 10_000)[0]
         if "ts" in df.columns:
             df["ts"] = pd.to_datetime(df["ts"], utc=True)
         return df
 
     def latest(self, tickers):
-        """One ticker: a dict with its last trade. A list: a DataFrame."""
+        """The last traded price and volume, as the catalogue last read them
+        (about once a minute). One ticker: a dict. A list: a DataFrame."""
         if isinstance(tickers, str):
             return self._get(f"/v1/markets/{tickers}/latest").json()
         return self._pages("/v1/latest", "latest", tickers=",".join(tickers))[0]
 
-    # -- collection ---------------------------------------------------------
-
-    def hot(self):
-        """The markets live collection fetches every minute, busiest first."""
-        return self._pages("/v1/hot", "markets")[0]
+    # -- the server ---------------------------------------------------------
 
     def checks(self, runs=1):
         """The daily data check's newest runs: one row per check, ok/warn/fail."""
@@ -285,32 +327,3 @@ class Client:
 
     def health(self):
         return requests.get(self.url + "/health", timeout=self.timeout).json()
-
-    # -- the push command ---------------------------------------------------
-
-    def backfill(self, ticker, start=None, end=None):
-        """Ask the server to download this market's candles again, now. By
-        default its whole life inside the store window. Returns the job."""
-        body = {"ticker": ticker}
-        if start is not None:
-            body["from"] = _time(start)
-        if end is not None:
-            body["to"] = _time(end)
-        return self._request("POST", "/v1/backfill", json=body).json()
-
-    def job(self, job):
-        job_id = job["job_id"] if isinstance(job, dict) else job
-        return self._get(f"/v1/backfill/{job_id}").json()
-
-    def wait(self, job, timeout=900, every=2):
-        """Block until the job is done; returns it. Raises if it failed."""
-        deadline = time.time() + timeout
-        while True:
-            j = self.job(job)
-            if j["status"] == "done":
-                return j
-            if j["status"] == "failed":
-                raise APIError(500, "backfill_failed", j["error"] or "the job failed")
-            if time.time() > deadline:
-                raise TimeoutError(f"job {j['job_id']} still {j['status']} after {timeout}s")
-            time.sleep(every)

@@ -9,20 +9,16 @@ from api.common import json_response
 router = APIRouter(tags=["meta"])
 
 
-@router.get("/health", summary="PostgreSQL, TimescaleDB and Redis: 200 if all are up, else 503")
+@router.get("/health", summary="PostgreSQL and Redis: 200 if both are up, else 503")
 def health():
     checks = {}
     try:
         with db.cursor() as cur:
             cur.execute("SET LOCAL statement_timeout = 3000")
-            cur.execute("SELECT (SELECT extversion FROM pg_extension"
-                        " WHERE extname = 'timescaledb') AS timescaledb")
-            version = cur.fetchone()["timescaledb"]
+            cur.execute("SELECT 1")
         checks["postgres"] = {"ok": True}
-        checks["timescaledb"] = {"ok": version is not None, "version": version}
     except Exception as exc:
         checks["postgres"] = {"ok": False, "error": type(exc).__name__}
-        checks["timescaledb"] = {"ok": False}
     try:
         ratelimit.client().ping()
         checks["redis"] = {"ok": True}

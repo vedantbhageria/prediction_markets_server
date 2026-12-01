@@ -2,8 +2,9 @@
 
     python tests/mock_kalshi.py --port 18080 --state /tmp/pmtest/markets.json
 
-Serves the endpoints the collectors use -- /events, /markets, /series and
-/markets/candlesticks -- over about a thousand made-up markets whose trades
+Serves the endpoints the programs use -- /events, /markets, /series,
+/markets/candlesticks and /series/{s}/markets/{t}/candlesticks (1-minute,
+1-hour or 1-day periods) -- over about a thousand made-up markets whose trades
 are generated deterministically from (seed, market, minute), so the test can
 work out exactly what every candle should be.
 
@@ -213,6 +214,11 @@ class Kalshi:
     def candlesticks(self, q, now):
         tickers = [t for t in q.get("market_tickers", [""])[0].split(",") if t]
         start, end = int(q["start_ts"][0]), int(q["end_ts"][0])
+        period = int(q.get("period_interval", ["1"])[0])
+        if period not in (1, 60, 1440):
+            return 400, {"error": {"code": "bad_request", "details": "period_interval: 1, 60 or 1440"}}
+        if period != 1:
+            return self.coarse(tickers, start, end, period * 60, now)
         if len(tickers) > 100:
             return 400, {"error": {"code": "bad_request", "details": "too many tickers"}}
         asked = len(tickers) * ((end - start) // 60 + 1)
@@ -251,8 +257,40 @@ class Kalshi:
             out.append({"market_ticker": ticker, "candlesticks": sticks})
         return 200, {"markets": out}
 
+    def coarse(self, tickers, start, end, step, now):
+        """Hour or day candles: each the minutes inside it put together."""
+        if len(tickers) * ((end - start) // step + 1) > 10_000:
+            return 400, {"error": {"code": "bad_request", "details": "max candlesticks: 10000"}}
+        out = []
+        for ticker in tickers:
+            m = self.by_ticker.get(ticker)
+            if m is None:
+                continue
+            sticks = []
+            for close_ts in range(-(-start // step) * step, end + 1, step):
+                got = [c for c in (candle(m, minute, now) for minute in range(close_ts - step, close_ts, 60))
+                       if c]
+                if not got:
+                    continue
+                sticks.append({"end_period_ts": close_ts, "volume_fp": f"{sum(c[4] for c in got):.2f}",
+                               "open_interest_fp": "100.00",
+                               "price": {"open_dollars": f"{got[0][0]:.4f}",
+                                         "high_dollars": f"{max(c[1] for c in got):.4f}",
+                                         "low_dollars": f"{min(c[2] for c in got):.4f}",
+                                         "close_dollars": f"{got[-1][3]:.4f}"}})
+            out.append({"market_ticker": ticker, "candlesticks": sticks})
+        return 200, {"markets": out}
+
     def answer(self, path, q):
         now = time.time()
+        parts = path[len(PREFIX):].split("/")
+        # /series/{s}/markets/{t}/candlesticks: one market, the answer's list at the top.
+        if len(parts) == 6 and parts[1] == "series" and parts[3] == "markets" and parts[5] == "candlesticks":
+            status, body = self.candlesticks(dict(q, market_tickers=[parts[4]]), now)
+            if status != 200:
+                return status, body
+            return 200, {"ticker": parts[4], "candlesticks":
+                         (body["markets"][0]["candlesticks"] if body["markets"] else [])}
         if path == PREFIX + "/events":
             return self.events_page(q, now)
         if path == PREFIX + "/markets":

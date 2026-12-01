@@ -5,9 +5,13 @@ Lists take `limit` and `page_token` (the previous page's next_page_token) and
 come out as ISO 8601 in UTC; a candle is stamped with the start of its bucket.
 
 Both venues, one API. A Polymarket market is named by its condition id (0x...)
-wherever a ticker goes, so candles, latest and backfill take either venue's
+wherever a ticker goes, so candles, bars and latest take either venue's
 markets, mixed. Lists of markets take `venue` (kalshi by default, poly, or
 all); Polymarket's raw trades are at /v1/markets/{condition_id}/trades.
+
+Nothing but the catalogue is stored: candles, bars and trades are downloaded
+from the venue when asked (ondemand.py keeps them in Redis for a while), and
+`latest` is the catalogue's own last traded price, read every minute.
 """
 
 import json
@@ -15,16 +19,19 @@ import logging
 import time
 from typing import Literal
 
-from fastapi import APIRouter, Body, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query
 
-import poly
+import db
+import linkview
 import ratelimit
 import settings
+import venues
+from api import bars as bar_maker
 from api import candles as candle_reader
 from api import similar as similar_markets
-from api import config, jobs
+from api import config
 from api.common import (ApiError, clean, iso, json_response, make_token, not_found,
-                        parse_time, read, read_token, require_full, require_key,
+                        parse_time, read, read_token, require_key,
                         split_list, table)
 
 router = APIRouter(prefix="/v1", dependencies=[Depends(require_key)])
@@ -65,8 +72,8 @@ def index():
         "GET /v1/markets/{condition_id}/trades",
         "GET /v1/candles", "GET /v1/latest",
         "GET /v1/events", "GET /v1/events/{event}", "GET /v1/series", "GET /v1/series/{series}",
-        "GET /v1/categories", "GET /v1/hot", "GET /v1/status", "GET /v1/checks",
-        "POST /v1/backfill", "GET /v1/backfill", "GET /v1/backfill/{job_id}"]}
+        "GET /v1/markets/{ticker}/bars", "GET /v1/markets/{ticker}/linked", "GET /v1/links",
+        "GET /v1/categories", "GET /v1/status", "GET /v1/checks"]}
 
 
 # ---------------------------------------------------------------------------
@@ -79,26 +86,26 @@ MARKET_COLUMNS = ["ticker", "event_ticker", "series_ticker", "category", "title"
 MARKET_SELECT = """
     SELECT m.ticker, m.event_ticker, e.series_ticker, e.category, m.title, m.status, m.result,
            m.open_time, m.close_time, m.strike_type, m.strike, m.floor_strike, m.cap_strike,
-           m.volume, m.open_interest, t.activity_score, 'kalshi' AS venue
+           m.volume, m.open_interest, (m.raw->>'volume_24h_fp')::numeric AS activity_score,
+           'kalshi' AS venue
     FROM kalshi_markets m
-    JOIN kalshi_events e USING (event_ticker)
-    LEFT JOIN kalshi_tracking t USING (ticker)"""
-# Polymarket in the same columns: the condition id is the ticker, the event id
-# the event, the question the title; status is open or closed; volume is
-# Polymarket's (USDC) and activity_score its last 24 hours' volume.
+    JOIN kalshi_events e USING (event_ticker)"""
+# activity_score is the last 24 hours' volume as the venue gives it (Kalshi:
+# contracts). Polymarket in the same columns: the condition id is the ticker,
+# the event id the event, the question the title; status is open or closed;
+# volume is Polymarket's (USDC) and activity_score its last 24 hours' volume.
 POLY_SELECT = f"""
     SELECT m.condition_id AS ticker, m.event_id AS event_ticker, NULL::text AS series_ticker,
            e.category, m.question AS title,
            CASE WHEN m.closed THEN 'closed' ELSE 'open' END AS status, NULL::text AS result,
            {candle_reader.POLY_START} AS open_time, m.end_date AS close_time, m.strike_type,
            m.strike, NULL::numeric AS floor_strike, NULL::numeric AS cap_strike,
-           m.volume, NULL::numeric AS open_interest, t.volume_24h AS activity_score,
-           'poly' AS venue
+           m.volume, NULL::numeric AS open_interest,
+           (m.raw->>'volume24hr')::numeric AS activity_score, 'poly' AS venue
     FROM poly_markets m
-    LEFT JOIN poly_events e USING (event_id)
-    LEFT JOIN poly_tracking t USING (condition_id)"""
+    LEFT JOIN poly_events e USING (event_id)"""
 SORTS = {"volume": "m.volume", "open_interest": "m.open_interest",
-         "activity": "t.activity_score", "close_time": "m.close_time",
+         "activity": "(m.raw->>'volume_24h_fp')::numeric", "close_time": "m.close_time",
          "open_time": "m.open_time", "ticker": "m.ticker"}
 
 
@@ -125,8 +132,14 @@ def _poly_markets(status, event, q, tickers, tag, closes_after, closes_before, m
         where.append("m.event_id = ANY(%s)")
         params.append(_names(event))
     if q:
-        where.append("(m.question ILIKE %s OR m.slug ILIKE %s OR m.condition_id ILIKE %s)")
-        params += [f"%{q}%", f"%{q}%", f"{q}%"]
+        # Words in the question (the slug is the question again, and has no
+        # text index), or the start of a condition id.
+        if q.lower().startswith("0x"):
+            where.append("m.condition_id LIKE %s")
+            params.append(q.lower().replace("%", "").replace("_", "") + "%")
+        else:
+            where.append("m.question ILIKE %s")
+            params.append(f"%{q}%")
     if tickers:
         where.append("m.condition_id = ANY(%s)")
         params.append(split_list(tickers, "tickers", config.MAX_ROWS))
@@ -142,7 +155,7 @@ def _poly_markets(status, event, q, tickers, tag, closes_after, closes_before, m
     if min_volume is not None:
         where.append("m.volume >= %s")
         params.append(min_volume)
-    sorts = {"volume": "m.volume", "activity": "t.volume_24h", "close_time": "m.end_date",
+    sorts = {"volume": "m.volume", "activity": "(m.raw->>'volume24hr')::numeric", "close_time": "m.end_date",
              "open_time": "open_time", "ticker": "m.condition_id", "open_interest": "m.volume"}
     field = sorts.get(sort.lstrip("-"))
     if field is None:
@@ -229,22 +242,6 @@ def markets(venue: Literal["kalshi", "poly", "all"] = VENUE,
     return table(rows, MARKET_COLUMNS, format, key="markets", next_token=nxt)
 
 
-_hot_cache = {"at": 0.0, "set": frozenset(), "raw": None}
-
-
-def _hot():
-    """The hot list as activity.py last published it, cached for 30 s."""
-    if time.time() - _hot_cache["at"] > 30:
-        try:
-            raw = ratelimit.client().get(ratelimit.KEY + "hot")
-            data = json.loads(raw) if raw else None
-        except Exception:
-            data = None
-        _hot_cache.update(at=time.time(), raw=data,
-                          set=frozenset(data["tickers"]) if data else frozenset())
-    return _hot_cache
-
-
 PROPOSITION = """
     SELECT kind, subject, entity, comparator, low, high, unit, when_at AS "when", when_kind,
            template, topic, placeholder FROM propositions WHERE venue = %s AND market_id = %s"""
@@ -258,16 +255,20 @@ def _proposition(cur, venue, market_id):
     return clean(row) if row else None
 
 
+def _num(value):
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _poly_market(cid, include_raw):
     with read() as cur:
         cur.execute(f"""
             SELECT m.*, {candle_reader.POLY_START} AS open_time, e.slug AS event_slug,
-                   e.title AS event_title, e.category, e.tags,
-                   t.volume_24h, t.moved_at, t.history_from, t.trades_from AS fetched_from,
-                   poly_covered_to(t.trades_to) AS fetched_to
+                   e.title AS event_title, e.category, e.tags
             FROM poly_markets m
             LEFT JOIN poly_events e USING (event_id)
-            LEFT JOIN poly_tracking t USING (condition_id)
             WHERE m.condition_id = %s""", (cid,))
         row = cur.fetchone()
         proposition = _proposition(cur, "poly", cid) if row else None
@@ -281,20 +282,21 @@ def _poly_market(cid, include_raw):
             return json.loads(raw.get(key) or "null")
         except (TypeError, ValueError):
             return None
+    volume_24h = raw.get("volume24hr")
     out = {"ticker": cid, "venue": "poly", "slug": r["slug"], "title": r["question"],
            "status": "closed" if r["closed"] else "open", "open_time": r["open_time"],
            "close_time": r["end_date"], "strike_type": r["strike_type"], "strike": r["strike"],
-           "volume": r["volume"], "volume_24h": r["volume_24h"], "liquidity": r["liquidity"],
+           "volume": r["volume"], "volume_24h": volume_24h, "liquidity": r["liquidity"],
            "outcomes": parsed("outcomes"), "token_ids": parsed("clobTokenIds"),
            "outcome_prices": parsed("outcomePrices"), "yes_token_id": r["yes_token_id"],
+           "last_price": raw.get("lastTradePrice"),
            "rules": raw.get("description"), "resolution_source": raw.get("resolutionSource"),
            "event": {"event_ticker": r["event_id"], "slug": r["event_slug"],
                      "title": r["event_title"], "category": r["category"], "tags": r["tags"]},
-           "activity": {"volume_24h": r["volume_24h"], "traded_by": r["moved_at"]},
-           "candles": {"from": r["fetched_from"], "to": r["fetched_to"]},
            "proposition": proposition}
     if include_raw:
         out["raw"] = raw
+    out["linked"] = linkview.linked(cid)
     return json_response(out)
 
 
@@ -306,13 +308,10 @@ def market(ticker: str = TICKER,
     with read() as cur:
         cur.execute("""
             SELECT m.*, e.series_ticker, e.title AS event_title, e.sub_title, e.category,
-                   e.mutually_exclusive, e.strike_period, s.title AS series_title, s.frequency,
-                   t.activity_score, t.volume_measured_at,
-                   t.candles_fetched_from, t.candles_fetched_to
+                   e.mutually_exclusive, e.strike_period, s.title AS series_title, s.frequency
             FROM kalshi_markets m
             JOIN kalshi_events e USING (event_ticker)
             LEFT JOIN kalshi_series s ON s.series_ticker = e.series_ticker
-            LEFT JOIN kalshi_tracking t USING (ticker)
             WHERE m.ticker = %s""", (ticker,))
         row = cur.fetchone()
         proposition = _proposition(cur, "kalshi", ticker) if row else None
@@ -332,10 +331,10 @@ def market(ticker: str = TICKER,
                   "strike_period": r["strike_period"]},
         "series": {"series_ticker": r["series_ticker"], "title": r["series_title"],
                    "frequency": r["frequency"]},
-        "activity": {"score": r["activity_score"], "hot": ticker in _hot()["set"],
-                     "volume_measured_at": r["volume_measured_at"]},
-        "candles": {"from": r["candles_fetched_from"], "to": r["candles_fetched_to"]},
+        "volume_24h": _num(raw.get("volume_24h_fp")),
+        "last_price": _num(raw.get("last_price_dollars")),
         "proposition": proposition,
+        "linked": linkview.linked(ticker),
     })
     if include_raw:
         out["raw"] = raw
@@ -497,14 +496,20 @@ def series(series: str = Path(description="a series ticker, e.g. KXBTCD")):
     return json_response({**clean(row), **counts, "events": latest})
 
 
-# Counting 2.9 million markets takes seconds, so the counts are kept ready:
-# refreshed every CATEGORIES_EVERY seconds by keep_categories_fresh().
+# Counting three million markets takes seconds, so the counts are kept ready,
+# in Redis: one API process at a time counts them (whichever takes the lock),
+# every CATEGORIES_EVERY seconds, and every process answers from that copy.
 CATEGORIES_EVERY = 600
+CATEGORIES_SECONDS = 180        # the count's own time limit, not a request's
+CATEGORIES_KEY = settings.REDIS_PREFIX + "api:categories"
+CATEGORY_COLUMNS = ["category", "series_count", "event_count", "market_count",
+                    "open_market_count"]
 _categories = {"at": 0.0, "rows": None}
 
 
-def refresh_categories():
-    with read() as cur:
+def count_categories():
+    with db.cursor() as cur:
+        cur.execute(f"SET LOCAL statement_timeout = {CATEGORIES_SECONDS * 1000}")
         # Markets counted per event first, then per category: a third of the
         # time of joining every market to its event.
         cur.execute("""
@@ -516,26 +521,66 @@ def refresh_categories():
                          count(*) FILTER (WHERE close_time > now()) AS open
                   FROM kalshi_markets GROUP BY event_ticker) c USING (event_ticker)
             GROUP BY e.category ORDER BY market_count DESC""")
-        _categories.update(at=time.time(), rows=[clean(r) for r in cur.fetchall()])
+        return [clean(r) for r in cur.fetchall()]
+
+
+def refresh_categories(force=False):
+    """Count again if no other process is, and share the result. Without
+    Redis each process keeps its own. `force`: count whoever holds the lock
+    (a process just started must not answer from a copy of unknown age)."""
+    try:
+        r = ratelimit.client()
+        took = r.set(CATEGORIES_KEY + ":lock", "1", nx=True, ex=CATEGORIES_EVERY - 30)
+        if not took and not force:
+            return
+    except Exception:
+        r = None
+    rows = count_categories()
+    _categories.update(at=time.time(), rows=rows)
+    if r is not None:
+        try:
+            r.set(CATEGORIES_KEY, json.dumps(rows))
+        except Exception:
+            pass
+
+
+def _stored_categories():
+    """The shared copy, re-read from Redis at most every 30 seconds."""
+    if time.time() - _categories["at"] > 30:
+        try:
+            raw = ratelimit.client().get(CATEGORIES_KEY)
+            if raw:
+                _categories.update(at=time.time(), rows=json.loads(raw))
+        except Exception:
+            pass
+    return _categories["rows"]
 
 
 def keep_categories_fresh(stop):
     """Run in a thread for the life of the API."""
+    first = True
     while not stop.is_set():
         try:
-            refresh_categories()
+            refresh_categories(force=first)
+            first = False
         except Exception as exc:
             log.warning("could not count categories: %s: %s", type(exc).__name__, exc)
-        stop.wait(CATEGORIES_EVERY)
+            try:        # let another process, or the next round, try sooner
+                ratelimit.client().delete(CATEGORIES_KEY + ":lock")
+            except Exception:
+                pass
+            stop.wait(60)
+            continue
+        stop.wait(CATEGORIES_EVERY / 4)
 
 
 @router.get("/categories", tags=["markets"], summary="Every category, with counts")
 def categories(format: Format = FORMAT):
-    if _categories["rows"] is None:         # only before the first refresh finishes
-        refresh_categories()
-    return table(_categories["rows"], ["category", "series_count", "event_count",
-                                       "market_count", "open_market_count"], format,
-                 key="categories")
+    rows = _stored_categories()
+    if rows is None:            # only until the first count after a start finishes
+        raise ApiError(503, "not_ready", "the category counts are being made; try again"
+                       " in a minute", {"Retry-After": "30"})
+    return table(rows, CATEGORY_COLUMNS, format, key="categories")
 
 
 # ---------------------------------------------------------------------------
@@ -588,55 +633,73 @@ def many_candles(tickers: str = Query(description="up to 100, comma-separated"),
                  meta={"interval": interval, "fill": fill, "coverage": covered})
 
 
-LATEST_COLUMNS = ["ticker", "status", "close_time", "volume", "open_interest", "last_trade_ts",
-                  "last_price", "last_minute_volume", "candles_to"]
+@router.get("/markets/{ticker}/bars", tags=["candles"],
+            summary="Bars of a few seconds, made from trades when asked (not stored)")
+def market_bars(ticker: str = TICKER,
+                seconds: int = Query(5, description="seconds per bar: 1, 5, 10, 15 or 30"),
+                start: str | None = Query(None, description="ISO 8601 or Unix seconds;"
+                                          " default: an hour before end"),
+                end: str | None = END, fill: Literal["forward", "raw"] = FILL,
+                format: Format = FORMAT):
+    """Kalshi's candles stop at a minute, so these are made from the market's
+    trades for this request, downloaded from the venue (one request per 1,000
+    trades). Nothing is saved. A window is at most 24 hours and 20,000 bars.
+    Prices are on the candles' scale (Polymarket: its first outcome); volume
+    is contracts on Kalshi, shares on Polymarket; `trades` counts the fills."""
+    rows, meta = bar_maker.bars(ticker, seconds, parse_time(start, "start"),
+                                parse_time(end, "end"), fill)
+    return table(rows, bar_maker.COLUMNS, format, key="bars", meta=meta)
+
+
+LATEST_COLUMNS = ["ticker", "status", "close_time", "volume", "volume_24h", "open_interest",
+                  "last_price", "as_of"]
 
 
 def _latest(tickers):
+    """The catalogue's own view of each market. Discovery reads every open
+    market about once a minute and keeps a market's copy whenever its volume
+    moves, so last_price is the last trade's price as of `as_of`. (Quotes are
+    not kept fresh this way: the venues' own order books have them.)"""
     with read() as cur:
         cur.execute("""
-            SELECT q.n, m.ticker, m.status, m.close_time, m.volume, m.open_interest,
-                   c.ts AS last_trade_ts, c.close AS last_price, c.volume AS last_minute_volume,
-                   c.open, c.high, c.low, c.open_interest AS candle_open_interest,
-                   t.candles_fetched_to AS candles_to
+            SELECT q.n, m.ticker, m.status, m.close_time, m.volume,
+                   (m.raw->>'volume_24h_fp')::numeric AS volume_24h, m.open_interest,
+                   (m.raw->>'last_price_dollars')::numeric AS last_price
             FROM unnest(%s::text[]) WITH ORDINALITY AS q(ticker, n)
             JOIN kalshi_markets m USING (ticker)
-            LEFT JOIN kalshi_tracking t USING (ticker)
-            LEFT JOIN LATERAL (
-                SELECT * FROM kalshi_candles k WHERE k.ticker = m.ticker
-                ORDER BY k.ts DESC LIMIT 1) c ON true
             UNION ALL
             SELECT q.n, m.condition_id, CASE WHEN m.closed THEN 'closed' ELSE 'open' END,
-                   m.end_date, m.volume, NULL::numeric,
-                   c.ts, c.close, c.volume, c.open, c.high, c.low, NULL::numeric,
-                   poly_covered_to(t.trades_to)
+                   m.end_date, m.volume, (m.raw->>'volume24hr')::numeric, NULL::numeric,
+                   (m.raw->>'lastTradePrice')::numeric
             FROM unnest(%s::text[]) WITH ORDINALITY AS q(ticker, n)
             JOIN poly_markets m ON m.condition_id = q.ticker
-            LEFT JOIN poly_tracking t USING (condition_id)
-            LEFT JOIN LATERAL (
-                SELECT * FROM poly_candles k WHERE k.condition_id = m.condition_id
-                ORDER BY k.ts DESC LIMIT 1) c ON true
             ORDER BY n""", (tickers, tickers))
-        return [{k: v for k, v in clean(r).items() if k != "n"} for r in cur.fetchall()]
+        rows = [{k: v for k, v in clean(r).items() if k != "n"} for r in cur.fetchall()]
+    as_of = catalogue_read_at()
+    for r in rows:
+        r["as_of"] = as_of.get("poly" if r["ticker"].startswith("0x") else "kalshi")
+    return rows
 
 
-@router.get("/markets/{ticker}/latest", tags=["candles"],
-            summary="The last trade's candle, with the market's volume and open interest")
+def catalogue_read_at():
+    """When discovery last finished reading each venue's open markets."""
+    try:
+        raw = ratelimit.client().get(settings.REDIS_PREFIX + "catalogue:read_at")
+        return {k: iso(v) for k, v in json.loads(raw).items()} if raw else {}
+    except Exception:
+        return {}
+
+
+@router.get("/markets/{ticker}/latest", tags=["markets"],
+            summary="The market's last traded price and volume, as the catalogue last read them")
 def market_latest(ticker: str = TICKER):
     rows = _latest([ticker])
     if not rows:
         not_found("market", ticker)
-    r = rows[0]
-    last = None if r["last_trade_ts"] is None else {
-        "ts": r["last_trade_ts"], "open": r["open"], "high": r["high"], "low": r["low"],
-        "close": r["last_price"], "volume": r["last_minute_volume"],
-        "open_interest": r["candle_open_interest"]}
-    return json_response({"ticker": ticker, "status": r["status"], "close_time": r["close_time"],
-                          "volume": r["volume"], "open_interest": r["open_interest"],
-                          "last_trade": last, "candles_to": r["candles_to"]})
+    return json_response(rows[0])
 
 
-@router.get("/latest", tags=["candles"], summary="The last trade of up to 1,000 markets")
+@router.get("/latest", tags=["markets"], summary="The last traded price of up to 1,000 markets")
 def latest(tickers: str = Query(description="up to 1,000, comma-separated"),
            format: Format = FORMAT):
     names = split_list(tickers, "tickers", 1000)
@@ -644,8 +707,56 @@ def latest(tickers: str = Query(description="up to 1,000, comma-separated"),
     found = {r["ticker"] for r in rows}
     missing = [t for t in names if t not in found]
     if missing:
-        raise ApiError(404, "not_found", "not in the store: " + ", ".join(missing[:20]))
+        raise ApiError(404, "not_found", "not in the catalogue: " + ", ".join(missing[:20]))
     return table(rows, LATEST_COLUMNS, format, key="latest")
+
+
+LINK_COLUMNS = ["kalshi_ticker", "kalshi_title", "kalshi_yes", "poly_condition_id", "poly_title",
+                "poly_outcome", "poly_outcome_index", "relation", "method", "confidence", "settles",
+                "note", "status", "kalshi_bid", "kalshi_ask", "poly_bid", "poly_ask", "gap", "edge",
+                "kalshi_close_time", "poly_close_time", "category"]
+
+
+def _flat(l):
+    k, p = l["kalshi"], l["poly"]
+    return {"kalshi_ticker": k["ticker"], "kalshi_title": k["title"], "kalshi_yes": k["yes"],
+            "poly_condition_id": p["condition_id"], "poly_title": p["title"], "poly_outcome": p["outcome"],
+            "poly_outcome_index": p["outcome_index"], "relation": l["relation"], "method": l["method"],
+            "confidence": l["confidence"], "settles": l["settles"], "note": l["note"], "status": l["status"],
+            "kalshi_bid": k["bid"], "kalshi_ask": k["ask"], "poly_bid": p["bid"], "poly_ask": p["ask"],
+            "gap": l["gap"], "edge": l["edge"], "kalshi_close_time": k["close_time"],
+            "poly_close_time": p["close_time"], "category": k["category"]}
+
+
+@router.get("/links", tags=["links"], summary="The same market on both venues")
+def links_list(status: str | None = Query(None, description="auto, confirmed, rejected (comma-separated);"
+                                                            " default: all but rejected"),
+               method: str | None = Query(None, description="sports, crypto, fed, events, general"),
+               settles: str | None = Query(None, description="same, differs, unknown"),
+               q: str | None = Query(None, description="words in either title, or a Kalshi ticker"),
+               category: str | None = None,
+               include_closed: bool = Query(False, description="also links whose markets have closed"),
+               sort: Literal["gap", "edge", "closes", "volume"] = Query("gap"),
+               limit: int = Query(500, ge=1, le=20000), offset: int = Query(0, ge=0),
+               format: Format = FORMAT):
+    """Each link: a Kalshi market and the Polymarket outcome that pays exactly
+    when its YES pays (`relation` opposite: Polymarket's No), how it settles on
+    each venue, a person's review, and both venues' listed best bid and ask in
+    Kalshi-YES terms. `edge` is what buying the cheaper side on each venue
+    leaves of a dollar before fees (negative: no arbitrage)."""
+    rows, total = linkview.pairs(
+        status=_names(status) if status else None, method=_names(method) if method else None,
+        settles=_names(settles) if settles else None, q=q, category=category,
+        open_only=not include_closed, sort=sort, limit=limit, offset=offset)
+    if format == "json":
+        return json_response({"total": total, "links": rows})
+    return table([_flat(l) for l in rows], LINK_COLUMNS, format, key="links")
+
+
+@router.get("/markets/{ticker}/linked", tags=["links"],
+            summary="The same market on the other venue")
+def market_linked(ticker: str = TICKER):
+    return json_response({"ticker": ticker, "linked": linkview.linked(ticker)})
 
 
 @router.get("/markets/{ticker}/similar", tags=["markets"],
@@ -708,72 +819,58 @@ TRADE_COLUMNS = ["ts", "outcome", "side", "price", "yes_price", "size", "notiona
 
 
 @router.get("/markets/{ticker}/trades", tags=["candles"],
-            summary="Every stored trade of one Polymarket market, oldest first")
+            summary="One Polymarket market's trades, downloaded when asked, oldest first")
 def market_trades(ticker: str = TICKER, start: str | None = START, end: str | None = END,
-                  limit: int = CANDLE_LIMIT, page_token: str | None = TOKEN,
-                  format: Format = FORMAT):
+                  limit: int = CANDLE_LIMIT, format: Format = FORMAT):
     """Each row is one taker's order as filled: `price` in the token traded,
     `yes_price` the same trade as a price of the market's first outcome,
     `size` in shares, `notional` the USDC paid. `wallet` is the taker's
-    Polymarket proxy wallet; `tx_hash` the Polygon transaction."""
+    Polymarket proxy wallet; `tx_hash` the Polygon transaction. Read from
+    Polymarket's trade list (newest first) back to `start` -- default: an
+    hour before `end` -- and at most `limit` of the newest come back."""
     if candle_reader.venue_of(ticker) != "poly":
-        raise ApiError(400, "invalid_parameter", "trades are stored for Polymarket markets"
-                       " (condition ids, 0x...) only; Kalshi gives candles")
-    a, b = parse_time(start, "start"), parse_time(end, "end")
-    state = read_token(page_token)
+        raise ApiError(400, "invalid_parameter", "trades are for Polymarket markets"
+                       " (condition ids, 0x...); for Kalshi use /bars or /candles")
+    b = parse_time(end, "end") or time.time()
+    a = parse_time(start, "start") or b - 3600
+    if a >= b:
+        raise ApiError(400, "invalid_parameter", "start must be before end")
     with read() as cur:
-        cur.execute("SELECT yes_token_id, outcomes FROM (SELECT yes_token_id,"
-                    " raw->>'outcomes' AS outcomes, raw->>'clobTokenIds' AS tokens"
-                    " FROM poly_markets WHERE condition_id = %s) m", (ticker,))
+        cur.execute("SELECT yes_token_id FROM poly_markets WHERE condition_id = %s", (ticker,))
         m = cur.fetchone()
-        if not m:
-            not_found("market", ticker)
-        cur.execute("""
-            SELECT ts, token_id, side, price, size, wallet, tx_hash, trade_id FROM poly_trades
-            WHERE condition_id = %s AND ts >= to_timestamp(%s) AND ts < to_timestamp(%s)
-              AND (ts, trade_id) > (to_timestamp(%s), %s)
-            ORDER BY ts, trade_id LIMIT %s""",
-                    (ticker, a if a is not None else 0, b if b is not None else time.time() + 86400,
-                     float(state.get("t", 0)), state.get("i", ""), limit + 1))
-        got = cur.fetchall()
+    if not m:
+        not_found("market", ticker)
+    got, cursor, more = [], None, False
+    while True:
+        try:
+            page, cursor = venues.poly_trades(ticker, cursor)
+        except venues.VenueError as exc:
+            raise ApiError(502, "venue_error", f"Polymarket did not answer: {exc}") from None
+        got += [t for t in page if a <= int(t["timestamp"]) < b]
+        if len(got) > limit:
+            more = True
+            break
+        if not cursor or not page or int(page[-1]["timestamp"]) < a:
+            break
+    got = got[:limit]
+    got.reverse()                                   # oldest first
     rows = []
-    for r in got[:limit]:
-        yes = m["yes_token_id"] is None or r["token_id"] == m["yes_token_id"]
-        price = float(r["price"])
-        rows.append({"ts": r["ts"], "outcome": 0 if yes else 1, "side": r["side"], "price": price,
+    for t in got:
+        yes = m["yes_token_id"] is None or str(t.get("token_id")) == str(m["yes_token_id"])
+        price, size = float(t["price"]), float(t["size"])
+        rows.append({"ts": iso(int(t["timestamp"])), "outcome": 0 if yes else 1,
+                     "side": t.get("side"), "price": price,
                      "yes_price": price if yes else round(1 - price, 6),
-                     "size": float(r["size"]), "notional": round(float(r["size"]) * price, 6),
-                     "wallet": r["wallet"], "tx_hash": r["tx_hash"]})
-    nxt = None
-    if len(got) > limit:
-        last = got[limit - 1]
-        nxt = make_token(t=last["ts"].timestamp(), i=last["trade_id"])
-    return table(rows, TRADE_COLUMNS, format, key="trades", next_token=nxt,
-                 meta={"ticker": ticker})
+                     "size": size, "notional": round(size * price, 6),
+                     "wallet": t.get("proxy_wallet"), "tx_hash": t.get("transaction_hash")})
+    return table(rows, TRADE_COLUMNS, format, key="trades",
+                 meta={"ticker": ticker, "start": iso(a), "end": iso(b), "truncated": more,
+                       "source": "downloaded from Polymarket for this request"})
 
 
 # ---------------------------------------------------------------------------
 # Collection state
 # ---------------------------------------------------------------------------
-
-@router.get("/hot", tags=["collection"],
-            summary="The markets live collection fetches every minute, busiest first")
-def hot(limit: int = Query(config.MAX_ROWS, ge=1, le=100_000), format: Format = FORMAT):
-    data = _hot()["raw"]
-    if not data:
-        return table([], ["ticker"], format, key="markets", meta={"at": None, "count": 0})
-    with read() as cur:
-        cur.execute("""
-            SELECT t.ticker, m.title, e.category, t.activity_score, m.volume, m.close_time
-            FROM kalshi_tracking t JOIN kalshi_markets m USING (ticker)
-            JOIN kalshi_events e USING (event_ticker)
-            WHERE t.ticker = ANY(%s) ORDER BY t.activity_score DESC, t.ticker LIMIT %s""",
-                    (data["tickers"], limit))
-        rows = [clean(r) for r in cur.fetchall()]
-    return table(rows, ["ticker", "title", "category", "activity_score", "volume", "close_time"],
-                 format, key="markets",
-                 meta={"at": iso(data["at"]), "count": len(data["tickers"]), "cap": data["cap"]})
-
 
 @router.get("/checks", tags=["collection"], summary="The daily data check's newest runs")
 def checks(runs: int = Query(1, ge=1, le=60, description="how many daily runs, newest first"),
@@ -793,117 +890,35 @@ def checks(runs: int = Query(1, ge=1, le=60, description="how many daily runs, n
     return table(rows, ["run_at", "name", "status", "value", "detail"], format, key="checks")
 
 
-@router.get("/status", tags=["collection"], summary="Is collection keeping up?")
+@router.get("/status", tags=["collection"],
+            summary="Can the venues be reached, and how current is the catalogue?")
 def status():
     now = time.time()
-    out = {"time": iso(now)}
+    out = {"time": iso(now), "catalogue_read_at": catalogue_read_at()}
     r = ratelimit.client()
-    try:
-        live = json.loads(r.get(ratelimit.KEY + "live") or "null")
-        down = r.get(f"{settings.REDIS_PREFIX}down:{settings.KALSHI_API_URL.split('/')[2]}")
-        used = {s: ratelimit.used(s, 1) for s in ratelimit.SHARE}
-        factor = ratelimit.factor()
-    except Exception as exc:
-        live = down = None
-        used, factor = {}, None
-        out["redis_error"] = type(exc).__name__
-    out["kalshi"] = {"reachable": down is None,
-                     "unreachable_since": iso(float(down)) if down else None}
-    out["live"] = None if not live else {
-        "last_cycle_at": iso(live["at"]), "fetched_up_to": iso(live["minute"]),
-        "behind_seconds": round(now - live["minute"]), "cycle_seconds": live["seconds"],
-        "hot": live["hot"], "warm": live["warm"]}
-    hot_list = _hot()["raw"]
-    out["hot"] = None if not hot_list else {
-        "markets": len(hot_list["tickers"]), "cap": hot_list["cap"], "at": iso(hot_list["at"])}
-    out["budget"] = {"requests_per_min": settings.KALSHI_REQUESTS_PER_MIN, "factor": factor,
-                     "used_last_minute": used}
+    for venue, host in (("kalshi", settings.KALSHI_API_URL.split("/")[2]),
+                        ("poly", "data-api.polymarket.com")):
+        try:
+            down = r.get(f"{settings.REDIS_PREFIX}down:{host}")
+            used = {s: ratelimit.used(s, 1, venue) for s in ratelimit.SHARE}
+            factor = ratelimit.factor(venue)
+        except Exception as exc:
+            down, used, factor = None, {}, None
+            out["redis_error"] = type(exc).__name__
+        limit = (settings.KALSHI_REQUESTS_PER_MIN if venue == "kalshi"
+                 else settings.POLY_REQUESTS_PER_MIN)
+        out[venue] = {"reachable": down is None,
+                      "unreachable_since": iso(float(down)) if down else None,
+                      "budget": {"requests_per_min": limit, "factor": factor,
+                                 "used_last_minute": used}}
     with read() as cur:
-        cur.execute("SELECT scan_id, started_at, finished_at, scored_at FROM kalshi_scans"
-                    " ORDER BY scan_id DESC LIMIT 3")
-        out["scans"] = [clean(x) for x in cur.fetchall()]
         cur.execute("""
             SELECT (SELECT reltuples::bigint FROM pg_class
-                    WHERE oid = 'kalshi_markets'::regclass) AS markets,
-                   (SELECT count(*) FROM kalshi_tracking
-                    WHERE candles_fetched_to < volume_measured_at) AS behind,
-                   (SELECT count(*) FROM api_jobs WHERE status = 'queued') AS jobs_queued,
-                   (SELECT count(*) FROM api_jobs WHERE status = 'running') AS jobs_running""")
-        counts = cur.fetchone()
-    out["store"] = {"markets_about": counts["markets"],
-                    "markets_behind": counts["behind"]}
-    out["backfill_jobs"] = {"queued": counts["jobs_queued"], "running": counts["jobs_running"]}
-    out["poly"] = _poly_status(now)
-    return json_response(out)
-
-
-def _poly_status(now):
-    """Polymarket's side: the trade feed, catching up, candles waiting, budget."""
-    try:
-        down = ratelimit.client().get(f"{settings.REDIS_PREFIX}down:data-api.polymarket.com")
-        # (a route noted while a VPN was set means nothing once it is not)
-        route = (ratelimit.client().get(f"{settings.REDIS_PREFIX}route:data-api.polymarket.com")
-                 if settings.VPN_PROXY else "direct")
-        used = {s: ratelimit.used(s, 1, "poly") for s in ratelimit.SHARE}
-        factor = ratelimit.factor("poly")
-    except Exception:
-        down = route = factor = None
-        used = {}
-    with read() as cur:
-        cur.execute(f"""
-            SELECT (SELECT covered_to FROM poly_feed) AS feed_to,
-                   (SELECT updated_at FROM poly_feed) AS feed_at,
-                   (SELECT count(*) FROM poly_tracking t WHERE {poly.HISTORY_DONE}
-                       AND {poly.BEHIND}) AS behind,
-                   (SELECT count(*) FROM poly_dirty) AS minutes_waiting""")
+                    WHERE oid = 'kalshi_markets'::regclass) AS kalshi,
+                   (SELECT reltuples::bigint FROM pg_class
+                    WHERE oid = 'poly_markets'::regclass) AS poly,
+                   (SELECT count(*) FROM market_links WHERE status <> 'rejected') AS links""")
         c = cur.fetchone()
-    return {"reachable": down is None, "route": route or "direct",
-            "feed": None if c["feed_to"] is None else {
-                "covered_to": iso(c["feed_to"]), "read_at": iso(c["feed_at"]),
-                "behind_seconds": round(now - c["feed_to"].timestamp())},
-            "markets_behind": c["behind"], "minutes_waiting_for_candles": c["minutes_waiting"],
-            "budget": {"requests_per_min": settings.POLY_REQUESTS_PER_MIN, "factor": factor,
-                       "used_last_minute": used}}
-
-
-# ---------------------------------------------------------------------------
-# The push command: backfill one market now
-# ---------------------------------------------------------------------------
-
-BACKFILL_BODY = Body(examples=[{"ticker": "KXBTCD-26NOV0117-T70000"},
-                               {"ticker": "KXBTCD-26NOV0117-T70000", "from": "2026-10-31",
-                                "to": "2026-11-01T12:00:00Z"}])
-
-
-@router.post("/backfill", tags=["backfill"], status_code=202,
-             summary="Re-download one market's candles now",
-             dependencies=[Depends(require_full)])
-def backfill(request: Request, body: dict = BACKFILL_BODY):
-    """By default its whole life inside the store window; give `from` and `to`
-    for less. Stored candles in that stretch are overwritten. Answers at once
-    with a job to follow at GET /v1/backfill/{job_id}."""
-    ticker = body.get("ticker")
-    if not isinstance(ticker, str) or not ticker.strip():
-        raise ApiError(400, "invalid_parameter", 'the body needs a "ticker"')
-    extra = set(body) - {"ticker", "from", "to"}
-    if extra:
-        raise ApiError(400, "invalid_parameter", f"unknown fields: {', '.join(sorted(extra))}")
-    start, end = parse_time(body.get("from"), "from"), parse_time(body.get("to"), "to")
-    if start is not None and end is not None and start >= end:
-        raise ApiError(400, "invalid_parameter", "from must be before to")
-    request.state.tickers = [ticker.strip()]
-    job = jobs.enqueue(request.state.key["key_id"], ticker.strip(), start, end)
-    return json_response(jobs.describe(job), 202,
-                         {"Location": f"/v1/backfill/{job['job_id']}"})
-
-
-@router.get("/backfill", tags=["backfill"], summary="Recent backfill jobs")
-def backfill_jobs(limit: int = Query(50, ge=1, le=1000)):
-    with read() as cur:
-        cur.execute("SELECT * FROM api_jobs ORDER BY job_id DESC LIMIT %s", (limit,))
-        return json_response({"jobs": [jobs.describe(j) for j in cur.fetchall()]})
-
-
-@router.get("/backfill/{job_id}", tags=["backfill"], summary="How a backfill job is going")
-def backfill_job(job_id: int):
-    return json_response(jobs.describe(jobs.get(job_id)))
+    out["catalogue"] = {"kalshi_markets_about": c["kalshi"], "poly_markets_about": c["poly"],
+                        "linked_pairs": c["links"]}
+    return json_response(out)

@@ -1,6 +1,7 @@
 #!/bin/bash
-# Move the ten programs from tmux sessions to systemd services, so they start
-# when the server boots and restart by themselves if they crash.
+# Install the six programs as systemd services, so they start when the server
+# boots and restart by themselves if they crash -- and stop and remove the
+# services of programs that are gone.
 #
 #   sudo bash deploy/install-services.sh            # install and start
 #   sudo bash deploy/install-services.sh --force    # even if Kalshi is unreachable
@@ -12,7 +13,10 @@ set -euo pipefail
 
 USER_NAME=theonealpha
 APP=/home/$USER_NAME/prediction_markets_server
-PROGRAMS="discover activity live trades aggregate backfill match check api viewer"
+PROGRAMS="discover match check api viewer scan"
+# Candles and trades are downloaded when asked for since 25 Nov 2026; the
+# programs that collected them all the time are gone.
+RETIRED="activity live trades aggregate backfill"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "run it with sudo: sudo bash deploy/install-services.sh" >&2
@@ -28,6 +32,12 @@ fi
 
 mkdir -p /home/$USER_NAME/logs
 chown $USER_NAME: /home/$USER_NAME/logs
+
+echo "stopping and removing the retired programs' services..."
+for name in $RETIRED; do
+    systemctl disable --now "prediction-markets-$name" > /dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/prediction-markets-$name.service"
+done
 
 echo "stopping the tmux copies (each finishes what it is doing first)..."
 for name in discover activity live trades aggregate backfill match check viewer; do

@@ -123,6 +123,23 @@ def names(template, entity=None):
     return out
 
 
+# Outcomes that are a range rather than one value: "≤3.8%", "3.8% or less",
+# "at least 10", "10+". norm() drops ≤ and ≥ (they have no ASCII form) and
+# the % after a number, so "≤3.8%" and "3.8" normalise alike -- this reads
+# the raw name instead.
+_BOUND_DOWN = re.compile(r"[≤<⩽]|\b(?:or (?:less|fewer|lower|below|under)|at most|up to"
+                         r"|and (?:below|under)|less than|fewer than)\b", re.I)
+_BOUND_UP = re.compile(r"[≥>⩾]|\d%?\s*\+|\b(?:or (?:more|greater|higher|above|over)|at least"
+                       r"|and (?:above|over|up)|more than|greater than)\b", re.I)
+
+
+def bound(entity):
+    """'down' for a named outcome that is a value or less, 'up' for a value or
+    more, 'range' for one that says both, None for a single value."""
+    down, up = bool(_BOUND_DOWN.search(entity or "")), bool(_BOUND_UP.search(entity or ""))
+    return "range" if down and up else "down" if down else "up" if up else None
+
+
 def question_similarity(a, b):
     """(share of content stems in common, do the critical words agree, do
     the named things agree). The
@@ -301,6 +318,15 @@ def _relate(a, b):
     if ka in ("outcome", "matchup") and kb in ("outcome", "matchup"):
         if not same_thing(a["entity"], b["entity"]):
             return None, "different outcomes"
+        # "≤3.8%" pays at 3.3% too; "3.8%" only at 3.8%. Same number, not the
+        # same outcome: the single value sits inside the range.
+        ba, bb = bound(a["entity"]), bound(b["entity"])
+        if ba != bb:
+            if ba is None or bb is None:
+                rng = a["entity"] if ba else b["entity"]
+                return ("nested" if when == "same" else "related",
+                        f"one outcome is a range ({rng}), the other a single value")
+            return "related", "the outcomes are ranges that differ"
         # "Argentina, Uruguay, or Paraguay" is one outcome, not Paraguay alone.
         joint = re.compile(r",|\s(?:or|and|\+|&)\s")
         if (joint.search(a["entity"]) or joint.search(b["entity"])) and norm(a["entity"]) != norm(b["entity"]):

@@ -2,12 +2,12 @@
 
     .venv/bin/python tests/ratelimit_test.py        # about 3.5 minutes
 
-Each process hammers the budget from six threads -- two hot, two warm, two
-backfill -- for 100 s. Then one "too many requests" is reported and they go
+Each process hammers the budget from six threads -- two viewer, two api, two
+scan -- for 100 s. Then one "too many requests" is reported and they go
 on for another 60 s. Checks:
 
   - no 60-second window ever saw more than the budget
-  - hot got more than warm, and warm at least as much as backfill
+  - viewer got more than api, and api at least as much as scan
   - after the 429 the rate dropped to about half
 """
 
@@ -42,7 +42,7 @@ def worker(start, end, out):
                     grants.append((time.time(), priority))
 
     threads = [threading.Thread(target=hammer, args=(p,))
-               for p in ("hot", "hot", "warm", "warm", "backfill", "backfill")]
+               for p in ("viewer", "viewer", "api", "api", "scan", "scan")]
     for t in threads:
         t.start()
     for t in threads:
@@ -67,7 +67,7 @@ def phase(seconds, tag):
     for p in procs:
         p.wait()
     grants = [g for f in files for g in json.loads(Path(f).read_text())]
-    by = {p: sum(1 for _, q in grants if q == p) for p in ("hot", "warm", "backfill")}
+    by = {p: sum(1 for _, q in grants if q == p) for p in ("viewer", "api", "scan")}
     return grants, by
 
 
@@ -84,10 +84,10 @@ def main():
           f" budget {BUDGET}; by priority {by}")
     if worst > BUDGET:
         failures.append(f"budget broken: {worst} in 60 s")
-    # With hot draining every token, warm and backfill get only what was in
+    # With the viewer draining every token, api and scan get only what was in
     # the full bucket at the very start -- whoever asks first. One token's
     # difference either way is that race, not a priority broken.
-    if not (by["hot"] > by["warm"] and by["warm"] + 1 >= by["backfill"]):
+    if not (by["viewer"] > by["api"] and by["api"] + 1 >= by["scan"]):
         failures.append(f"priorities not respected: {by}")
 
     ratelimit.throttled()
